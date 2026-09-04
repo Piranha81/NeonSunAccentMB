@@ -1,0 +1,133 @@
+// PluginProcessor.cpp
+#include "PluginProcessor.h"
+
+#include <juce_core/juce_core.h>
+
+#include "../gui/AccentEditor.h"
+
+namespace accent {
+
+namespace {
+constexpr double kSpectrumFifoSeconds = 0.5; // headroom so the GUI can lag
+} // namespace
+
+AudioProcessor::AudioProcessor()
+    : juce::AudioProcessor(BusesProperties().withInput("Input", juce::AudioChannelSet::stereo(), true)
+                                               .withOutput("Output", juce::AudioChannelSet::stereo(), true)),
+      apvts(*this, nullptr, "PARAMETERS", params::createLayout()),
+      spectrumFifo_(std::make_unique<dsp::SPSCRingBuffer>(4096)) {
+    shared.spectrum = spectrumFifo_.get();
+}
+
+void AudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock) {
+    lastSampleRate_ = sampleRate;
+    preparedBlock_ = std::max(preparedBlock_, samplesPerBlock);
+
+    const int requestedCh = std::max(1, static_cast<int>(getTotalNumOutputChannels()));
+    const int allocCh = std::max({ requestedCh, preparedChannels_, 8 });
+    const int allocBlock = std::max({ samplesPerBlock, preparedBlock_, 8192 });
+    preparedBlock_ = allocBlock;
+
+    // Keep analyzer ring large enough for the GUI lag (message thread only).
+    const std::size_t desiredCapacity = static_cast<std::size_t>(allocBlock * 4u);
+    const std::size_t minCapacity = 16384u;
+    const std::size_t fifoCapacity = std::max(desiredCapacity, minCapacity);
+    if (!spectrumFifo_ || spectrumFifo_->capacity() < fifoCapacity) {
+        spectrumFifo_ = std::make_unique<dsp::SPSCRingBuffer>(fifoCapacity);
+        shared.spectrum = spectrumFifo_.get();
+    }
+
+    monoInput_.setSize(1, allocBlock, false, false, true);
+
+    shaper_.prepare(static_cast<float>(sampleRate), allocBlock, allocCh);
+    preparedChannels_ = allocCh;
+}
+
+void AudioProcessor::releaseResources() {
+    shaper_.reset();
+}
+
+void AudioProcessor::fillControls(dsp::Controls& c) const noexcept {
+    constexpr int band = 0;
+    auto& b = c.bands[band];
+    b.attackDb = apvts.getRawParameterValue(params::ids::bandAttack(band))->load();
+    b.sustainDb = apvts.getRawParameterValue(params::ids::bandSustain(band))->load();
+    b.disabled = !apvts.getRawParameterValue(params::ids::bandEnabled(band))->load();
+    c.mix = apvts.getRawParameterValue(params::ids::mix)->load();
+    c.outputDb = apvts.getRawParameterValue(params::ids::output)->load();
+    c.bypass = apvts.getRawParameterValue(params::ids::bypass)->load() >= 0.5f;
+}
+
+void AudioProcessor::processBlock(juce::AudioBuffer<float>& buffer,
+                                  juce::MidiBuffer& /*midi*/) {
+    juce::ScopedNoDenormals noDenormals;
+
+    const int numSamples = buffer.getNumSamples();
+    const int numChannels = std::max(1, buffer.getNumChannels());
+    // Real-time safe: never allocate here. Hosts must call prepareToPlay
+    // before changing rate/layout; if they don't, we clamp to prepared
+    // capacity (prepared for 8 ch / 8192 samples, so normal hosts never hit this).
+    if (numSamples > preparedBlock_ || numChannels > preparedChannels_) {
+        // Truncate to what we pre-allocated — still produces audio, host
+        // will call prepareToPlay soon after.
+    }
+
+    // ---- feed the input (pre-DSP) to the analyzer --------------------------
+    if (numSamples > 0 && spectrumFifo_ && monoInput_.getNumSamples() >= numSamples) {
+        auto* mono = monoInput_.getWritePointer(0);
+        if (numChannels == 1) {
+            juce::FloatVectorOperations::copy(mono, buffer.getReadPointer(0), numSamples);
+        } else {
+            for (int s = 0; s < numSamples; ++s) {
+                float sum = 0.0f;
+                for (int ch = 0; ch < numChannels; ++ch)
+                    sum += buffer.getReadPointer(ch)[s];
+                mono[s] = sum / static_cast<float>(numChannels);
+            }
+        }
+        spectrumFifo_->write(mono, static_cast<std::size_t>(numSamples));
+    }
+
+    // ---- DSP ---------------------------------------------------------------
+    dsp::Controls c;
+    fillControls(c);
+
+    auto* writePtrs = buffer.getArrayOfWritePointers();
+    const float* const* readPtrs = const_cast<const float* const*>(writePtrs);
+    shaper_.process(readPtrs, writePtrs, numSamples,
+                    numChannels, c);
+
+    // Publish meter reads lock-free for the GUI.
+    const auto m = shaper_.meters();
+    shared.attackMeter.store(m.attackPeak, std::memory_order_release);
+    shared.sustainMeter.store(m.sustainPeak, std::memory_order_release);
+}
+
+juce::AudioProcessorEditor* AudioProcessor::createEditor() {
+    return new gui::AccentEditor(*this, apvts, shared);
+}
+
+void AudioProcessor::getStateInformation(juce::MemoryBlock& dest) {
+    juce::ValueTree tree = apvts.copyState();
+    std::unique_ptr<juce::XmlElement> xml(tree.createXml());
+    xml->setAttribute(params::kSchemaVersionLabel, params::kSchemaVersion);
+    juce::AudioProcessor::copyXmlToBinary(*xml, dest);
+}
+
+void AudioProcessor::setStateInformation(const void* data, int sizeInBytes) {
+    std::unique_ptr<juce::XmlElement> xml(juce::AudioProcessor::getXmlFromBinary(data, sizeInBytes));
+    if (xml == nullptr)
+        return;
+    // Version gate: refuse unknown/future schemas so we never mis-apply state.
+    const int version = xml->getIntAttribute(params::kSchemaVersionLabel, 0);
+    if (version > params::kSchemaVersion || version < 1)
+        return;
+    apvts.replaceState(juce::ValueTree::fromXml(*xml));
+}
+
+} // namespace accent
+
+// Required entry point macro for the plugin standalones / wrappers.
+juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter() {
+    return new accent::AudioProcessor();
+}

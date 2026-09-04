@@ -1,0 +1,250 @@
+// DspCoreTests.cpp — headless Catch2 tests for the pure DSP core.
+#include <catch2/catch_test_macros.hpp>
+#include <catch2/catch_approx.hpp>
+#include <catch2/matchers/catch_matchers_floating_point.hpp>
+
+#include <cmath>
+#include <cstdint>
+#include <vector>
+
+#include "SPSCRingBuffer.h"
+#include "SmoothedValue.h"
+#include "TransientShaper.h"
+
+namespace dsp = neon::accent::dsp;
+
+namespace {
+
+// Runs one channel through the shaper, returning the output sample buffer.
+std::vector<float> runShaper(dsp::TransientShaper& sh,
+                             const std::vector<float>& input,
+                             const dsp::Controls& c) {
+    std::vector<float> output(input.size(), 0.0f);
+    float* inArr[] = { const_cast<float*>(input.data()) };
+    float* outArr[] = { output.data() };
+    sh.process(inArr, outArr, static_cast<int>(input.size()), 1, c);
+    return output;
+}
+
+std::vector<float> steadyTone(std::size_t n, float amplitude) {
+    std::vector<float> v(n, amplitude);
+    return v;
+}
+
+std::vector<float> impulseTrain(std::size_t n, std::size_t period, float amplitude) {
+    std::vector<float> v(n, 0.0f);
+    for (std::size_t i = 0; i < n; i += period)
+        v[i] = amplitude;
+    return v;
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// Helpers / parameter semantics.
+// ---------------------------------------------------------------------------
+TEST_CASE("dbToLinear converts bipolar dB levels", "[dsp]") {
+    REQUIRE(dsp::dbToLinear(0.0f) == Catch::Approx(1.0f).margin(1e-6f));
+    REQUIRE(dsp::dbToLinear(6.0f) == Catch::Approx(1.99526f).margin(1e-3f));
+    REQUIRE(dsp::dbToLinear(-6.0f) == Catch::Approx(0.501187f).margin(1e-3f));
+    REQUIRE(dsp::dbToLinear(dsp::kAttackDbFloor) == Catch::Approx(0.1778f).margin(1e-3f));
+}
+
+TEST_CASE("parameter range constants are as specified", "[dsp]") {
+    REQUIRE(dsp::kAttackDbFloor == -15.0f);
+    REQUIRE(dsp::kAttackDbCeil == +15.0f);
+    REQUIRE(dsp::kSustainDbFloor == -24.0f);
+    REQUIRE(dsp::kSustainDbCeil == +24.0f);
+    REQUIRE(dsp::kOutputDbFloor == -24.0f);
+    REQUIRE(dsp::kOutputDbCeil == +12.0f);
+    REQUIRE(dsp::TransientShaper::maxBands() == 4);
+    REQUIRE(dsp::TransientShaper::maxBands() == dsp::kMaxBands);
+}
+
+// ---------------------------------------------------------------------------
+// Parameter smoothing.
+// ---------------------------------------------------------------------------
+TEST_CASE("Smoother converges to target and never overshoots", "[dsp][smoothing]") {
+    dsp::Smoother s;
+    s.prepare(48000.0f, 20.0f);
+    s.reset(0.0f);
+    s.setTarget(1.0f);
+
+    float v = 0.0f;
+    for (int i = 0; i < 10000; ++i) {
+        v = s.next();
+        REQUIRE(v <= 1.0f + 1e-6f);
+    }
+    REQUIRE(v == Catch::Approx(1.0f).margin(5e-5f));
+}
+
+TEST_CASE("Smoother with zero time jumps instantly", "[dsp][smoothing]") {
+    dsp::Smoother s;
+    s.prepare(48000.0f, 0.0f);
+    s.reset(0.0f);
+    s.setTarget(0.5f);
+    REQUIRE(s.next() == Catch::Approx(0.5f).margin(1e-6f));
+}
+
+// ---------------------------------------------------------------------------
+// Lock-free SPSC ring buffer.
+// ---------------------------------------------------------------------------
+TEST_CASE("ring buffer preserves and in-order data after wraparound", "[dsp][ring]") {
+    dsp::SPSCRingBuffer rb(8);
+    const std::vector<float> in = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 };
+    // Write 8 (fills it), read 8, write 8 more: exercises wrap.
+    rb.write(in.data(), 8);
+    std::vector<float> out(8, -1.0f);
+    REQUIRE(rb.read(out.data(), 8) == 8);
+    for (int i = 0; i < 8; ++i)
+        REQUIRE(out[i] == static_cast<float>(i));
+
+    rb.write(in.data() + 4, 8); // values 4..11 wrap around capacity
+    out.assign(8, -1.0f);
+    REQUIRE(rb.read(out.data(), 8) == 8);
+    for (int i = 0; i < 8; ++i)
+        REQUIRE(out[static_cast<std::size_t>(i)] == static_cast<float>(i + 4));
+}
+
+TEST_CASE("ring buffer drops overflow and reports it", "[dsp][ring]") {
+    dsp::SPSCRingBuffer rb(8);
+    const std::vector<float> in(16, 1.0f);
+    rb.write(in.data(), 16); // only 8 fit
+    REQUIRE(rb.available() == 8);
+    REQUIRE(rb.dropped() == 8);
+}
+
+// ---------------------------------------------------------------------------
+// Transient shaper: neutrality, bypass, envelope behaviour.
+// ---------------------------------------------------------------------------
+TEST_CASE("neutral band with default mix is bit-transparent", "[dsp][transparency]") {
+    dsp::TransientShaper sh;
+    sh.prepare(48000.0f, 1024, 1);
+
+    std::vector<float> input(2048);
+    for (std::size_t i = 0; i < input.size(); ++i)
+        input[i] = std::sin(0.1f * static_cast<float>(i)) * 0.5f;
+
+    dsp::Controls c; // defaults: all gains 0 dB, mix 1, output 0, bypass off
+    const auto output = runShaper(sh, input, c);
+
+    REQUIRE(output == input); // bit-exact
+    REQUIRE(sh.meters().attackPeak == Catch::Approx(1.0f).margin(1e-6f));
+}
+
+TEST_CASE("disabled band is transparent and meter stays neutral", "[dsp][transparency]") {
+    dsp::TransientShaper sh;
+    sh.prepare(48000.0f, 1024, 1);
+
+    std::vector<float> input(1024, 0.25f);
+    dsp::Controls c;
+    c.bands[0].disabled = true;
+    c.bands[0].attackDb = 6.0f;   // must be ignored while disabled
+    c.bands[0].sustainDb = 6.0f;  // must be ignored while disabled
+
+    const auto output = runShaper(sh, input, c);
+    REQUIRE(output == input);
+    REQUIRE(sh.meters().attackPeak == Catch::Approx(1.0f).margin(1e-6f));
+    REQUIRE(sh.meters().sustainPeak == Catch::Approx(1.0f).margin(1e-6f));
+}
+
+TEST_CASE("bypass drives output towards transparency", "[dsp][transparency]") {
+    dsp::TransientShaper sh;
+    sh.prepare(48000.0f, 1024, 1);
+
+    std::vector<float> input(48000, 0.25f); // 1 s at 48 kHz: let bypass ramp finish
+    dsp::Controls c;
+    c.bands[0].attackDb = 15.0f;
+    c.bypass = true;
+
+    const auto output = runShaper(sh, input, c);
+
+    const float lastIn = input.back();
+    const float lastOut = output.back();
+    REQUIRE(std::fabs(lastOut - lastIn) / (lastIn + 1e-6f) < 1e-4f);
+}
+
+TEST_CASE("sustain gain boosts a steady sustain-dominated tone", "[dsp][envelope]") {
+    // A long constant-level tone settles into the "sustain" region, so the
+    // sustain control drives the level while attack has little effect.
+    dsp::TransientShaper baseline;
+    baseline.prepare(48000.0f, 1024, 1);
+    dsp::TransientShaper boosted;
+    boosted.prepare(48000.0f, 1024, 1);
+
+    const auto input = steadyTone(48000, 0.25f);
+
+    dsp::Controls neutral;
+    dsp::Controls sustained;
+    sustained.bands[0].sustainDb = 6.0f;
+
+    const auto ref = runShaper(baseline, input, neutral);
+    const auto out = runShaper(boosted, input, sustained);
+
+    // After the settling period the steady tone should be ~ +6 dB louder.
+    REQUIRE(out.back() > ref.back() * 1.8f);
+}
+
+TEST_CASE("attack gain emphasizes transient spikes that exceed the floor", "[dsp][envelope]") {
+    // An impulse train contains sharp offsets that the fast detector follows
+    // above the slow floor, so raising attack boosts the peak level clearly.
+    dsp::TransientShaper neutral;
+    neutral.prepare(48000.0f, 1024, 1);
+    dsp::TransientShaper accented;
+    accented.prepare(48000.0f, 1024, 1);
+
+    const auto input = impulseTrain(48000, 24000, 1.0f);
+
+    dsp::Controls n;
+    dsp::Controls a;
+    a.bands[0].attackDb = 12.0f;
+
+    auto outNeutral = runShaper(neutral, input, n);
+    auto outAttack = runShaper(accented, input, a);
+
+    // The boost happens at the impulse; check the max absolute output value.
+    float peakNeutral = 0.0f, peakAttack = 0.0f;
+    for (std::size_t i = 0; i < input.size(); ++i) {
+        peakNeutral = std::max(peakNeutral, std::fabs(outNeutral[i]));
+        peakAttack = std::max(peakAttack, std::fabs(outAttack[i]));
+    }
+    REQUIRE(peakAttack > peakNeutral * 1.5f);
+}
+
+TEST_CASE("shaper reports zero latency (no lookahead in M1)", "[dsp]") {
+    dsp::TransientShaper sh;
+    REQUIRE(sh.latency() == 0);
+    (void)sh;
+}
+
+// ---------------------------------------------------------------------------
+// Real-time safety invariants are enforced structurally (no alloc / locks in
+// process). This test at least guards that repeated blocks don't grow state.
+// ---------------------------------------------------------------------------
+TEST_CASE("processing many blocks keeps envelope state bounded", "[dsp][rt]") {
+    using namespace Catch::Matchers;
+    dsp::TransientShaper sh;
+    sh.prepare(44100.0f, 512, 2);
+
+    dsp::Controls c;
+    c.bands[0].attackDb = 3.0f;
+    c.bands[0].sustainDb = -3.0f;
+
+    std::array<std::vector<float>, 2> ch;
+    std::array<std::vector<float>, 2> out;
+    std::array<float*, 2> inArr{}, outArr{};
+    for (int chIdx = 0; chIdx < 2; ++chIdx) {
+        ch[chIdx].resize(512, 0.1f);
+        out[chIdx].resize(512, 0.0f);
+        inArr[chIdx] = ch[chIdx].data();
+        outArr[chIdx] = out[chIdx].data();
+    }
+
+    for (int block = 0; block < 200; ++block)
+        sh.process(inArr.data(), outArr.data(), 512, 2, c);
+
+    // All outputs finite and in-range given the gains.
+    for (int chIdx = 0; chIdx < 2; ++chIdx)
+        for (float v : out[chIdx])
+            REQUIRE(std::isfinite(v));
+}

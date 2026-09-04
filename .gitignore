@@ -1,0 +1,8 @@
+build/
+.cache/
+CMakeUserPresets.json
+*.user
+*.sln
+!.vscode/
+Debug/
+Release/
