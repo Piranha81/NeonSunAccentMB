@@ -25,15 +25,18 @@ BandArea::~BandArea() { stopTimer(); }
 void BandArea::resized() {
     auto b = getLocalBounds();
     spectrum_->setBounds(b);
-    // two boxes side-by-side centered — 30% less gap (actual numbers)
+    // two boxes side-by-side centered — symmetrical, identical, ~1/3 height calculated in code.
+    // Neutral/default geometry only; per-box expansion from user param is applied immediately
+    // inside setNeutralBounds()->updateGeometry() (no timers/smoothing).
     const int boxW = juce::jlimit(132, 216, getWidth() / 5);
-    const int boxH = juce::jlimit(192, 312, getHeight() - 60);
-    const int gap = 6; // 30% less — was 8, now 6 (actual 70% of now) — as per 3,6,4 set, this is the 6
+    const int prevH = juce::jlimit(192, 312, getHeight() - 60);
+    const int boxH = juce::jlimit(64, 104, prevH / 3);
+    const int gap = 6;
     int totalW = boxW * 2 + gap;
     int x0 = (getWidth() - totalW) / 2;
     int y0 = (getHeight() - boxH) / 2;
-    attackBox_->setBounds(x0, y0, boxW, boxH);
-    sustainBox_->setBounds(x0 + boxW + gap, y0, boxW, boxH);
+    attackBox_->setNeutralBounds(juce::Rectangle<int>(x0, y0, boxW, boxH));
+    sustainBox_->setNeutralBounds(juce::Rectangle<int>(x0 + boxW + gap, y0, boxW, boxH));
 }
 
 void BandArea::paint(juce::Graphics& g) {

@@ -11,10 +11,18 @@
 namespace accent::plugin {
 
 struct SharedState {
-    // Smoothed band modulation gains published each block by the audio thread.
-    // 1.0 = neutral; >1.0 emphasis, <1.0 de-emphasis.
+    // Legacy smoothed band modulation gains (user-parameter-derived).
+    // 1.0 = neutral; >1.0 emphasis, <1.0 de-emphasis. Kept for compatibility;
+    // box geometry and legacy callers use the APVTS parameter, not these.
     std::atomic<float> attackMeter{1.0f};
     std::atomic<float> sustainMeter{1.0f};
+
+    // Actual real-time DSP processing amount, in dB, per section (audio thread
+    // writes with release, UI reads with acquire; never touch UI objects here).
+    // 0.0f = no input, bypassed/disabled/neutral, section inactive, or neutral gain.
+    // For the future meter glow only; box geometry uses the user parameter only.
+    std::atomic<float> attackProcDb{0.0f};
+    std::atomic<float> sustainProcDb{0.0f};
 
     // Owned by the AudioProcessor; the GUI reads it for spectrum analysis.
     dsp::SPSCRingBuffer* spectrum = nullptr;

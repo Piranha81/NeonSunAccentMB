@@ -45,11 +45,19 @@ struct Controls {
     bool  bypass   = false; // global bypass (click-free ramp)
 };
 
-/// Peak modulation gains within the last processed block (for meters).
+/// Peak modulation gains within the last processed block (legacy, param-derived).
 /// Neutral = 1.0; an emphasized band reads > 1.0, de-emphasized < 1.0.
+/// NOTE: These mirror the user-set parameter targets (smoothed). They do NOT
+/// represent measured audio activity and must not drive future meters alone.
 struct Meters {
     float attackPeak  = 1.0f;
     float sustainPeak = 1.0f;
+    // Actual real-time DSP processing amount applied to audio, in dB, per section.
+    // 0.0 = no input, bypassed/disabled, or no gain/cut actually applied.
+    // Driven only by measured signal + applied gain, never by the parameter alone.
+    // Intended for the future meter glow; box geometry uses the user parameter only.
+    float attackProcDb  = 0.0f;
+    float sustainProcDb = 0.0f;
 };
 
 class TransientShaper {

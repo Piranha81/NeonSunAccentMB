@@ -15,6 +15,21 @@ constexpr float onePoleCoeff(float sr, float seconds) noexcept {
 
 constexpr float clamp01(float v) noexcept { return std::clamp(v, 0.0f, 1.0f); }
 
+// RT-safe linear gain to dB for meter publishing (2 calls per block max).
+// Clamps to avoid log(0); caller forces near-zero to exactly 0.0f.
+inline float linearToDb(float v) noexcept {
+    constexpr float kFloorLin = 1e-9f;
+    const float clamped = v < kFloorLin ? kFloorLin : v;
+    return 20.0f * std::log10(clamped);
+}
+
+// Thresholds for actual-processing detection (all constexpr, no state).
+// attackProcDb/sustainProcDb stay exactly 0.0f unless all gates pass:
+// input present + section weight present + applied gain non-neutral.
+constexpr float kMeterSilenceLin  = 1e-6f; // ~-120 dBFS: below = "no input signal"
+constexpr float kMeterWeightMin   = 0.05f; // section must own >=5% of the split
+constexpr float kMeterDbEpsilon   = 0.05f; // below = "no gain/cut", snapped to 0
+
 } // namespace
 
 void TransientShaper::prepare(float sampleRate, int maxBlockSize,
@@ -87,9 +102,13 @@ void TransientShaper::process(const float* const* in, float* const* out,
 
     const bool meterActive = shaped; // no metering while bypassed/disabled/neutral
 
-    meters_ = {}; // all neutral (1.0) by default
+    meters_ = {}; // peaks neutral (1.0), proc dB neutral (0.0) by default
     float atkPeak = 1.0f;
     float susPeak = 1.0f;
+    // Actual-processing trackers: smoothed gain sampled at each section's own
+    // peak activity. Initialized to neutral; only overwritten when measured.
+    float atkAtBest = 1.0f, susAtBest = 1.0f;
+    float bestAtkScore = -1.0f, bestSusScore = -1.0f;
 
     for (int chIdx = 0; chIdx < chCount; ++chIdx) {
         const float* src = in[chIdx];
@@ -134,9 +153,21 @@ void TransientShaper::process(const float* const* in, float* const* out,
                 const float amp = curAtk * t + curSus * susW;
                 wet = dry * amp;
 
-                // Meters are intentionally the smoothed targets — they show
-                // the amount of emphasis/de-emphasis applied, not the
-                // instantaneous t/s weighting (which is audio-rate).
+                // Actual-processing metering: gate by measured input + section
+                // weight. curAtk/curSus are the gains truly applied this sample.
+                // No audio change here — observation only.
+                if (absVal >= kMeterSilenceLin) {
+                    const float atkScore = absVal * t;
+                    if (t >= kMeterWeightMin && atkScore > bestAtkScore) {
+                        bestAtkScore = atkScore;
+                        atkAtBest = curAtk;
+                    }
+                    const float susScore = absVal * susW;
+                    if (susW >= kMeterWeightMin && susScore > bestSusScore) {
+                        bestSusScore = susScore;
+                        susAtBest = curSus;
+                    }
+                }
                 (void)susW;
             } else {
                 wet = dry;
@@ -152,12 +183,31 @@ void TransientShaper::process(const float* const* in, float* const* out,
     }
 
     if (meterActive) {
+        // Legacy param-derived peaks (kept for existing tests/callers).
         atkPeak = atkLin;
         susPeak = susLin;
     }
 
     meters_.attackPeak = atkPeak;
     meters_.sustainPeak = susPeak;
+
+    // Actual DSP processing amounts in dB for the future meter only.
+    // Exactly 0.0f when bypassed/disabled/neutral, silent, section inactive,
+    // or applied gain is neutral. Never derived from the parameter alone:
+    // best*Score stays negative unless measured input + weight were observed.
+    float atkProcDb = 0.0f, susProcDb = 0.0f;
+    if (meterActive) {
+        if (bestAtkScore >= 0.0f) {
+            const float db = linearToDb(atkAtBest);
+            atkProcDb = (std::fabs(db) < kMeterDbEpsilon) ? 0.0f : db;
+        }
+        if (bestSusScore >= 0.0f) {
+            const float db = linearToDb(susAtBest);
+            susProcDb = (std::fabs(db) < kMeterDbEpsilon) ? 0.0f : db;
+        }
+    }
+    meters_.attackProcDb = atkProcDb;
+    meters_.sustainProcDb = susProcDb;
 }
 
 } // namespace neon::accent::dsp

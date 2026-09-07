@@ -97,10 +97,14 @@ void AudioProcessor::processBlock(juce::AudioBuffer<float>& buffer,
     shaper_.process(readPtrs, writePtrs, numSamples,
                     numChannels, c);
 
-    // Publish meter reads lock-free for the GUI.
+    // Publish meter reads lock-free for the GUI (audio thread only writes
+    // atomics; UI reads with acquire; no UI objects touched here).
     const auto m = shaper_.meters();
     shared.attackMeter.store(m.attackPeak, std::memory_order_release);
     shared.sustainMeter.store(m.sustainPeak, std::memory_order_release);
+    // Actual DSP processing amounts for the future meter (dB, 0 = none).
+    shared.attackProcDb.store(m.attackProcDb, std::memory_order_release);
+    shared.sustainProcDb.store(m.sustainProcDb, std::memory_order_release);
 }
 
 juce::AudioProcessorEditor* AudioProcessor::createEditor() {
