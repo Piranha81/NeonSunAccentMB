@@ -4,6 +4,7 @@
 #include "AccentEditor.h"
 #include "HoverTooltip.h"
 #include "../dsp/TransientShaper.h"
+#include <cmath>
 
 namespace accent::gui {
 
@@ -18,37 +19,25 @@ TransientBox::TransientBox(juce::AudioProcessorValueTreeState& apvts,
     setRepaintsOnMouseActivity(true);
     apvts_.addParameterListener(paramId_, this);
 
-    // Editable numeric field — subtle dark style, hover-only, alternative input
-    // to the same APVTS parameter. Not a duplicate.
-    editField_ = std::make_unique<juce::Label>("edit", "0.0 dB");
-    editField_->setEditable(true, true, false);
-    editField_->setJustificationType(juce::Justification::centred);
-    editField_->setColour(juce::Label::backgroundColourId,
-                          juce::Colour(0xFF1A1C22).withAlpha(0.85f));
-    editField_->setColour(juce::Label::textColourId, Theme::textDim());
-    editField_->setColour(juce::Label::outlineColourId, juce::Colours::transparentBlack);
-    editField_->setColour(juce::Label::outlineWhenEditingColourId, juce::Colours::transparentBlack);
-    editField_->setFont(juce::Font(juce::FontOptions(16.0f).withName("Inter").withStyle("Medium")));
-    editField_->setVisible(false);
-    editField_->addListener(this);
-    addChildComponent(*editField_);
+    startTimerHz(30); // glow-meter smoothing cadence only
 }
 
 TransientBox::~TransientBox() {
-    if (editField_) editField_->removeListener(this);
+    stopTimer();
     apvts_.removeParameterListener(paramId_, this);
 }
 
-void TransientBox::syncEditFieldText() {
-    if (!editField_) return;
-    if (editField_->isBeingEdited()) return; // never overwrite user input
-    if (!isEnabled()) {
-        editField_->setText("--", juce::dontSendNotification);
-        return;
-    }
-    float db = getDb();
-    juce::String txt = (db > -0.05f && db < 0.05f) ? "0.0 dB" : juce::String(db, 1) + " dB";
-    editField_->setText(txt, juce::dontSendNotification);
+void TransientBox::updateMeterSmoothing() {
+    // Source is exclusively the DSP-to-UI path (getProcDb); never the user
+    // parameter, box size, drag distance, numeric field, or timer animation.
+    const float target = getProcDb();
+    constexpr float dtMs = 33.333f;
+    const bool rising = std::fabs(target) > std::fabs(smoothedProcDb_);
+    const float tauMs = rising ? 300.0f : 600.0f;
+    const float coeff = 1.0f - std::exp(-dtMs / tauMs);
+    smoothedProcDb_ += (target - smoothedProcDb_) * coeff;
+    if (std::fabs(smoothedProcDb_ - target) < 0.01f)
+        smoothedProcDb_ = target;
 }
 
 void TransientBox::setNeutralBounds(juce::Rectangle<int> r) {
@@ -129,7 +118,20 @@ void TransientBox::setDb(float db) {
         enabledParam_->setValueNotifyingHost(1.0f);
     }
     updateGeometry();
-    syncEditFieldText();
+}
+
+juce::String TransientBox::getDisplayValue() const {
+    if (!isEnabled())
+        return "--";
+    const float db = getDb();
+    if (db > -0.05f && db < 0.05f) return "0.0 dB";
+    if (db > 0.0f) return "+" + juce::String(db, 1) + " dB";
+    return juce::String(db, 1) + " dB";
+}
+
+void TransientBox::setDisplayValue(float db) {
+    setDb(db); // single source of truth: jlimit + APVTS + updateGeometry
+    showHoverTip(); // refresh tooltip second line after typed commit
 }
 bool TransientBox::isEnabled() const {
     if (auto* v = apvts_.getRawParameterValue("band_0_enabled"))
@@ -143,8 +145,8 @@ float TransientBox::getMeter() const {
     return lin;
 }
 float TransientBox::getProcDb() const {
-    // Future-meter read only: actual DSP processing dB, 0 = none.
-    // Box geometry uses getDb() (user param); paint does not call this yet.
+    // Glow-meter source: actual DSP processing dB, 0 = none.
+    // Box geometry uses getDb() (user param); never mixed.
     float db = kind_ == Kind::Attack ? shared_.attackProcDb.load(std::memory_order_acquire)
                                      : shared_.sustainProcDb.load(std::memory_order_acquire);
     if (!isEnabled()) return 0.0f;
@@ -228,49 +230,122 @@ void TransientBox::paint(juce::Graphics& g) {
             g.strokePath(env, juce::PathStrokeType(4.9f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
         }
     }
-    // (Lower static dB readout removed — value is shown in the hover-only
-    // editable editField_ at 16pt, Theme::textDim(), matching this style.)
+    // One-sided directional halo — driven exclusively by smoothed DSP dB.
+    // Strictly above the curve for gain increase, strictly below for reduction.
+    // Applied along the ENTIRE curve length; never clipped by the center line
+    // (only by the box bounds). No GlowEffect / symmetric radial blur.
+    {
+        const float meterDb = smoothedProcDb_;
+        if (std::fabs(meterDb) >= 0.05f) {
+            const float paramDb = getDb(); // scale only — never the drive
+            if (std::fabs(paramDb) >= 0.05f) {
+                const bool isIncrease = meterDb > 0.0f;
+                // Reach normalized so proc == param drives the extreme point to
+                // the inner box edge. Direction always follows procDb.
+                const float norm = juce::jlimit(0.0f, 1.0f,
+                                                std::fabs(meterDb) / std::fabs(paramDb));
+                if (norm > 0.0f) {
+                    // Rebuild the identical static contour (same numbers as above;
+                    // static curve itself is untouched).
+                    juce::Path contour;
+                    float extremeY = curveBaseY;
+                    if (kind_ == Kind::Attack) {
+                        float left = curveLeft;
+                        float right = curveRight;
+                        float w = curveW;
+                        float zeroY = curveBaseY;
+                        const float envH = 28.0f;
+                        const float startY = zeroY + envH * 0.84f;
+                        float peakX = left + w * 0.36f;
+                        float peakY = juce::jmax(bounds.getY() + 4.0f, zeroY - 34.2f);
+                        contour.startNewSubPath(left, startY);
+                        contour.cubicTo(left + w * 0.26f, startY,
+                                        peakX - 16.0f, peakY + 1.2f,
+                                        peakX, peakY);
+                        contour.cubicTo(peakX + 16.0f, peakY + 1.2f,
+                                        right - w * 0.34f, zeroY - 1.4f,
+                                        right, zeroY - 0.8f);
+                        extremeY = isIncrease ? peakY : startY;
+                    } else {
+                        float left = curveLeft;
+                        float right = curveRight;
+                        float w = curveW;
+                        float zeroY = curveBaseY;
+                        const float envH = 28.0f;
+                        contour.startNewSubPath(left, zeroY);
+                        contour.lineTo(left + w * 0.60f, zeroY);
+                        contour.cubicTo(left + w * 0.64f, zeroY + envH * 0.02f,
+                                        right - w * 0.12f, zeroY + envH * 0.60f,
+                                        right, zeroY + envH * 0.84f);
+                        extremeY = isIncrease ? zeroY : (zeroY + envH * 0.84f);
+                    }
+                    const float innerTop = bounds.getY() + 1.0f;
+                    const float innerBottom = bounds.getBottom() - 1.0f;
+                    const float dist = isIncrease ? (extremeY - innerTop)
+                                                  : (innerBottom - extremeY);
+                    const float reach = juce::jmax(0.0f, dist + 8.0f) * norm;
+                    if (reach > 0.5f) {
+                        // Visible tapered trail: copies shifted ONLY in the
+                        // processing direction, slightly thinner with distance
+                        // and only slightly more transparent. Outer edge follows
+                        // the contour; clipped only by the box bounds.
+                        constexpr int steps = 16;
+                        const float baseAlpha = 0.34f + 0.14f * norm;
+                        for (int i = 1; i <= steps; ++i) {
+                            const float t = (float)i / (float)steps;
+                            const float offset = reach * t;
+                            const float alpha = baseAlpha * (1.0f - 0.22f * t);
+                            juce::Path shifted = contour;
+                            shifted.applyTransform(juce::AffineTransform::translation(
+                                0.0f, isIncrease ? -offset : offset));
+                            g.setColour(juce::Colour(0xFFB4B6BE).withAlpha(
+                                juce::jlimit(0.0f, 0.50f, alpha)));
+                            g.strokePath(shifted, juce::PathStrokeType(
+                                3.4f - 2.0f * t, juce::PathStrokeType::curved,
+                                juce::PathStrokeType::rounded));
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
-void TransientBox::resized() {
-    // Editable field: lower portion, below vertical center, hover-only.
-    if (editField_) {
-        const int fieldW = juce::jlimit(72, 108, getWidth() - 12);
-        const int fieldH = 16;
-        const int fieldX = (getWidth() - fieldW) / 2;
-        // Place below neutral center if known, otherwise below box center.
-        int centerYLocal = getHeight() / 2;
-        if (hasNeutral_) {
-            // Neutral center is in parent coords; convert to current local
-            const int neutralCenterParentY = neutralBounds_.getCentreY();
-            const int currentTopParentY = getBounds().getY();
-            centerYLocal = neutralCenterParentY - currentTopParentY;
+void TransientBox::resized() {}
+void TransientBox::showHoverTip() {
+    // Same shared tooltip, font, style, and hover behavior as all controls;
+    // content only: name + current user-set value (signed dB, never DSP data).
+    if (auto* ed = findParentComponentOfClass<AccentEditor>()) {
+        if (auto* tip = ed->getHoverTooltip()) {
+            tip->showForLines(this,
+                              kind_ == Kind::Attack ? "Attack" : "Sustain",
+                              getDisplayValue());
         }
-        int fieldY = centerYLocal + 8;
-        // Keep inside the current box bounds
-        fieldY = juce::jlimit(0, getHeight() - fieldH, fieldY);
-        editField_->setBounds(fieldX, fieldY, fieldW, fieldH);
     }
 }
 void TransientBox::mouseEnter(const juce::MouseEvent&) {
     hovering_ = true; repaint();
-    if (editField_) {
-        syncEditFieldText();
-        editField_->setVisible(true);
-    }
-    if (auto* ed = findParentComponentOfClass<AccentEditor>()) {
-        if (auto* tip = ed->getHoverTooltip()) {
-            tip->showFor(this, kind_ == Kind::Attack ? "Attack" : "Sustain");
-        }
-    }
+    tooltipDelayActive_ = false;
+    tooltipDelayMs_ = 0;
+    tooltipShouldShow_ = true;
+    showHoverTip();
 }
 void TransientBox::mouseExit(const juce::MouseEvent&) {
     hovering_ = false; repaint();
-    if (editField_ && !editField_->isBeingEdited()) {
-        editField_->setVisible(false);
-    }
-    if (auto* ed = findParentComponentOfClass<AccentEditor>()) {
-        if (auto* tip = ed->getHoverTooltip()) tip->hideTip();
+    scheduleTooltipHide();
+}
+
+void TransientBox::cancelTooltipHide() {
+    tooltipDelayActive_ = false;
+    tooltipDelayMs_ = 0;
+    tooltipShouldShow_ = true;
+}
+
+void TransientBox::scheduleTooltipHide() {
+    if (!hovering_) {
+        tooltipDelayMs_ = 1000;
+        tooltipDelayActive_ = true;
+        tooltipShouldShow_ = false; // hidden after ~1 s unless tooltip hover cancels
     }
 }
 
@@ -291,6 +366,7 @@ void TransientBox::mouseDrag(const juce::MouseEvent& e) {
     // 250 pixels covers full span
     float delta = (float)dy / 250.0f * span;
     setDb(dbAtDragStart_ + delta);
+    if (hovering_) showHoverTip(); // keep second hover line current while dragging
 }
 void TransientBox::mouseUp(const juce::MouseEvent&) { dragging_ = false; repaint(); }
 
@@ -301,47 +377,36 @@ void TransientBox::mouseDoubleClick(const juce::MouseEvent&) {
         param_->setValueNotifyingHost(r.convertTo0to1(0.0f));
     }
     updateGeometry();
-    syncEditFieldText();
+    if (hovering_) showHoverTip(); // reset second hover line to 0.0 dB
     repaint();
 }
 
-void TransientBox::labelTextChanged(juce::Label* labelThatHasChanged) {
-    if (labelThatHasChanged != editField_.get() || !editField_) return;
-    // Commit on Enter: Label commits the editor via setText (sendNotification),
-    // while syncEditFieldText() uses dontSendNotification so no feedback loop.
-    if (editField_->isBeingEdited()) return;
-
-    if (!hovering_) editField_->setVisible(false);
-
-    juce::String txt = labelThatHasChanged->getText().trim();
-    txt = txt.replace("db", "").replace("DB", "").replace("dB", "").trim();
-    if (txt.isEmpty()) {
-        syncEditFieldText();
-        return;
+void TransientBox::timerCallback() {
+    updateMeterSmoothing();
+    repaint();
+    // Keep tooltip visible briefly (~1 s) after mouseExit so user can
+    // move onto the label and click the numeric value.
+    if (tooltipDelayActive_) {
+        tooltipDelayMs_ -= 30; // ~30 Hz tick decrement (ms countdown, not tick count)
+        if (tooltipDelayMs_ <= 0) {
+            // Never hide mid-edit: keep waiting while the tooltip value editor is open.
+            bool editing = false;
+            if (auto* ed = findParentComponentOfClass<AccentEditor>()) {
+                if (auto* tip = ed->getHoverTooltip())
+                    editing = tip->isEditingValue();
+            }
+            if (editing) {
+                tooltipDelayMs_ = 1000;
+            } else {
+                tooltipDelayActive_ = false;
+                tooltipDelayMs_ = 0;
+                tooltipShouldShow_ = false;
+                if (auto* ed = findParentComponentOfClass<AccentEditor>()) {
+                    if (auto* tip = ed->getHoverTooltip()) tip->hideTip();
+                }
+            }
+        }
     }
-    double parsed = txt.getDoubleValue();
-    // Reject non-numeric input (getDoubleValue returns 0 for garbage without '0')
-    if (juce::approximatelyEqual(parsed, 0.0) && !txt.containsChar('0')) {
-        syncEditFieldText();
-        return;
-    }
-    float db = juce::jlimit(dbRangeFloor(), dbRangeCeil(), (float)parsed);
-    setDb(db); // single source of truth: jlimit + APVTS + updateGeometry + syncEditFieldText
 }
-
-void TransientBox::editorShown(juce::Label* label, juce::TextEditor& editor) {
-    if (label != editField_.get()) return;
-    // Keep the popup editor borderless and dark to match the box.
-    editor.setColour(juce::TextEditor::backgroundColourId,
-                     juce::Colour(0xFF1A1C22).withAlpha(0.95f));
-    editor.setColour(juce::TextEditor::textColourId, Theme::textDim());
-    editor.setColour(juce::TextEditor::outlineColourId, juce::Colours::transparentBlack);
-    editor.setColour(juce::TextEditor::focusedOutlineColourId, juce::Colours::transparentBlack);
-    editor.setColour(juce::TextEditor::highlightColourId, Theme::textDim().withAlpha(0.25f));
-    editor.setJustification(juce::Justification::centred);
-    editor.selectAll();
-}
-
-void TransientBox::timerCallback() { repaint(); }
 
 } // namespace accent::gui

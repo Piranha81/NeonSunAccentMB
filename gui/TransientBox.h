@@ -8,7 +8,7 @@ namespace accent::gui {
 
 class TransientBox final : public juce::Component,
                            private juce::AudioProcessorValueTreeState::Listener,
-                           private juce::Label::Listener {
+                           private juce::Timer {
 public:
     enum class Kind { Attack, Sustain };
     TransientBox(juce::AudioProcessorValueTreeState& apvts,
@@ -24,25 +24,29 @@ public:
     void mouseDrag(const juce::MouseEvent& e) override;
     void mouseUp(const juce::MouseEvent&) override;
     void mouseDoubleClick(const juce::MouseEvent&) override;
-    void timerCallback();
+    void timerCallback() override; // meter smoothing only — never geometry
 
     void setNeutralBounds(juce::Rectangle<int> r);
     void updateGeometry(); // immediate, no smoothing/timers
 
+    // Tooltip value display/commit: same user parameter, formatted identically
+    // to the hover second line. No duplicate state.
+    juce::String getDisplayValue() const;
+    void setDisplayValue(float db);
+    // Tooltip hover persistence, driven by HoverTooltip mouse events.
+    void cancelTooltipHide();
+    void scheduleTooltipHide();
+
 private:
     void parameterChanged(const juce::String& parameterID, float newValue) override;
-    void labelTextChanged(juce::Label* labelThatHasChanged) override;
-    void editorShown(juce::Label* label, juce::TextEditor& editor) override;
 
     float getDb() const; // user-set parameter value (drives box geometry only)
     void setDb(float db);
     bool isEnabled() const;
     float getMeter() const; // legacy linear (unused for geometry)
-    // Actual real-time DSP processing amount in dB for the future meter.
-    // Reads SharedState::{attack,sustain}ProcDb (audio thread); 0 = none.
-    // Not used by paint/geometry in this step — exposed for later visualization.
     float getProcDb() const;
-    juce::String getLabel() const { return kind_ == Kind::Attack ? "A" : "S"; }
+    void updateMeterSmoothing();
+    float smoothedProcDb_ = 0.0f;
     float dbRangeFloor() const;
     float dbRangeCeil() const;
 
@@ -59,10 +63,13 @@ private:
     juce::Rectangle<int> neutralBounds_;
     bool hasNeutral_ = false;
 
-    // Editable numeric parameter field (hover-only) — alternative input to the
-    // existing APVTS parameter. No new param, no separate state.
-    std::unique_ptr<juce::Label> editField_;
-    void syncEditFieldText();
+    // 1-second tooltip persistence after mouseExit (only visibility).
+    int tooltipDelayMs_ = 0; // ms countdown (30 Hz tick ≈ 30 ms decrement)
+    bool tooltipDelayActive_ = false;
+    bool tooltipShouldShow_ = false;
+
+    // Two-line hover label (name + signed user dB) via the shared tooltip.
+    void showHoverTip();
 };
 
 } // namespace accent::gui
