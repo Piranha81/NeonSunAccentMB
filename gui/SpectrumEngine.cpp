@@ -336,7 +336,7 @@ void SpectrumEngine::mergePublish(double dtSec) {
     if (cfg == nullptr || cfg->bins.size() != (std::size_t)kDisplayBins) return;
 
     const AnalyzerSettings& s = cfg->settings;
-    const float release = juce::jlimit(10.0f, 2000.0f, s.speedMs);
+    const float release = juce::jlimit(10.0f, 3000.0f, s.speedMs);
     const float aAtt = dsp::ballisticAlpha((float)dtSec, kAttackMs);
     const float aRel = dsp::ballisticAlpha((float)dtSec, release);
 
@@ -368,7 +368,7 @@ void SpectrumEngine::mergePublish(double dtSec) {
         density += agg(e.hf, hfRt_.mag, cfg->hfInvBinHz);
         // Single log conversion per display bin per frame; tilt rotates the
         // display around the 1 kHz pivot, applied once after the merge.
-        float db = 10.0f * std::log10(density + 1e-24) + e.tiltDb;
+        float db = 10.0f * (float)std::log10(density + 1e-24) + e.tiltDb;
         if (db < kFloorDb) db = kFloorDb;
         if (db > 0.0f) db = 0.0f;
 

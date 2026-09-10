@@ -57,10 +57,11 @@ inline constexpr float kAttackMs = 10.0f;
 // message thread; the bench builds it directly. No APVTS dependency here.
 struct AnalyzerSettings {
     int fftSize = 8192;         // LF path: 2048 / 4096 / 8192 / 16384
-    float speedMs = 300.0f;     // release/averaging time: 50..1000
+    float speedMs = 300.0f;     // release/averaging time: 50..3000
     float smoothOct = 0.0f;     // fractional-octave smoothing: 0 = off
     float tiltDbPerOct = 4.5f;  // 0 / 3 / 4.5 / 6
-    int rangeDb = 90;           // 60 / 90 / 120 (paint mapping + floor only)
+    // Note: the Top/Bottom display window lives in the component only
+    // (APVTS -> SpectrumAnalyzer); the engine always works unclipped.
 };
 
 // One published frame: display-bin dB values, per-bin empty mask (no FFT

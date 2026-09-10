@@ -30,29 +30,39 @@ float binNorm(int b) noexcept {
 
 // Message thread: APVTS choices -> plain engine settings (engine stays
 // APVTS-free so the headless bench can drive it directly).
+int choiceIdx(juce::AudioProcessorValueTreeState& apvts, const juce::String& id,
+              int fallback) {
+    if (auto* p = dynamic_cast<juce::AudioParameterChoice*>(apvts.getParameter(id)))
+        return p->getIndex();
+    return fallback;
+}
+
 AnalyzerSettings readAnalyzerSettings(juce::AudioProcessorValueTreeState& apvts) {
     AnalyzerSettings s;
-    auto choice = [&](const juce::String& id, int fallback) {
-        if (auto* p = dynamic_cast<juce::AudioParameterChoice*>(apvts.getParameter(id)))
-            return p->getIndex();
-        return fallback;
-    };
-    auto value = [&](const juce::String& id, float fallback) {
-        if (auto* v = apvts.getRawParameterValue(id))
-            return v->load();
-        return fallback;
-    };
-    const int fftIdx = choice(params::ids::specFftSize, 2);
+    const int fftIdx = choiceIdx(apvts, params::ids::specFftSize, 2);
     const int fftSizes[] = { 2048, 4096, 8192, 16384 };
     s.fftSize = fftSizes[juce::jlimit(0, 3, fftIdx)];
-    s.speedMs = value(params::ids::specSpeed, 300.0f);
+    if (auto* v = apvts.getRawParameterValue(params::ids::specSpeed))
+        s.speedMs = v->load();
     const float smooths[] = { 0.0f, 1.0f / 12.0f, 1.0f / 6.0f, 1.0f / 3.0f, 1.0f };
-    s.smoothOct = smooths[juce::jlimit(0, 4, choice(params::ids::specSmooth, 0))];
+    s.smoothOct = smooths[juce::jlimit(0, 4, choiceIdx(apvts, params::ids::specSmooth, 1))];
     const float tilts[] = { 0.0f, 3.0f, 4.5f, 6.0f };
-    s.tiltDbPerOct = tilts[juce::jlimit(0, 3, choice(params::ids::specTiltDb, 2))];
-    const int rangeIdx = choice(params::ids::specRange, 1);
-    s.rangeDb = (rangeIdx == 0) ? 60 : ((rangeIdx == 2) ? 120 : 90);
+    s.tiltDbPerOct = tilts[juce::jlimit(0, 3, choiceIdx(apvts, params::ids::specTiltDb, 2))];
     return s;
+}
+
+// Display window from the Range group. The Top/Bottom item ranges are
+// disjoint by construction (top >= -40 > -60 >= bottom), so bottomDb <
+// topDb always holds through the UI; the guard covers stale programmatic
+// state by pulling Bottom to the nearest valid value.
+void readDisplayWindow(juce::AudioProcessorValueTreeState& apvts, float& topDb,
+                       float& bottomDb) {
+    const float tops[] = { 0.0f, -10.0f, -20.0f, -30.0f, -40.0f };
+    const float bottoms[] = { -60.0f, -70.0f, -80.0f, -90.0f,
+                              -100.0f, -110.0f, -120.0f, -130.0f };
+    topDb = tops[juce::jlimit(0, 4, choiceIdx(apvts, params::ids::specTop, 0))];
+    bottomDb = bottoms[juce::jlimit(0, 7, choiceIdx(apvts, params::ids::specBottom, 3))];
+    if (!(bottomDb < topDb)) bottomDb = topDb - 10.0f;
 }
 
 } // namespace
@@ -64,7 +74,7 @@ SpectrumAnalyzer::SpectrumAnalyzer(juce::AudioProcessorValueTreeState& apvts,
         binNorm_[(std::size_t)b] = binNorm(b);
     static const juce::StringArray kSpecIds = {
         params::ids::specFftSize, params::ids::specSpeed, params::ids::specSmooth,
-        params::ids::specTiltDb, params::ids::specRange,
+        params::ids::specTiltDb, params::ids::specTop, params::ids::specBottom,
     };
     for (const auto& id : kSpecIds)
         apvts_.addParameterListener(id, this);
@@ -77,7 +87,7 @@ SpectrumAnalyzer::~SpectrumAnalyzer() {
     stopTimer();
     static const juce::StringArray kSpecIds = {
         params::ids::specFftSize, params::ids::specSpeed, params::ids::specSmooth,
-        params::ids::specTiltDb, params::ids::specRange,
+        params::ids::specTiltDb, params::ids::specTop, params::ids::specBottom,
     };
     for (const auto& id : kSpecIds)
         apvts_.removeParameterListener(id, this);
@@ -91,7 +101,8 @@ void SpectrumAnalyzer::parameterChanged(const juce::String& id, float) {
 
 void SpectrumAnalyzer::applySettings() {
     const AnalyzerSettings s = readAnalyzerSettings(apvts_);
-    rangeDb_ = s.rangeDb;
+    readDisplayWindow(apvts_, topDb_, bottomDb_);
+    gridDirty_ = true;
     engine_.setSettings(s);
 }
 
@@ -164,21 +175,25 @@ void SpectrumAnalyzer::paintGrid(juce::Graphics& g, juce::Rectangle<float> bound
             g.fillRect(juce::Rectangle<float>(x, bounds.getY(), 0.5f, h));
         }
     }
-    // horizontal grid — dB scale 0 top to -140 bottom, every 10 dB, same style, starts after numeric label
+    // Horizontal grid + dB labels: exact 10 dB steps from Top to Bottom,
+    // inclusive, using the same mapping as the curve (no hardcoded levels).
+    const float gridSpan = juce::jmax(1.0f, topDb_ - bottomDb_);
+    auto dbGridToY = [&](float db) {
+        const float n = (topDb_ - db) / gridSpan;
+        return bounds.getY() + juce::jlimit(0.0f, 1.0f, n) * bounds.getHeight();
+    };
+    const int gridTop = (int)std::lround(topDb_);
+    const int gridBottom = (int)std::lround(bottomDb_);
     {
         g.setColour(Theme::grid());
-        auto dbGridToY = [&](float db) {
-            float norm = (db + 140.0f) / 140.0f;
-            return bounds.getBottom() - norm * bounds.getHeight();
-        };
-        const int labelW = 32;
+        const int labelW = 38;
         const int gap = 4;
-        for (int db = 0; db >= -140; db -= 10) {
-            float y = dbGridToY((float)db);
-            float startX = bounds.getX();
-            if (db != -140) startX = bounds.getX() + 4 + labelW + gap; // couple pixels gap after label
-            float w = bounds.getRight() - startX;
-            g.fillRect(juce::Rectangle<float>(startX, y, w, 0.5f));
+        const float startX = bounds.getX() + 4.0f + (float)labelW + (float)gap;
+        const float w = bounds.getRight() - startX;
+        for (int db = gridTop; db >= gridBottom; db -= 10) {
+            const float y = dbGridToY((float)db);
+            if (w > 0.0f)
+                g.fillRect(juce::Rectangle<float>(startX, y, w, 0.5f));
         }
     }
 
@@ -203,18 +218,14 @@ void SpectrumAnalyzer::paintGrid(juce::Graphics& g, juce::Rectangle<float> bound
             }
         }
     }
-    // dB labels — same style as freq labels, numeric only, no -140, gap before grid line
+    // dB labels — same style as freq labels, Top..Bottom step 10, inclusive.
     {
         g.setColour(Theme::textDim().withAlpha(0.5f));
         g.setFont(juce::FontOptions(15.0f));
-        auto dbGridToY = [&](float db) {
-            float norm = (db + 140.0f) / 140.0f;
-            return bounds.getBottom() - norm * bounds.getHeight();
-        };
-        for (int db = 0; db >= -130; db -= 10) {
-            float y = dbGridToY((float)db);
+        for (int db = gridTop; db >= gridBottom; db -= 10) {
+            const float y = dbGridToY((float)db);
             juce::String t = juce::String(db);
-            juce::Rectangle<int> r((int)bounds.getX() + 4, (int)y - 6, 32, 12);
+            juce::Rectangle<int> r((int)bounds.getX() + 4, (int)y - 6, 38, 12);
             if (r.getY() < (int)bounds.getY()) r.setY((int)bounds.getY());
             if (r.getBottom() > (int)bounds.getBottom()) r.setY((int)bounds.getBottom() - 12);
             g.drawText(t, r, juce::Justification::centredLeft);
@@ -227,69 +238,113 @@ void SpectrumAnalyzer::rebuildCurve(juce::Rectangle<float> bounds) {
     fillPath_.clear();
     hasCurve_ = false;
     if (!hasFrame_ || !frame_.hasSignal || bounds.getWidth() < 1.0f) return;
+    const float span = topDb_ - bottomDb_;
+    if (!(span > 0.0f)) return;
 
-    const float range = (float)juce::jmax(20, rangeDb_);
+    // Display mapping, shared with grid/labels/fill: normalizedY gives 0 at
+    // Top and 1 at Bottom; values outside clip to the plot edges.
     auto dbToY = [&](float db) {
-        const float c = juce::jlimit(-range, 0.0f, db);
-        const float norm = (c + range) / range;
-        return bounds.getBottom() - norm * bounds.getHeight();
+        const float n = (topDb_ - db) / span;
+        return bounds.getY() + juce::jlimit(0.0f, 1.0f, n) * bounds.getHeight();
+    };
+    // +1 above Top, 0 inside, -1 below Bottom.
+    auto classify = [&](float db) {
+        return (db > topDb_) ? 1 : ((db < bottomDb_) ? -1 : 0);
     };
 
     // Per-pixel stroke: bins are aggregated per screen column (max dB wins),
     // so the trace is continuous with no bin-quantization steps. Bins with
     // no contributing FFT bins break the path and are never rendered.
+    // Segments whose endpoints are both outside the SAME side are omitted,
+    // so narrow windows never show artificial lines along the plot edge;
+    // each fill subpath drops vertically to the bottom (no diagonal tail).
     const float x0 = bounds.getX();
     const float w = bounds.getWidth();
     bool penDown = false;
     bool any = false;
     int curCol = -1;
-    float bestY = 0.0f; // loudest (min y) in the pending column
-    float firstX = x0, endX = x0;
-    const auto drawColPoint = [&](int col, float y) {
-        const float x = x0 + juce::jlimit(0.0f, w - 1.0f, (float)col);
-        const float yc = juce::jlimit(bounds.getY(), bounds.getBottom(), y);
-        if (!penDown) {
-            curvePath_.startNewSubPath(x, yc);
-            penDown = true;
-            firstX = x;
-        } else {
-            curvePath_.lineTo(x, yc);
-        }
-        endX = x;
+    float bestDb = 0.0f; // loudest in the pending column
+    float subFirstX = x0, lastX = x0;
+    int prevCls = 0;
+    bool havePrev = false;
+    const auto colX = [&](int col) {
+        return x0 + juce::jlimit(0.0f, w - 1.0f, (float)col);
+    };
+    const auto startSub = [&](float x, float y) {
+        curvePath_.startNewSubPath(x, y);
+        fillPath_.startNewSubPath(x, y);
+        penDown = true;
+        subFirstX = x;
+        lastX = x;
         any = true;
+    };
+    const auto lineSub = [&](float x, float y) {
+        curvePath_.lineTo(x, y);
+        fillPath_.lineTo(x, y);
+        lastX = x;
+    };
+    const auto endSub = [&] {
+        if (!penDown) return;
+        fillPath_.lineTo(lastX, bounds.getBottom());
+        fillPath_.lineTo(subFirstX, bounds.getBottom());
+        fillPath_.closeSubPath();
+        penDown = false;
+    };
+    const auto emitCol = [&](int col, float db) {
+        const float x = colX(col);
+        const float y = dbToY(db);
+        if (!penDown) startSub(x, y);
+        else lineSub(x, y);
     };
     for (int b = 0; b < kDisplayBins; ++b) {
         if (frame_.empty[(std::size_t)b]) {
             if (curCol >= 0) {
-                drawColPoint(curCol, bestY);
+                emitCol(curCol, bestDb);
+                prevCls = classify(bestDb);
+                havePrev = true;
                 curCol = -1;
             }
-            penDown = false; // break: empty bins are never rendered
+            endSub(); // break: empty bins are never rendered
+            havePrev = false;
             continue;
         }
-        const float y = dbToY(frame_.db[(std::size_t)b]);
+        const float db = frame_.db[(std::size_t)b];
         int col = (int)(binNorm_[(std::size_t)b] * w);
         if (col < 0) col = 0;
         if (col > (int)w) col = (int)w;
         if (curCol < 0) {
             curCol = col;
-            bestY = y;
+            bestDb = db;
         } else if (col == curCol) {
-            if (y < bestY) bestY = y;
+            if (db > bestDb) bestDb = db;
         } else {
-            drawColPoint(curCol, bestY);
+            const int cCls = classify(bestDb);
+            if (penDown && havePrev && prevCls == cCls && cCls != 0) {
+                // Both outside the same side: omit the segment, but anchor
+                // the next subpath at the clipped edge so re-entry connects.
+                endSub();
+                startSub(colX(curCol), dbToY(bestDb));
+            } else {
+                emitCol(curCol, bestDb);
+            }
+            prevCls = cCls;
+            havePrev = true;
             curCol = col;
-            bestY = y;
+            bestDb = db;
         }
     }
-    if (curCol >= 0) drawColPoint(curCol, bestY);
-    if (!any) return;
-    // Fill drops vertically at the last drawn point: no diagonal tail.
-    fillPath_ = curvePath_;
-    fillPath_.lineTo(endX, bounds.getBottom());
-    fillPath_.lineTo(firstX, bounds.getBottom());
-    fillPath_.closeSubPath();
-    hasCurve_ = true;
+    if (curCol >= 0) {
+        const int cCls = classify(bestDb);
+        if (penDown && havePrev && prevCls == cCls && cCls != 0) {
+            endSub();
+            startSub(colX(curCol), dbToY(bestDb));
+            endSub();
+        } else {
+            emitCol(curCol, bestDb);
+        }
+    }
+    endSub();
+    hasCurve_ = any;
 }
 
 void SpectrumAnalyzer::paint(juce::Graphics& g) {

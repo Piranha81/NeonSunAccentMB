@@ -83,17 +83,23 @@ juce::AudioProcessorValueTreeState::ParameterLayout createLayout() {
             juce::AudioParameterChoiceAttributes{}.withAutomatable(false));
     };
     const auto nonAutoFloat = [](const String& id, const String& name, float lo,
-                                 float hi, float step, float defVal) {
+                                 float hi, float step, float defVal,
+                                 float skewCentre = 0.0f) {
+        juce::NormalisableRange<float> range(lo, hi, step);
+        if (skewCentre > lo && skewCentre < hi)
+            range.setSkewForCentre(skewCentre); // logarithmic slider feel
         return std::make_unique<juce::AudioParameterFloat>(
-            id, name, juce::NormalisableRange<float>(lo, hi, step), defVal,
+            id, name, range, defVal,
             juce::AudioParameterFloatAttributes{}.withAutomatable(false));
     };
 
     layout.add(nonAutoChoice(ids::specFftSize, "Spectrum FFT Size", specFftSizeItems(), 2));
-    layout.add(nonAutoFloat(ids::specSpeed, "Spectrum Speed", 50.0f, 1000.0f, 1.0f, 300.0f));
-    layout.add(nonAutoChoice(ids::specSmooth, "Spectrum Smoothing", specSmoothItems(), 0));
+    layout.add(nonAutoFloat(ids::specSpeed, "Spectrum Average Time", 50.0f, 3000.0f,
+                            1.0f, 300.0f, 300.0f));
+    layout.add(nonAutoChoice(ids::specSmooth, "Spectrum Smoothing", specSmoothItems(), 1));
     layout.add(nonAutoChoice(ids::specTiltDb, "Spectrum Tilt", specTiltDbItems(), 2));
-    layout.add(nonAutoChoice(ids::specRange, "Spectrum Range", specRangeItems(), 1));
+    layout.add(nonAutoChoice(ids::specTop, "Spectrum Top", specTopItems(), 0));
+    layout.add(nonAutoChoice(ids::specBottom, "Spectrum Bottom", specBottomItems(), 3));
 
     return layout;
 }

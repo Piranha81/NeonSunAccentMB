@@ -9,7 +9,8 @@
 
 namespace accent::gui {
 
-SpectrumSettingsOverlay::SpectrumSettingsOverlay(juce::AudioProcessorValueTreeState& apvts) {
+SpectrumSettingsOverlay::SpectrumSettingsOverlay(juce::AudioProcessorValueTreeState& apvts)
+    : apvts_(apvts) {
     setVisible(false);
     setWantsKeyboardFocus(true);
     setInterceptsMouseClicks(true, true);
@@ -34,7 +35,11 @@ SpectrumSettingsOverlay::SpectrumSettingsOverlay(juce::AudioProcessorValueTreeSt
     setupLabel(smoothLabel_);
     setupLabel(tiltLabel_);
     setupLabel(rangeLabel_);
-    for (auto* l : { &fftLabel_, &speedLabel_, &smoothLabel_, &tiltLabel_, &rangeLabel_ })
+    setupLabel(topLabel_);
+    setupLabel(bottomLabel_);
+    rangeLabel_.setColour(juce::Label::textColourId, Theme::text());
+    for (auto* l : { &fftLabel_, &speedLabel_, &smoothLabel_, &tiltLabel_,
+                      &rangeLabel_, &topLabel_, &bottomLabel_ })
         addAndMakeVisible(l);
 
     auto setupCombo = [](juce::ComboBox& c) {
@@ -43,18 +48,21 @@ SpectrumSettingsOverlay::SpectrumSettingsOverlay(juce::AudioProcessorValueTreeSt
         c.setColour(juce::ComboBox::outlineColourId, Theme::hairline());
         c.setColour(juce::ComboBox::arrowColourId, Theme::textDim());
     };
-    for (auto* c : { &fftBox_, &smoothBox_, &tiltBox_, &rangeBox_ }) {
+    for (auto* c : { &fftBox_, &smoothBox_, &tiltBox_, &topBox_, &bottomBox_ }) {
         setupCombo(*c);
         addAndMakeVisible(c);
     }
     fftBox_.addItemList(params::specFftSizeItems(), 1);
     smoothBox_.addItemList(params::specSmoothItems(), 1);
     tiltBox_.addItemList(params::specTiltDbItems(), 1);
-    rangeBox_.addItemList(params::specRangeItems(), 1);
+    topBox_.addItemList(params::specTopItems(), 1);
+    bottomBox_.addItemList(params::specBottomItems(), 1);
 
+    // Average Time stays in milliseconds at all values ("1000 ms", never "1 s").
     speedSlider_.setSliderStyle(juce::Slider::LinearHorizontal);
     speedSlider_.setTextBoxStyle(juce::Slider::TextBoxRight, false, 72, 20);
     speedSlider_.setTextValueSuffix(" ms");
+    speedSlider_.setNumDecimalPlacesToDisplay(0);
     speedSlider_.setColour(juce::Slider::thumbColourId, Theme::accent());
     speedSlider_.setColour(juce::Slider::trackColourId, Theme::hairline());
     speedSlider_.setColour(juce::Slider::backgroundColourId, Theme::surface0());
@@ -63,16 +71,34 @@ SpectrumSettingsOverlay::SpectrumSettingsOverlay(juce::AudioProcessorValueTreeSt
     speedSlider_.setColour(juce::Slider::textBoxOutlineColourId, Theme::hairline());
     addAndMakeVisible(speedSlider_);
 
+    resetButton_.setButtonText("Reset");
+    resetButton_.setWantsKeyboardFocus(false);
+    resetButton_.onClick = [this] { resetAnalyzerSettings(); };
+    addAndMakeVisible(resetButton_);
+
     fftAtt_ = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(
-        apvts, params::ids::specFftSize, fftBox_);
+        apvts_, params::ids::specFftSize, fftBox_);
     speedAtt_ = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(
-        apvts, params::ids::specSpeed, speedSlider_);
+        apvts_, params::ids::specSpeed, speedSlider_);
     smoothAtt_ = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(
-        apvts, params::ids::specSmooth, smoothBox_);
+        apvts_, params::ids::specSmooth, smoothBox_);
     tiltAtt_ = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(
-        apvts, params::ids::specTiltDb, tiltBox_);
-    rangeAtt_ = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(
-        apvts, params::ids::specRange, rangeBox_);
+        apvts_, params::ids::specTiltDb, tiltBox_);
+    topAtt_ = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(
+        apvts_, params::ids::specTop, topBox_);
+    bottomAtt_ = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(
+        apvts_, params::ids::specBottom, bottomBox_);
+}
+
+void SpectrumSettingsOverlay::resetAnalyzerSettings() {
+    // Analyzer display/analysis settings only — no DSP, mix, or plugin state.
+    static const juce::String ids[] = {
+        params::ids::specFftSize, params::ids::specSpeed, params::ids::specSmooth,
+        params::ids::specTiltDb, params::ids::specTop, params::ids::specBottom,
+    };
+    for (const auto& id : ids)
+        if (auto* p = apvts_.getParameter(id))
+            p->setValueNotifyingHost(p->getDefaultValue());
 }
 
 void SpectrumSettingsOverlay::showPanel() {
@@ -101,7 +127,7 @@ void SpectrumSettingsOverlay::resized() {
     const int gap = 8;
     const int pad = 18;
     const int titleH = 30;
-    const int rows = 5;
+    const int rows = 8; // fft, speed, smooth, tilt, range section, top, bottom, reset
     const int cardH = pad * 2 + titleH + 4 + rows * (rowH + gap) - gap;
     cardBounds_ = juce::Rectangle<int>(0, 0, cardW, cardH);
     cardBounds_.setCentre(getLocalBounds().getCentre());
@@ -123,7 +149,11 @@ void SpectrumSettingsOverlay::resized() {
     placeRow(speedLabel_, speedSlider_);
     placeRow(smoothLabel_, smoothBox_);
     placeRow(tiltLabel_, tiltBox_);
-    placeRow(rangeLabel_, rangeBox_);
+    rangeLabel_.setBounds(cardBounds_.getX() + pad, y, cardW - pad * 2, rowH);
+    y += rowH + gap;
+    placeRow(topLabel_, topBox_);
+    placeRow(bottomLabel_, bottomBox_);
+    resetButton_.setBounds(ctlX, y, ctlW, rowH);
 }
 
 void SpectrumSettingsOverlay::mouseDown(const juce::MouseEvent& e) {

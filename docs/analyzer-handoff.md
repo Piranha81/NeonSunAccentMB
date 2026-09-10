@@ -20,17 +20,19 @@ Hidden editor: worker sleeps, timer watchdog only (zero analysis cost).
 
 ## APVTS IDs (`spec_*`, all non-automatable)
 `spec_fft_size` 2048/4096/8192/16384 (def 8192) — LF path.
-`spec_speed` 50–1000 ms (def 300) — release/averaging time.
-`spec_smooth` Off/1-12/1-6/1-3/1-1 oct (def Off).
+`spec_speed` 50–3000 ms log (def 300) — release/averaging time.
+`spec_smooth` Off/1-12/1-6/1-3/1-1 oct (def 1/12 octave).
 `spec_tilt_db` 0/3/4.5/6 dB/oct (def 4.5).
-`spec_range` 60/90/120 dB (def 90) — paint zoom only.
+`spec_top` 0..-40 (def 0) + `spec_bottom` -60..-130 (def -90): paint window.
 Fixed: Hann, 75 % overlap, 10 ms attack, HF 1024, Live, xover 400 Hz.
-Old v1 IDs removed; stale state falls back to defaults (schema still v1).
+Old IDs removed (incl. `spec_range`); stale state falls back to defaults.
+Reset button writes layout defaults via setValueNotifyingHost (no UndoManager).
 
 ## Known limitations
 - Display unit is dBFS/Hz: sub-bin tones read low by 10·log10(binHz)
   (≈ −7.7 dB LF / −16.7 dB HF @48 kHz); continuum/tilt unaffected.
-- dB grid backdrop is fixed −140 dB while Range zooms the curve mapping.
+- Narrow Top/Bottom windows clip the curve at the plot edges (by design);
+  same-side runs are omitted, never drawn along the edge.
 - FFT-size switches shift pure-tone levels (density physics), not noise.
 - Default CPU ≈ 2.2 % on the slow CI VM (FFT-bound, JUCE scalar FFT);
   ≈ 0.5–1 % projected on desktop hardware.
