@@ -23,7 +23,7 @@ Hidden editor: worker sleeps, timer watchdog only (zero analysis cost).
 `spec_speed` 50–3000 ms log (def 300) — release/averaging time.
 `spec_smooth` Off/1-12/1-6/1-3/1-1 oct (def 1/12 octave).
 `spec_tilt_db` 0/3/4.5/6 dB/oct (def 4.5).
-`spec_top` 0..-40 (def 0) + `spec_bottom` -60..-130 (def -90): paint window.
+`spec_top` 0..-40 (def -20) + `spec_bottom` -60..-130 (def -100): paint window.
 Fixed: Hann, 75 % overlap, 10 ms attack, HF 1024, Live, xover 400 Hz.
 Old IDs removed (incl. `spec_range`); stale state falls back to defaults.
 Reset button writes layout defaults via setValueNotifyingHost (no UndoManager).

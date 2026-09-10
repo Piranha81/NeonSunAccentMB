@@ -98,8 +98,8 @@ juce::AudioProcessorValueTreeState::ParameterLayout createLayout() {
                             1.0f, 300.0f, 300.0f));
     layout.add(nonAutoChoice(ids::specSmooth, "Spectrum Smoothing", specSmoothItems(), 1));
     layout.add(nonAutoChoice(ids::specTiltDb, "Spectrum Tilt", specTiltDbItems(), 2));
-    layout.add(nonAutoChoice(ids::specTop, "Spectrum Top", specTopItems(), 0));
-    layout.add(nonAutoChoice(ids::specBottom, "Spectrum Bottom", specBottomItems(), 3));
+    layout.add(nonAutoChoice(ids::specTop, "Spectrum Top", specTopItems(), 2));
+    layout.add(nonAutoChoice(ids::specBottom, "Spectrum Bottom", specBottomItems(), 4));
 
     return layout;
 }

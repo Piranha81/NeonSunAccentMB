@@ -167,7 +167,12 @@ void AccentLookAndFeel::drawButtonText(juce::Graphics& g, juce::TextButton& butt
             g.setFont(juce::FontOptions(26.0f, juce::Font::bold)); // was 16.0 -> 26.0 hard-coded
         }
     }
-    g.drawText(button.getButtonText(), button.getLocalBounds(), juce::Justification::centred, false);
+    float yOff = 0.0f; // per-button optical nudge, e.g. panel close "x"
+    if (button.getProperties().contains("textYOffsetPx"))
+        yOff = (float)button.getProperties()["textYOffsetPx"];
+    g.drawText(button.getButtonText(),
+               button.getLocalBounds().toFloat().translated(0.0f, yOff),
+               juce::Justification::centred, false);
 }
 
 void AccentLookAndFeel::drawToggleButton(juce::Graphics& g, juce::ToggleButton& button,

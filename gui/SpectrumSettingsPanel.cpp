@@ -21,6 +21,7 @@ SpectrumSettingsOverlay::SpectrumSettingsOverlay(juce::AudioProcessorValueTreeSt
     addAndMakeVisible(titleLabel_);
 
     closeButton_.setButtonText(juce::String::fromUTF8(u8"\u00d7"));
+    closeButton_.getProperties().set("textYOffsetPx", -3.0); // "x" glyph sits low
     closeButton_.setWantsKeyboardFocus(false);
     closeButton_.onClick = [this] { hidePanel(); };
     addAndMakeVisible(closeButton_);

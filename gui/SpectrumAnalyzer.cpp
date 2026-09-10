@@ -60,8 +60,8 @@ void readDisplayWindow(juce::AudioProcessorValueTreeState& apvts, float& topDb,
     const float tops[] = { 0.0f, -10.0f, -20.0f, -30.0f, -40.0f };
     const float bottoms[] = { -60.0f, -70.0f, -80.0f, -90.0f,
                               -100.0f, -110.0f, -120.0f, -130.0f };
-    topDb = tops[juce::jlimit(0, 4, choiceIdx(apvts, params::ids::specTop, 0))];
-    bottomDb = bottoms[juce::jlimit(0, 7, choiceIdx(apvts, params::ids::specBottom, 3))];
+    topDb = tops[juce::jlimit(0, 4, choiceIdx(apvts, params::ids::specTop, 2))];
+    bottomDb = bottoms[juce::jlimit(0, 7, choiceIdx(apvts, params::ids::specBottom, 4))];
     if (!(bottomDb < topDb)) bottomDb = topDb - 10.0f;
 }
 
@@ -187,7 +187,7 @@ void SpectrumAnalyzer::paintGrid(juce::Graphics& g, juce::Rectangle<float> bound
     {
         g.setColour(Theme::grid());
         const int labelW = 38;
-        const int gap = 4;
+        const int gap = 2; // grid hugs the dB labels
         const float startX = bounds.getX() + 4.0f + (float)labelW + (float)gap;
         const float w = bounds.getRight() - startX;
         for (int db = gridTop; db >= gridBottom; db -= 10) {

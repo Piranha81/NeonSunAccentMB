@@ -37,8 +37,8 @@ private:
     SpectrumEngine engine_;
     DisplayFrame frame_;
     bool hasFrame_ = false;
-    float topDb_ = 0.0f;    // display window top, dBFS (spec_top)
-    float bottomDb_ = -90.0f; // display window bottom, dBFS (spec_bottom)
+    float topDb_ = -20.0f;   // display window top, dBFS (spec_top)
+    float bottomDb_ = -100.0f; // display window bottom, dBFS (spec_bottom)
     std::array<float, kDisplayBins> binNorm_{}; // x positions 0..1, rate-independent
     juce::Image gridImage_;
     bool gridDirty_ = true;
