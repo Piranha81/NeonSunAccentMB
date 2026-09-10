@@ -1,91 +1,139 @@
-// SpectrumAnalyzer.cpp
+// SpectrumAnalyzer.cpp — engine-backed spectrum display.
+//
+// Display-only: a 30 Hz timer pulls the latest published DisplayFrame from
+// the worker-thread engine and repaints. No audio data, ring access, FFT, or
+// allocation happens here (or on the audio thread).
 #include "SpectrumAnalyzer.h"
 #include "AccentLookAndFeel.h"
+#include "../plugin/AudioParameters.h"
+
 #include <algorithm>
 #include <cmath>
 
 namespace accent::gui {
 
-SpectrumAnalyzer::SpectrumAnalyzer(plugin::SharedState& shared) : shared_(shared) {
-    magnitudes_.fill(-100.0f);
-    smoothed_.fill(-100.0f);
+namespace {
+
+// Display-bin center frequencies must match the engine merge tables:
+// fc(b) = 20 * 1000^((b + 0.5) / 512). x positions use the same log mapping
+// as the grid labels below (20 Hz..24 kHz across the width) so the curve
+// always aligns with the frequency labels.
+constexpr float kMapMinHz = 20.0f;
+constexpr float kMapMaxHz = 24000.0f;
+
+float binNorm(int b) noexcept {
+    const double fc = 20.0 * std::pow(1000.0, ((double)b + 0.5) / (double)kDisplayBins);
+    const double n = (std::log10(fc) - std::log10((double)kMapMinHz))
+                   / (std::log10((double)kMapMaxHz) - std::log10((double)kMapMinHz));
+    return (float)n;
+}
+
+// Message thread: APVTS choices -> plain engine settings (engine stays
+// APVTS-free so the headless bench can drive it directly).
+AnalyzerSettings readAnalyzerSettings(juce::AudioProcessorValueTreeState& apvts) {
+    AnalyzerSettings s;
+    auto choice = [&](const juce::String& id, int fallback) {
+        if (auto* p = dynamic_cast<juce::AudioParameterChoice*>(apvts.getParameter(id)))
+            return p->getIndex();
+        return fallback;
+    };
+    auto value = [&](const juce::String& id, float fallback) {
+        if (auto* v = apvts.getRawParameterValue(id))
+            return v->load();
+        return fallback;
+    };
+    s.lfSize = (choice(params::ids::specLfSize, 1) == 0) ? 8192 : 16384;
+    const int hfIdx = choice(params::ids::specHfSize, 1);
+    s.hfSize = (hfIdx == 0) ? 512 : ((hfIdx == 2) ? 2048 : 1024);
+    const int ovIdx = choice(params::ids::specOverlap, 2);
+    s.overlapPct = (ovIdx == 0) ? 0 : ((ovIdx == 1) ? 50 : ((ovIdx == 2) ? 75 : 87));
+    s.window = (dsp::SpecWindow)choice(params::ids::specWindow, 0);
+    s.attackMs = value(params::ids::specAttack, 15.0f);
+    s.releaseMs = value(params::ids::specRelease, 300.0f);
+    const float tilts[] = { 0.0f, 1.5f, 3.0f, 4.5f, 6.0f };
+    s.tiltDbPerOct = tilts[juce::jlimit(0, 4, choice(params::ids::specTilt, 3))];
+    const int rangeIdx = choice(params::ids::specRange, 1);
+    s.rangeDb = (rangeIdx == 0) ? 60 : ((rangeIdx == 2) ? 120 : 90);
+    s.mode = (AnalyzerMode)choice(params::ids::specMode, 0);
+    s.peakFallDbS = value(params::ids::specPeakFall, 6.0f);
+    return s;
+}
+
+} // namespace
+
+SpectrumAnalyzer::SpectrumAnalyzer(juce::AudioProcessorValueTreeState& apvts,
+                                   plugin::SharedState& shared)
+    : apvts_(apvts), engine_(shared) {
+    for (int b = 0; b < kDisplayBins; ++b)
+        binNorm_[(std::size_t)b] = binNorm(b);
+    static const juce::StringArray kSpecIds = {
+        params::ids::specLfSize, params::ids::specHfSize, params::ids::specOverlap,
+        params::ids::specWindow, params::ids::specAttack, params::ids::specRelease,
+        params::ids::specTilt, params::ids::specRange, params::ids::specMode,
+        params::ids::specPeakFall,
+    };
+    for (const auto& id : kSpecIds)
+        apvts_.addParameterListener(id, this);
+    applySettings();
+    engine_.setRunning(isShowing());
     startTimerHz(30);
 }
 
-void SpectrumAnalyzer::resized() {}
+SpectrumAnalyzer::~SpectrumAnalyzer() {
+    stopTimer();
+    static const juce::StringArray kSpecIds = {
+        params::ids::specLfSize, params::ids::specHfSize, params::ids::specOverlap,
+        params::ids::specWindow, params::ids::specAttack, params::ids::specRelease,
+        params::ids::specTilt, params::ids::specRange, params::ids::specMode,
+        params::ids::specPeakFall,
+    };
+    for (const auto& id : kSpecIds)
+        apvts_.removeParameterListener(id, this);
+}
 
-void SpectrumAnalyzer::pushSamples() {
-    if (!shared_.spectrum) return;
-    const int want = 512;
-    std::array<float, 512> tmp{};
-    std::size_t avail = shared_.spectrum->available();
-    while (avail >= (std::size_t)want) {
-        std::size_t n = shared_.spectrum->read(tmp.data(), want);
-        avail -= n;
-        for (std::size_t i = 0; i < n; ++i) {
-            fifo_[fifoPos_] = tmp[i];
-            if (++fifoPos_ == kFftSize) {
-                // prepare FFT
-                std::copy(fifo_.begin(), fifo_.end(), fftData_.begin());
-                // apply window
-                window_.multiplyWithWindowingTable(fftData_.data(), kFftSize);
-                fft_.performFrequencyOnlyForwardTransform(fftData_.data());
-                for (int j = 0; j < kFftSize / 2; ++j) {
-                    float v = fftData_[j];
-                    float mag = v / (float)kFftSize;
-                    float db = juce::Decibels::gainToDecibels(mag + 1e-9f);
-                    db = juce::jlimit(-100.0f, 0.0f, db);
-                    smoothed_[j] = 0.7f * smoothed_[j] + 0.3f * db;
-                    magnitudes_[j] = smoothed_[j];
-                }
-                // Best-quality hasSignal detection for hiding baseline when silent
-                {
-                    float peak = -100.0f;
-                    for (int j = 1; j < kFftSize / 2; ++j) peak = juce::jmax(peak, magnitudes_[j]);
-                    if (peak > kSilenceThresholdDb) {
-                        hasSignal_ = true;
-                        silenceCounter_ = 0;
-                    } else {
-                        if (++silenceCounter_ > kSilenceFramesToHide) hasSignal_ = false;
-                    }
-                }
-                fifoPos_ = 0;
-                nextFFTBlockReady_ = true;
-            }
-        }
-    }
+void SpectrumAnalyzer::parameterChanged(const juce::String& id, float) {
+    if (!id.startsWith("spec_")) return;
+    // APVTS may call from any thread; marshal to the message thread.
+    juce::MessageManager::callAsync([this] { applySettings(); });
+}
+
+void SpectrumAnalyzer::applySettings() {
+    const AnalyzerSettings s = readAnalyzerSettings(apvts_);
+    rangeDb_ = s.rangeDb;
+    engine_.setSettings(s);
+}
+
+void SpectrumAnalyzer::visibilityChanged() {
+    // Fast path for the hidden case (worker sleeps immediately). The showing
+    // case is enforced by timerCallback below, so a missed notification can
+    // never stall the analyzer: first frame appears within one tick (~33 ms).
+    // Editor close destroys us (RAII joins the worker).
+    engine_.setRunning(isShowing());
 }
 
 void SpectrumAnalyzer::timerCallback() {
-    pushSamples();
-    bool needsRepaint = false;
-    if (nextFFTBlockReady_) {
-        nextFFTBlockReady_ = false;
-        needsRepaint = true;
-    } else if (fifoPos_ > 0) {
-        for (auto& s : smoothed_) s = std::max(-100.0f, s - 0.5f);
-        // Update hasSignal while decaying
-        float peak = -100.0f;
-        for (int j = 1; j < kFftSize / 2; ++j) peak = juce::jmax(peak, smoothed_[j]);
-        if (peak > kSilenceThresholdDb) { hasSignal_ = true; silenceCounter_ = 0; }
-        else if (++silenceCounter_ > kSilenceFramesToHide) hasSignal_ = false;
-        needsRepaint = true;
-    } else {
-        // No fifo progress, still decay hasSignal
-        if (hasSignal_) {
-            float peak = -100.0f;
-            for (int j = 1; j < kFftSize / 2; ++j) peak = juce::jmax(peak, smoothed_[j]);
-            if (peak <= kSilenceThresholdDb && ++silenceCounter_ > kSilenceFramesToHide) {
-                hasSignal_ = false;
-                needsRepaint = true;
-            }
-        }
+    if (!isShowing()) {
+        // Hidden: no snapshot, no repaint, worker asleep — zero analysis
+        // cost. The timer itself stays alive as a cheap watchdog tick.
+        engine_.setRunning(false);
+        return;
     }
-    if (needsRepaint) repaint();
+    engine_.setRunning(true); // idempotent; heals a missed visibilityChanged
+    DisplayFrame f;
+    if (engine_.pullSnapshot(f)) {
+        frame_ = f;
+        hasFrame_ = true;
+        rebuildCurve(getLocalBounds().toFloat());
+        repaint();
+    }
 }
 
-void SpectrumAnalyzer::paint(juce::Graphics& g) {
-    auto bounds = getLocalBounds().toFloat();
+void SpectrumAnalyzer::resized() {
+    gridDirty_ = true;
+    if (hasFrame_) rebuildCurve(getLocalBounds().toFloat());
+}
+
+void SpectrumAnalyzer::paintGrid(juce::Graphics& g, juce::Rectangle<float> bounds) {
     // Fullscreen — edges coincide with plugin window, no rounded container, no margins.
     g.setColour(Theme::surface0());
     g.fillRect(bounds);
@@ -94,9 +142,8 @@ void SpectrumAnalyzer::paint(juce::Graphics& g) {
     g.setColour(Theme::grid());
     g.drawRect(bounds, 0.8f);
 
-    const float sampleRate = 48000.0f;
     const float minFreq = 20.0f;
-    const float maxFreq = sampleRate * 0.5f;
+    const float maxFreq = 24000.0f;
     const float logMin = std::log10(minFreq);
     const float logMax = std::log10(maxFreq);
     const float logRange = logMax - logMin;
@@ -105,10 +152,6 @@ void SpectrumAnalyzer::paint(juce::Graphics& g) {
         float logF = std::log10(juce::jlimit(minFreq, maxFreq, freq));
         float norm = (logF - logMin) / logRange;
         return bounds.getX() + norm * bounds.getWidth();
-    };
-    auto dbToY = [&](float db) {
-        float norm = (db + 100.0f) / 100.0f;
-        return bounds.getBottom() - norm * bounds.getHeight();
     };
 
     // vertical grid — meaningful log-spaced frequencies, all same style
@@ -144,56 +187,6 @@ void SpectrumAnalyzer::paint(juce::Graphics& g) {
             if (db != -140) startX = bounds.getX() + 4 + labelW + gap; // couple pixels gap after label
             float w = bounds.getRight() - startX;
             g.fillRect(juce::Rectangle<float>(startX, y, w, 0.5f));
-        }
-    }
-
-    // If no signal, hide the lighter line entirely (no baseline at -100)
-    if (!hasSignal_) {
-        // Still draw freq labels for context, but no spectrum line/fill
-    } else {
-        // spectrum path — log frequency 20..Nyquist, left-flush, no low-freq ramp
-        juce::Path path;
-        juce::Path fillPath;
-        bool first = true;
-        float firstY = bounds.getBottom();
-
-        // Best-quality left-flush: start exactly at left bound (20Hz) with first valid magnitude,
-        // not at 0Hz bottom. Find first valid bin to seed firstY.
-        int firstValid = -1;
-        for (int i = 1; i < kFftSize / 2; ++i) {
-            float freq = (float)i * sampleRate / (float)kFftSize;
-            if (freq < minFreq || freq > maxFreq) continue;
-            firstValid = i;
-            firstY = juce::jlimit(bounds.getY(), bounds.getBottom(), dbToY(magnitudes_[i]));
-            break;
-        }
-        if (firstValid != -1) {
-            // Start at left edge with first valid Y — horizontal, no diagonal ramp from bottom
-            path.startNewSubPath(bounds.getX(), firstY);
-            first = false;
-            for (int i = firstValid; i < kFftSize / 2; ++i) {
-                float freq = (float)i * sampleRate / (float)kFftSize;
-                if (freq < minFreq || freq > maxFreq) continue;
-                // Skip the firstValid already used as start, line to subsequent points
-                if (i == firstValid) continue;
-                float x = freqToX(freq);
-                float y = juce::jlimit(bounds.getY(), bounds.getBottom(), dbToY(magnitudes_[i]));
-                path.lineTo(x, y);
-            }
-        }
-        if (!first) {
-            // Fill under curve — left edge vertical at firstY, not diagonal from bottom
-            fillPath = path;
-            fillPath.lineTo(bounds.getRight(), bounds.getBottom());
-            fillPath.lineTo(bounds.getX(), bounds.getBottom());
-            fillPath.lineTo(bounds.getX(), firstY);
-            fillPath.closeSubPath();
-
-            juce::Colour fillCol = Theme::spectrumFill().withAlpha(0.18f);
-            g.setColour(fillCol);
-            g.fillPath(fillPath);
-            g.setColour(Theme::spectrumLine().withAlpha(0.85f));
-            g.strokePath(path, juce::PathStrokeType(1.2f));
         }
     }
 
@@ -234,6 +227,60 @@ void SpectrumAnalyzer::paint(juce::Graphics& g) {
             if (r.getBottom() > (int)bounds.getBottom()) r.setY((int)bounds.getBottom() - 12);
             g.drawText(t, r, juce::Justification::centredLeft);
         }
+    }
+}
+
+void SpectrumAnalyzer::rebuildCurve(juce::Rectangle<float> bounds) {
+    curvePath_.clear();
+    fillPath_.clear();
+    hasCurve_ = false;
+    if (!hasFrame_ || !frame_.hasSignal) return;
+
+    const float range = (float)juce::jmax(20, rangeDb_);
+    auto dbToY = [&](float db) {
+        const float c = juce::jlimit(-range, 0.0f, db);
+        const float norm = (c + range) / range;
+        return bounds.getBottom() - norm * bounds.getHeight();
+    };
+
+    // Left-flush: start exactly at the left bound with the first bin value.
+    float firstY = juce::jlimit(bounds.getY(), bounds.getBottom(),
+                                dbToY(frame_.db[0]));
+    curvePath_.startNewSubPath(bounds.getX(), firstY);
+    for (int b = 1; b < kDisplayBins; ++b) {
+        const float x = bounds.getX() + binNorm_[(std::size_t)b] * bounds.getWidth();
+        const float y = juce::jlimit(bounds.getY(), bounds.getBottom(),
+                                     dbToY(frame_.db[(std::size_t)b]));
+        curvePath_.lineTo(x, y);
+    }
+    fillPath_ = curvePath_;
+    fillPath_.lineTo(bounds.getRight(), bounds.getBottom());
+    fillPath_.lineTo(bounds.getX(), bounds.getBottom());
+    fillPath_.lineTo(bounds.getX(), firstY);
+    fillPath_.closeSubPath();
+    hasCurve_ = true;
+}
+
+void SpectrumAnalyzer::paint(juce::Graphics& g) {
+    auto bounds = getLocalBounds().toFloat();
+    if (bounds.isEmpty()) return;
+    if (gridDirty_ || !gridImage_.isValid()
+        || gridImage_.getWidth() != getWidth() || gridImage_.getHeight() != getHeight()) {
+        gridImage_ = juce::Image(juce::Image::ARGB, juce::jmax(1, getWidth()),
+                                 juce::jmax(1, getHeight()), true);
+        juce::Graphics gi(gridImage_);
+        paintGrid(gi, juce::Rectangle<float>(0.0f, 0.0f, (float)gridImage_.getWidth(),
+                                             (float)gridImage_.getHeight()));
+        gridDirty_ = false;
+    }
+    g.drawImageAt(gridImage_, 0, 0);
+    // If no signal, hide the curve entirely (labels/grid stay for context).
+    if (hasCurve_ && hasFrame_ && frame_.hasSignal) {
+        juce::Colour fillCol = Theme::spectrumFill().withAlpha(0.18f);
+        g.setColour(fillCol);
+        g.fillPath(fillPath_);
+        g.setColour(Theme::spectrumLine().withAlpha(0.85f));
+        g.strokePath(curvePath_, juce::PathStrokeType(1.2f));
     }
 }
 

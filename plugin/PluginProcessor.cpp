@@ -21,6 +21,8 @@ AudioProcessor::AudioProcessor()
 
 void AudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock) {
     lastSampleRate_ = sampleRate;
+    // Lock-free publish for the analyzer worker (bin tables depend on it).
+    shared.sampleRateHz.store(sampleRate, std::memory_order_release);
     preparedBlock_ = std::max(preparedBlock_, samplesPerBlock);
 
     const int requestedCh = std::max(1, static_cast<int>(getTotalNumOutputChannels()));
@@ -87,6 +89,9 @@ void AudioProcessor::processBlock(juce::AudioBuffer<float>& buffer,
         }
         spectrumFifo_->write(mono, static_cast<std::size_t>(numSamples));
     }
+    // Lock-free block-ready signal for the analyzer worker (single relaxed
+    // increment; no locks, no waits, no allocation on this thread).
+    shared.spectrumEpoch.fetch_add(1u, std::memory_order_relaxed);
 
     // ---- DSP ---------------------------------------------------------------
     dsp::Controls c;

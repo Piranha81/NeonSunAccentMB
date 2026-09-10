@@ -86,6 +86,15 @@ juce_add_binary_data(AccentResources
         ${CMAKE_SOURCE_DIR}/resources/NS_logo.svg
 )
 
+# The analyzer engine is display-only FP math (no audio, no state that needs
+# bit-exactness): allow fast math + vectorization on its TU for the FFT hot
+# path. No new CPU requirements (SSE2 baseline); affects analyzer only.
+if(MSVC)
+    set_source_files_properties(gui/SpectrumEngine.cpp PROPERTIES COMPILE_OPTIONS "/fp:fast")
+elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+    set_source_files_properties(gui/SpectrumEngine.cpp PROPERTIES COMPILE_OPTIONS "-ffast-math")
+endif()
+
 target_sources(Accent PRIVATE
     plugin/PluginProcessor.cpp
     plugin/PluginProcessor.h
@@ -108,6 +117,10 @@ target_sources(Accent PRIVATE
     gui/CustomKnob.h
     gui/SpectrumAnalyzer.cpp
     gui/SpectrumAnalyzer.h
+    gui/SpectrumEngine.cpp
+    gui/SpectrumEngine.h
+    gui/SpectrumSettingsPanel.cpp
+    gui/SpectrumSettingsPanel.h
     gui/HoverTooltip.cpp
     gui/HoverTooltip.h
 )
@@ -169,3 +182,40 @@ endif()
 # ===========================================================================
 enable_testing()
 add_subdirectory(tests)
+
+# ===========================================================================
+# Target 4: spectrum_bench (headless engine CPU measurement, not shipped)
+# ===========================================================================
+juce_add_console_app(spectrum_bench
+    PRODUCT_NAME "spectrum_bench"
+)
+
+target_sources(spectrum_bench PRIVATE
+    tools/spectrum_bench.cpp
+    gui/SpectrumEngine.cpp
+)
+
+target_include_directories(spectrum_bench PRIVATE
+    ${CMAKE_SOURCE_DIR}
+    ${CMAKE_SOURCE_DIR}/gui
+    ${CMAKE_SOURCE_DIR}/plugin
+    ${CMAKE_SOURCE_DIR}/dsp
+)
+
+target_compile_features(spectrum_bench PRIVATE cxx_std_20)
+
+target_link_libraries(spectrum_bench PRIVATE
+    juce::juce_dsp
+    juce::juce_events
+    juce::juce_core
+    juce::juce_recommended_config_flags
+)
+
+# Perf instrumentation (worker CPU nanos) only in this tool, never the plugin.
+target_compile_definitions(spectrum_bench PRIVATE ACC_SPECTRUM_PERF)
+
+if(MSVC)
+    target_compile_options(spectrum_bench PRIVATE /W4 /permissive-)
+elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(spectrum_bench PRIVATE -Wextra -Wall -Wpedantic)
+endif()

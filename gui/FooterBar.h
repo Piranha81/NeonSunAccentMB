@@ -1,4 +1,6 @@
 #pragma once
+#include <functional>
+
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_gui_basics/juce_gui_basics.h>
 #include "CustomKnob.h"
@@ -9,6 +11,9 @@ class FooterBar final : public juce::Component, private juce::Timer, private juc
 public:
     FooterBar(juce::AudioProcessorValueTreeState& apvts);
     ~FooterBar() override;
+
+    // Wired by the editor: opens the spectrum settings panel.
+    std::function<void()> onSettingsClicked;
     void paint(juce::Graphics& g) override;
     void paintOverChildren(juce::Graphics& g) override;
     void resized() override;

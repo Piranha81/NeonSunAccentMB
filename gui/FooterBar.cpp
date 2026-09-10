@@ -46,6 +46,9 @@ FooterBar::FooterBar(juce::AudioProcessorValueTreeState& apvts)
     settingsButton_.getProperties().set("noBackground", true);
     settingsButton_.setTooltip("Settings");
     settingsButton_.setEnabled(true);
+    settingsButton_.onClick = [this] {
+        if (onSettingsClicked) onSettingsClicked();
+    };
     addAndMakeVisible(settingsButton_);
     powerButton_.addMouseListener(this, false);
     settingsButton_.addMouseListener(this, false);

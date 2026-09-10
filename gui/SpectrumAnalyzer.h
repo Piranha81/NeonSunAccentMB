@@ -1,37 +1,49 @@
-// SpectrumAnalyzer.h — pre-DSP input spectrum, FIFO + message-thread FFT.
+// SpectrumAnalyzer.h — pre-DSP input spectrum display, engine-backed.
+//
+// The component owns a SpectrumEngine (dual-resolution STFT on a worker
+// thread) and only renders its published snapshots on a 30 Hz timer. It never
+// touches audio data, the ring buffer, or FFTs itself.
 #pragma once
+#include <array>
+
+#include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_gui_basics/juce_gui_basics.h>
-#include <juce_dsp/juce_dsp.h>
+
 #include "../plugin/SharedState.h"
+#include "SpectrumEngine.h"
 
 namespace accent::gui {
 
-class SpectrumAnalyzer final : public juce::Component, private juce::Timer {
+class SpectrumAnalyzer final : public juce::Component,
+                               private juce::Timer,
+                               private juce::AudioProcessorValueTreeState::Listener {
 public:
-    explicit SpectrumAnalyzer(plugin::SharedState& shared);
-    ~SpectrumAnalyzer() override = default;
+    SpectrumAnalyzer(juce::AudioProcessorValueTreeState& apvts,
+                     plugin::SharedState& shared);
+    ~SpectrumAnalyzer() override;
     void paint(juce::Graphics& g) override;
     void resized() override;
+    void visibilityChanged() override;
 
 private:
     void timerCallback() override;
-    void pushSamples();
+    void parameterChanged(const juce::String& id, float) override;
+    // Message thread: APVTS -> engine settings + cached paint range.
+    void applySettings();
+    void paintGrid(juce::Graphics& g, juce::Rectangle<float> bounds);
+    void rebuildCurve(juce::Rectangle<float> bounds);
 
-    plugin::SharedState& shared_;
-    static constexpr int kFftOrder = 11; // 2048
-    static constexpr int kFftSize  = 1 << kFftOrder;
-    juce::dsp::FFT fft_{ kFftOrder };
-    juce::dsp::WindowingFunction<float> window_{ kFftSize, juce::dsp::WindowingFunction<float>::hann };
-    std::array<float, kFftSize> fifo_{};
-    std::array<float, kFftSize * 2> fftData_{};
-    std::array<float, kFftSize / 2> magnitudes_{};
-    std::array<float, kFftSize / 2> smoothed_{};
-    int fifoPos_ = 0;
-    bool nextFFTBlockReady_ = false;
-    bool hasSignal_ = false;
-    int silenceCounter_ = 0;
-    static constexpr float kSilenceThresholdDb = -80.0f;
-    static constexpr int kSilenceFramesToHide = 15; // ~0.5s at 30Hz
+    juce::AudioProcessorValueTreeState& apvts_;
+    SpectrumEngine engine_;
+    DisplayFrame frame_;
+    bool hasFrame_ = false;
+    int rangeDb_ = 90;
+    std::array<float, kDisplayBins> binNorm_{}; // x positions 0..1, rate-independent
+    juce::Image gridImage_;
+    bool gridDirty_ = true;
+    juce::Path curvePath_;
+    juce::Path fillPath_;
+    bool hasCurve_ = false;
 };
 
 } // namespace accent::gui

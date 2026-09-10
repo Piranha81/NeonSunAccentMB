@@ -63,8 +63,14 @@ pluginval --strictness-level 10 --validate build/vst3/Accent_artefacts/Release/V
 ## Assumptions
 
 - M1 single-band only; `kMaxBands=4` reserves layout, no crossover DSP.
-- No M/S, no AAX/CLAP DSP, settings panel is stub.
-- Spectrum is input-only; FFT on message thread via SPSC ring.
+- No M/S, no AAX/CLAP DSP.
+- Spectrum is input-only (pre-DSP mono tap); dual-resolution STFT
+  (LF 8k/16k + HF 512/1k/2k, 75% overlap default) runs on a dedicated worker
+  thread, never on the audio thread. Settings live in non-automatable
+  `spec_*` APVTS params, edited from the FooterBar cog modal panel.
+- Analyzer costs nothing when hidden (worker sleeps, timer stopped).
+- RT Avg mode = release floored at 500 ms; power-domain blend equals
+  convert-then-blend mathematically with one log per bin per frame.
 
 ## License
 

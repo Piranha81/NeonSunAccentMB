@@ -3,12 +3,14 @@
 #include <catch2/catch_approx.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <vector>
 
 #include "SPSCRingBuffer.h"
 #include "SmoothedValue.h"
+#include "SpectrumMath.h"
 #include "TransientShaper.h"
 
 namespace dsp = neon::accent::dsp;
@@ -247,4 +249,65 @@ TEST_CASE("processing many blocks keeps envelope state bounded", "[dsp][rt]") {
     for (int chIdx = 0; chIdx < 2; ++chIdx)
         for (float v : out[chIdx])
             REQUIRE(std::isfinite(v));
+}
+
+// ---------------------------------------------------------------------------
+// Spectrum display math (pure, headless-testable part of the analyzer).
+// ---------------------------------------------------------------------------
+TEST_CASE("spectrum windows have exact coherent gains", "[dsp][spectrum]") {
+    // Periodic-form windows: the cosine terms sum to zero over full periods,
+    // so the mean equals the a0 coefficient exactly.
+    constexpr std::size_t N = 4096;
+    std::array<double, N> coeffs{};
+    for (std::size_t n = 0; n < N; ++n)
+        coeffs[n] = dsp::windowCoeff(dsp::SpecWindow::Hann, n, N);
+    REQUIRE(dsp::coherentGain(coeffs.data(), N) == Catch::Approx(0.5).margin(1e-12));
+
+    for (std::size_t n = 0; n < N; ++n)
+        coeffs[n] = dsp::windowCoeff(dsp::SpecWindow::BlackmanHarris, n, N);
+    REQUIRE(dsp::coherentGain(coeffs.data(), N) == Catch::Approx(0.35875).margin(1e-9));
+
+    for (std::size_t n = 0; n < N; ++n)
+        coeffs[n] = dsp::windowCoeff(dsp::SpecWindow::FlatTop, n, N);
+    REQUIRE(dsp::coherentGain(coeffs.data(), N) == Catch::Approx(0.21557895).margin(1e-9));
+}
+
+TEST_CASE("kaiser window is symmetric with unit center", "[dsp][spectrum]") {
+    constexpr std::size_t N = 1024;
+    const double c0 = dsp::windowCoeff(dsp::SpecWindow::Kaiser86, 0, N);
+    const double cMid = dsp::windowCoeff(dsp::SpecWindow::Kaiser86, N / 2, N);
+    // Kaiser never fully tapers: edge value is exactly 1 / I0(beta).
+    REQUIRE(c0 == Catch::Approx(1.0 / dsp::besselI0(dsp::kKaiserBeta)).margin(1e-12));
+    REQUIRE(cMid == Catch::Approx(1.0).margin(1e-12));
+    REQUIRE(dsp::besselI0(0.0) == Catch::Approx(1.0).margin(1e-12));
+    std::array<double, N> coeffs{};
+    for (std::size_t n = 0; n < N; ++n)
+        coeffs[n] = dsp::windowCoeff(dsp::SpecWindow::Kaiser86, n, N);
+    for (std::size_t n = 0; n < N; ++n)
+        REQUIRE(coeffs[n] == Catch::Approx(coeffs[N - 1 - n]).margin(1e-12));
+    const double cg = dsp::coherentGain(coeffs.data(), N);
+    REQUIRE(cg > 0.2);
+    REQUIRE(cg < 0.5);
+}
+
+TEST_CASE("crossover blend is 0/0.5/1 at band edges/center", "[dsp][spectrum]") {
+    const float c = std::log2(400.0f);
+    REQUIRE(dsp::crossoverWeightHf(c - 1.0f, c) == Catch::Approx(0.0f).margin(1e-6f));
+    REQUIRE(dsp::crossoverWeightHf(c, c) == Catch::Approx(0.5f).margin(1e-6f));
+    REQUIRE(dsp::crossoverWeightHf(c + 1.0f, c) == Catch::Approx(1.0f).margin(1e-6f));
+    REQUIRE(dsp::crossoverWeightHf(c - 10.0f, c) == Catch::Approx(0.0f).margin(1e-6f));
+    REQUIRE(dsp::crossoverWeightHf(c + 10.0f, c) == Catch::Approx(1.0f).margin(1e-6f));
+}
+
+TEST_CASE("tilt and ballistics helpers behave", "[dsp][spectrum]") {
+    REQUIRE(dsp::tiltDb(1000.0f, 4.5f) == Catch::Approx(0.0f).margin(1e-6f));
+    REQUIRE(dsp::tiltDb(2000.0f, 3.0f) == Catch::Approx(3.0f).margin(1e-6f));
+    REQUIRE(dsp::tiltDb(500.0f, 3.0f) == Catch::Approx(-3.0f).margin(1e-6f));
+    const float aAttack = dsp::ballisticAlpha(1.0f / 30.0f, 15.0f);
+    const float aRelease = dsp::ballisticAlpha(1.0f / 30.0f, 300.0f);
+    REQUIRE(aAttack > aRelease); // fast attack, slow release
+    REQUIRE(aAttack > 0.0f);
+    REQUIRE(aAttack < 1.0f);
+    REQUIRE(dsp::linearToDb(1.0f) == Catch::Approx(0.0f).margin(1e-6f));
+    REQUIRE(dsp::linearToDb(0.0f) < -200.0f); // floored, finite
 }

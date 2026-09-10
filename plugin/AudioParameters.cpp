@@ -74,6 +74,32 @@ juce::AudioProcessorValueTreeState::ParameterLayout createLayout() {
 
     layout.add(std::make_unique<juce::AudioParameterBool>(ids::bypass, "Bypass", false));
 
+    // Spectrum analyzer display settings: persisted per session, never
+    // automated (DAW session recall + existing state save/restore carry them).
+    const auto nonAutoChoice = [](const String& id, const String& name,
+                                  const StringArray& items, int defIdx) {
+        return std::make_unique<juce::AudioParameterChoice>(
+            id, name, items, defIdx,
+            juce::AudioParameterChoiceAttributes{}.withAutomatable(false));
+    };
+    const auto nonAutoFloat = [](const String& id, const String& name, float lo,
+                                 float hi, float step, float defVal) {
+        return std::make_unique<juce::AudioParameterFloat>(
+            id, name, juce::NormalisableRange<float>(lo, hi, step), defVal,
+            juce::AudioParameterFloatAttributes{}.withAutomatable(false));
+    };
+
+    layout.add(nonAutoChoice(ids::specLfSize, "Spectrum LF Size", specLfSizeItems(), 1));
+    layout.add(nonAutoChoice(ids::specHfSize, "Spectrum HF Size", specHfSizeItems(), 1));
+    layout.add(nonAutoChoice(ids::specOverlap, "Spectrum Overlap", specOverlapItems(), 2));
+    layout.add(nonAutoChoice(ids::specWindow, "Spectrum Window", specWindowItems(), 0));
+    layout.add(nonAutoFloat(ids::specAttack, "Spectrum Attack", 5.0f, 50.0f, 0.1f, 15.0f));
+    layout.add(nonAutoFloat(ids::specRelease, "Spectrum Release", 100.0f, 1000.0f, 1.0f, 300.0f));
+    layout.add(nonAutoChoice(ids::specTilt, "Spectrum Tilt", specTiltItems(), 3));
+    layout.add(nonAutoChoice(ids::specRange, "Spectrum Range", specRangeItems(), 1));
+    layout.add(nonAutoChoice(ids::specMode, "Spectrum Mode", specModeItems(), 0));
+    layout.add(nonAutoFloat(ids::specPeakFall, "Spectrum Peak Fall", 1.0f, 24.0f, 0.1f, 6.0f));
+
     return layout;
 }
 

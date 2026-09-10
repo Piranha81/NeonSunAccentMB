@@ -4,6 +4,7 @@
 #pragma once
 
 #include <atomic>
+#include <cstdint>
 
 #include "../dsp/SPSCRingBuffer.h"
 #include "../dsp/TransientShaper.h"
@@ -26,6 +27,15 @@ struct SharedState {
 
     // Owned by the AudioProcessor; the GUI reads it for spectrum analysis.
     dsp::SPSCRingBuffer* spectrum = nullptr;
+
+    // Current sample rate for analyzer bin mapping (audio thread writes on
+    // prepare, worker thread reads; acquire/release, never locked).
+    std::atomic<double> sampleRateHz{ 48000.0 };
+
+    // Lock-free "block ready" signal for the analyzer worker: bumped once per
+    // processBlock (relaxed increment alongside the ring write). The worker
+    // uses it to wake promptly; it never blocks or waits on the RT thread.
+    std::atomic<std::uint64_t> spectrumEpoch{ 0 };
 };
 
 } // namespace accent::plugin

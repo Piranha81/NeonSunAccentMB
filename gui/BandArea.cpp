@@ -8,7 +8,7 @@ namespace accent::gui {
 
 BandArea::BandArea(juce::AudioProcessorValueTreeState& apvts, plugin::SharedState& shared)
     : apvts_(apvts), shared_(shared) {
-    spectrum_ = std::make_unique<SpectrumAnalyzer>(shared_);
+    spectrum_ = std::make_unique<SpectrumAnalyzer>(apvts_, shared_);
     addAndMakeVisible(*spectrum_);
 
     attackBox_ = std::make_unique<TransientBox>(apvts_, shared_, TransientBox::Kind::Attack);

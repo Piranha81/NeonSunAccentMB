@@ -12,6 +12,7 @@ class FooterBar;
 class BandArea;
 class AccentLookAndFeel;
 class HoverTooltip;
+class SpectrumSettingsOverlay;
 }
 }
 
@@ -37,6 +38,7 @@ private:
     std::unique_ptr<BandArea> bandArea_;
     std::unique_ptr<FooterBar> footer_;
     std::unique_ptr<HoverTooltip> hoverTooltip_;
+    std::unique_ptr<SpectrumSettingsOverlay> settingsOverlay_;
 };
 
 } // namespace accent::gui

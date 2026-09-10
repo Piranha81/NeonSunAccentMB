@@ -5,6 +5,7 @@
 #include "FooterBar.h"
 #include "BandArea.h"
 #include "HoverTooltip.h"
+#include "SpectrumSettingsPanel.h"
 #include "../plugin/PluginProcessor.h"
 
 namespace accent::gui {
@@ -20,11 +21,17 @@ AccentEditor::AccentEditor(AudioProcessor& proc,
     header_ = std::make_unique<HeaderBar>();
     footer_ = std::make_unique<FooterBar>(apvts_);
     hoverTooltip_ = std::make_unique<HoverTooltip>();
+    settingsOverlay_ = std::make_unique<SpectrumSettingsOverlay>(apvts_);
+
+    footer_->onSettingsClicked = [this] {
+        if (settingsOverlay_) settingsOverlay_->showPanel();
+    };
 
     addAndMakeVisible(*bandArea_);
     addAndMakeVisible(*header_);
     addAndMakeVisible(*footer_);
     addChildComponent(*hoverTooltip_); // on top, initially hidden
+    addChildComponent(*settingsOverlay_); // modal, on top of everything
 
     setResizable(true, true);
     setResizeLimits(800, 600, 1920, 1080);
@@ -54,6 +61,7 @@ void AccentEditor::resized() {
     const int fx = getWidth() - footerW;
     const int fy = getHeight() - footerH;
     footer_->setBounds(fx, fy, footerW, footerH);
+    settingsOverlay_->setBounds(getLocalBounds());
 
     // Hover tooltip already positioned dynamically in showFor
 }
