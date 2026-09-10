@@ -9,8 +9,10 @@ AccentLookAndFeel::AccentLookAndFeel() {
 }
 AccentLookAndFeel::~AccentLookAndFeel() { stopTimer(); }
 
-juce::Font AccentLookAndFeel::getTextButtonFont(juce::TextButton&, int) {
+juce::Font AccentLookAndFeel::getTextButtonFont(juce::TextButton& button, int) {
     // B.3 neutral grotesque sans, 550-650 weight, 0.42-0.46*H, 0-0.01em tracking
+    if (button.getProperties().contains("labelFont")) // e.g. panel Reset button
+        return juce::Font(juce::FontOptions(13.0f).withName("Inter"));
     return juce::Font(juce::FontOptions(Theme::kLabelSize).withName("Inter").withStyle("Medium"));
 }
 juce::Font AccentLookAndFeel::getPopupMenuFont() {

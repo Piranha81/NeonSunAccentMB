@@ -72,6 +72,7 @@ SpectrumSettingsOverlay::SpectrumSettingsOverlay(juce::AudioProcessorValueTreeSt
     addAndMakeVisible(speedSlider_);
 
     resetButton_.setButtonText("Reset");
+    resetButton_.getProperties().set("labelFont", true); // 13 px like panel labels
     resetButton_.setWantsKeyboardFocus(false);
     resetButton_.onClick = [this] { resetAnalyzerSettings(); };
     addAndMakeVisible(resetButton_);

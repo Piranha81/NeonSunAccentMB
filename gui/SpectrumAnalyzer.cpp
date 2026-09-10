@@ -203,13 +203,11 @@ void SpectrumAnalyzer::paintGrid(juce::Graphics& g, juce::Rectangle<float> bound
     {
         const float labeled[] = {20,50,100,200,500,1000,2000,5000,10000,20000};
         for (float f : labeled) {
+            if (f == 20.0f) continue; // no "20" text: collides with the dB labels
             float x = freqToX(f);
             juce::String t = f >= 1000 ? juce::String((int)(f/1000)) + "k" : juce::String((int)f);
             juce::Rectangle<int> r;
-            if (f == 20.0f) {
-                r = juce::Rectangle<int>((int)x + 2, (int)bounds.getBottom() - 12, 32, 12);
-                g.drawText(t, r, juce::Justification::centredLeft);
-            } else if (f == 20000.0f) {
+            if (f == 20000.0f) {
                 r = juce::Rectangle<int>((int)x - 34, (int)bounds.getBottom() - 12, 32, 12);
                 g.drawText(t, r, juce::Justification::centredRight);
             } else {
