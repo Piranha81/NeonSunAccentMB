@@ -105,6 +105,34 @@ inline constexpr double kKaiserBeta = 8.6;
     return 1.0f - std::exp(-dtSec / tau);
 }
 
+/// dB magnitude at a fractional FFT-bin position via log-parabolic
+/// interpolation across the 3 nearest bins (y0,y1,y2 at k0-1,k0,k0+1).
+/// mag holds linear magnitudes, n valid bins; indices are clamped, and a
+/// linear-in-dB fallback covers degenerate (coincident) cases. Floor guards
+/// log(0). Used when a display bin is narrower than one FFT bin.
+[[nodiscard]] inline float interpBinDb(const float* mag, std::size_t n,
+                                       std::size_t k0, double frac) noexcept {
+    if (mag == nullptr || n == 0) return -120.0f;
+    const auto at = [&](std::size_t k) {
+        if (k >= n) k = n - 1;
+        const float v = mag[k] < 1e-12f ? 1e-12f : mag[k];
+        return 20.0 * std::log10((double)v);
+    };
+    const std::size_t k1 = k0 > 0 ? k0 - 1 : 0;
+    const std::size_t k2 = k0 + 1 < n ? k0 + 1 : n - 1;
+    const double y0 = at(k1);
+    const double y1 = at(k0 < n ? k0 : n - 1);
+    const double y2 = at(k2);
+    double d = frac;
+    if (d < -1.0) d = -1.0;
+    if (d > 1.0) d = 1.0;
+    if (k1 == k0) // bottom edge: linear-in-dB toward k2
+        return (float)(y1 + (d > 0.0 ? d : 0.0) * (y2 - y1));
+    if (k0 == k2) // top edge: linear-in-dB toward k1
+        return (float)(y1 + (d < 0.0 ? -d : 0.0) * (y0 - y1));
+    return (float)(y1 + d * (y2 - y0) * 0.5 + d * d * (y0 - 2.0 * y1 + y2) * 0.5);
+}
+
 } // namespace neon::accent::dsp
 
 // Compatibility alias (same pattern as the other dsp headers).

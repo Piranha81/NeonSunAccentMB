@@ -19,15 +19,6 @@ constexpr float kFloorDb = -120.0f;
 constexpr int kDrainCap = 2 * kMaxFftSize;
 constexpr double kPublishIdleSec = 0.12;
 
-float overlapFraction(int overlapPct) noexcept {
-    switch (overlapPct) {
-        case 0:  return 0.0f;
-        case 50: return 0.5f;
-        case 75: return 0.75f;
-        default: return 0.875f; // 87 -> 87.5 %
-    }
-}
-
 int sanitiseSize(int v, const int* table, int count, int fallback) noexcept {
     for (int i = 0; i < count; ++i)
         if (table[i] == v) return v;
@@ -46,23 +37,28 @@ private:
     SpectrumEngine& owner_;
 };
 
+float SpectrumEngine::dbToPower(float db) const noexcept {
+    int idx = (int)((db + 120.0f) * 50.0f);
+    if (idx < 0) idx = 0;
+    if (idx > 6000) idx = 6000;
+    return dbToPowLUT_[(std::size_t)idx];
+}
+
 SpectrumEngine::SpectrumEngine(plugin::SharedState& shared) : shared_(shared) {
-    // Precompute every window table once (all windows × all sizes, ~450 KB).
-    // Coherent gain is the measured mean — no magic constants downstream.
-    const int sizes[] = { 512, 1024, 2048, 8192, 16384 };
-    for (int w = 0; w < 4; ++w) {
-        for (int s : sizes) {
-            auto table = std::make_shared<std::vector<float>>((std::size_t)s);
-            double sum = 0.0;
-            for (int n = 0; n < s; ++n) {
-                const double c = dsp::windowCoeff((dsp::SpecWindow)w, (std::size_t)n,
-                                                  (std::size_t)s);
-                (*table)[(std::size_t)n] = (float)c;
-                sum += c;
-            }
-            windowTables_[{ w, s }] = table;
-            windowGains_[{ w, s }] = sum / (double)s;
+    // Precompute the Hann tables once (all supported sizes). Coherent gain
+    // is the measured mean — no magic constants downstream.
+    const int sizes[] = { 1024, 2048, 4096, 8192, 16384 };
+    for (int s : sizes) {
+        auto table = std::make_shared<std::vector<float>>((std::size_t)s);
+        double sum = 0.0;
+        for (int n = 0; n < s; ++n) {
+            const double c = dsp::windowCoeff(dsp::SpecWindow::Hann, (std::size_t)n,
+                                              (std::size_t)s);
+            (*table)[(std::size_t)n] = (float)c;
+            sum += c;
         }
+        windowTables_[{ 0, s }] = table;
+        windowGains_[{ 0, s }] = sum / (double)s;
     }
 
     lfRt_.staging.assign((std::size_t)(2 * kMaxFftSize), 0.0f);
@@ -73,9 +69,13 @@ SpectrumEngine::SpectrumEngine(plugin::SharedState& shared) : shared_(shared) {
     hfRt_.mag.assign((std::size_t)(kMaxFftSize / 2), 0.0f);
     drainTmp_.assign((std::size_t)kDrainCap, 0.0f);
     smooth_.fill(kFloorDb);
-    peakHold_.fill(kFloorDb);
+    smoothTmp_.fill(kFloorDb);
+    dbToPowLUT_.assign(6001, 0.0f);
+    for (int i = 0; i < 6001; ++i)
+        dbToPowLUT_[(std::size_t)i] = std::pow(10.0f, (-120.0f + 0.02f * (float)i) * 0.1f);
     for (auto& f : frames_) {
         f.db.fill(kFloorDb);
+        f.empty.fill(false);
     }
     lastPublish_ = std::chrono::steady_clock::now();
 
@@ -141,14 +141,12 @@ SpectrumEngine::buildConfig(const AnalyzerSettings& s, double sampleRate) {
     cfg->sampleRate = sampleRate > 0.0 ? sampleRate : 48000.0;
     cfg->settings = s;
 
-    const int lfN = sanitiseSize(s.lfSize, kLfSizes, 2, 16384);
-    const int hfN = sanitiseSize(s.hfSize, kHfSizes, 3, 1024);
-    const float frac = overlapFraction(s.overlapPct);
-    const int wIdx = juce::jlimit(0, 3, (int)s.window);
+    const int lfN = sanitiseSize(s.fftSize, kLfSizes, 4, 8192);
+    const int wIdx = 0; // Hann (internal constant)
 
     auto buildPath = [&](PathConfig& pc, int n, double minHopSec) {
         pc.n = n;
-        int hop = (int)std::lround((double)n * (1.0 - (double)frac));
+        int hop = (int)std::lround((double)n * (1.0 - (double)kOverlapFrac));
         if (hop < 1) hop = 1;
         const int minHop = (int)std::ceil(cfg->sampleRate * minHopSec);
         if (hop < minHop) hop = minHop; // hard CPU guard
@@ -160,15 +158,33 @@ SpectrumEngine::buildConfig(const AnalyzerSettings& s, double sampleRate) {
         pc.fft = std::make_unique<juce::dsp::FFT>(order);
     };
     buildPath(cfg->lf, lfN, kMinHopSecLf);
-    buildPath(cfg->hf, hfN, kMinHopSecHf);
+    buildPath(cfg->hf, kHfSize, kMinHopSecHf);
+    // Power-density normalization: one FFT bin of continuum collects
+    // density * ENBW * binHz, so per-bin powers differ by the bin-width
+    // ratio between paths (8x here = 9 dB). Dividing by binHz puts both
+    // paths in dBFS/Hz; the blend is then seamless for broadband content
+    // at any crossover position, and continuum levels never jump when the
+    // FFT size or sample rate changes. (Sub-bin tones read low by
+    // 10*log10(binHz) — inherent to any consistent multi-resolution scale.)
+    cfg->lfInvBinHz = (double)cfg->lf.n / cfg->sampleRate;
+    cfg->hfInvBinHz = (double)cfg->hf.n / cfg->sampleRate;
 
-    // ~512 log bins, 20 Hz..20 kHz. Per bin: contributing FFT ranges per
-    // path (power-mean, or max when the display bin is narrower than an FFT
-    // bin) plus the raised-cosine crossover weight. Tilt precomputed here.
+    // Fractional-octave smoothing radius in display bins (log-uniform pitch).
+    const double logPitchOct = std::log2(1000.0) / (double)kDisplayBins;
+    cfg->smoothRadius = (s.smoothOct > 0.0f)
+        ? (int)std::lround((double)(s.smoothOct * 0.5f) / logPitchOct)
+        : 0;
+
+    // 512 log bins, 20 Hz..20 kHz. Per bin: contributing FFT ranges per path
+    // — power-mean over ALL FFT bins whose center falls in [fLo, fHi), or
+    // log-parabolic dB interpolation at the bin center when the display bin
+    // is narrower than one FFT bin — plus the raised-cosine crossover weight.
+    // Tilt is precomputed here and applied exactly once, after the merge.
     cfg->bins.resize((std::size_t)kDisplayBins);
     const double logRatio = std::log(20000.0 / 20.0);
     const float crossLog2 = std::log2(kCrossoverHz);
     const float tilt = s.tiltDbPerOct;
+    const double nyquist = cfg->sampleRate * 0.5;
     for (int b = 0; b < kDisplayBins; ++b) {
         BinEntry e;
         const double fLo = 20.0 * std::exp(logRatio * (double)b / (double)kDisplayBins);
@@ -183,22 +199,35 @@ SpectrumEngine::buildConfig(const AnalyzerSettings& s, double sampleRate) {
         auto mapPath = [&](BinMap& m, const PathConfig& pc, float w) {
             m.weight = w;
             m.count = 0;
+            m.interp = false;
             if (w <= 0.0f) return;
             const double binHz = cfg->sampleRate / (double)pc.n;
+            const int topBin = juce::jmin(
+                pc.n / 2 - 1, (int)std::floor((nyquist - 1e-3) / binHz));
             int lo = (int)std::ceil(fLo / binHz);
             int hi = (int)std::floor((fHi - 1e-4) / binHz);
             if (lo < 1) lo = 1;
-            if (hi > pc.n / 2 - 1) hi = pc.n / 2 - 1;
-            if (hi < lo) {
-                lo = juce::jlimit(1, pc.n / 2 - 1, (int)std::lround(fc / binHz));
-                hi = lo;
+            if (hi > topBin) hi = topBin;
+            if (hi >= lo) {
+                m.lo = lo; // wide bin: power-mean over all covered FFT bins
+                m.count = hi - lo + 1;
+                return;
             }
-            m.lo = lo;
-            m.count = hi - lo + 1;
-            m.useMax = (float)binHz > (float)(fHi - fLo);
+            if (fLo >= nyquist || topBin < 1) return; // zero contributing bins
+            // Narrow bin: interpolate the dB magnitude at the bin center.
+            const double kPos = fc / binHz;
+            int k0 = (int)std::lround(kPos);
+            if (k0 < 0) k0 = 0;
+            if (k0 > topBin) k0 = topBin;
+            m.interp = true;
+            m.interpC = k0;
+            m.interpFrac = (float)(kPos - (double)k0);
         };
         mapPath(e.lf, cfg->lf, wLf);
         mapPath(e.hf, cfg->hf, wHf);
+        const bool lfOk = e.lf.count > 0 || e.lf.interp;
+        const bool hfOk = e.hf.count > 0 || e.hf.interp;
+        e.empty = !(lfOk || hfOk);
         cfg->bins[(std::size_t)b] = e;
     }
     return cfg;
@@ -235,7 +264,7 @@ void SpectrumEngine::checkConfig() {
         lfRt_.fresh = false;
         hfRt_.fresh = false;
         smooth_.fill(kFloorDb);
-        peakHold_.fill(kFloorDb);
+        smoothTmp_.fill(kFloorDb);
         silenceCounter_ = 0;
         lastHasSignal_ = false;
     }
@@ -307,54 +336,74 @@ void SpectrumEngine::mergePublish(double dtSec) {
     if (cfg == nullptr || cfg->bins.size() != (std::size_t)kDisplayBins) return;
 
     const AnalyzerSettings& s = cfg->settings;
-    const bool useMax = (s.mode == AnalyzerMode::RtMax);
-    const float attack = juce::jlimit(1.0f, 200.0f, s.attackMs);
-    float release = juce::jlimit(10.0f, 2000.0f, s.releaseMs);
-    if (s.mode == AnalyzerMode::RtAvg && release < 500.0f) release = 500.0f; // heavier averaging
-    const float aAtt = dsp::ballisticAlpha((float)dtSec, attack);
+    const float release = juce::jlimit(10.0f, 2000.0f, s.speedMs);
+    const float aAtt = dsp::ballisticAlpha((float)dtSec, kAttackMs);
     const float aRel = dsp::ballisticAlpha((float)dtSec, release);
 
-    float peak = kFloorDb;
+    // Pass 1: per-path power-DENSITY estimates in dBFS/Hz (mean over covered
+    // FFT bins, or interpolated at the center for narrow bins), power-domain
+    // crossover blend, single dB conversion with tilt applied exactly once,
+    // then asymmetric ballistics into scratch.
     for (int b = 0; b < kDisplayBins; ++b) {
         const BinEntry& e = cfg->bins[(std::size_t)b];
-        float power = 0.0f;
-        auto agg = [&](const BinMap& m, const std::vector<float>& mag) -> float {
-            if (m.count <= 0 || m.weight <= 0.0f) return 0.0f;
-            if (m.useMax) {
-                float mx = 0.0f;
-                for (int i = 0; i < m.count; ++i)
-                    mx = juce::jmax(mx, mag[(std::size_t)(m.lo + i)]);
-                return m.weight * mx * mx;
+        double density = 0.0;
+        auto agg = [&](const BinMap& m, const std::vector<float>& mag,
+                       double invBinHz) -> double {
+            if (m.weight <= 0.0f) return 0.0;
+            if (m.interp) {
+                const float db = dsp::interpBinDb(mag.data(), mag.size(),
+                                                  (std::size_t)m.interpC,
+                                                  (double)m.interpFrac);
+                return (double)m.weight * invBinHz * (double)dbToPower(db);
             }
+            if (m.count <= 0) return 0.0;
             double acc = 0.0;
             for (int i = 0; i < m.count; ++i) {
                 const float v = mag[(std::size_t)(m.lo + i)];
                 acc += (double)v * (double)v;
             }
-            return m.weight * (float)(acc / (double)m.count);
+            return (double)m.weight * (acc / (double)m.count) * invBinHz;
         };
-        power += agg(e.lf, lfRt_.mag);
-        power += agg(e.hf, hfRt_.mag);
-        // Single log conversion per display bin per frame (power-domain
-        // blend above is exactly equal to convert-then-blend in power).
-        float db = 10.0f * std::log10(power + 1e-24f) + e.tiltDb;
+        density += agg(e.lf, lfRt_.mag, cfg->lfInvBinHz);
+        density += agg(e.hf, hfRt_.mag, cfg->hfInvBinHz);
+        // Single log conversion per display bin per frame; tilt rotates the
+        // display around the 1 kHz pivot, applied once after the merge.
+        float db = 10.0f * std::log10(density + 1e-24) + e.tiltDb;
         if (db < kFloorDb) db = kFloorDb;
         if (db > 0.0f) db = 0.0f;
 
-        float out;
-        if (useMax) {
-            const float fallen = peakHold_[(std::size_t)b] - s.peakFallDbS * (float)dtSec;
-            peakHold_[(std::size_t)b] = juce::jmax(db, fallen);
-            out = peakHold_[(std::size_t)b];
-        } else {
-            float& sm = smooth_[(std::size_t)b];
-            const float a = (db > sm) ? aAtt : aRel;
-            sm += (db - sm) * a;
-            out = sm;
+        float& sm = smooth_[(std::size_t)b];
+        const float a = (db > sm) ? aAtt : aRel;
+        sm += (db - sm) * a;
+        smoothTmp_[(std::size_t)b] = sm;
+    }
+
+    // Pass 2: fractional-octave smoothing of the final dB bins (moving
+    // power-average over a log window; off = plain copy). Peak tracks the
+    // displayed (post-smoothing) values.
+    DisplayFrame& back = frames_[(std::size_t)(1 - front_.load(std::memory_order_relaxed))];
+    const int radius = cfg->smoothRadius;
+    float peak = kFloorDb;
+    for (int b = 0; b < kDisplayBins; ++b) {
+        float out = smoothTmp_[(std::size_t)b];
+        if (radius > 0) {
+            const int slo = juce::jmax(0, b - radius);
+            const int shi = juce::jmin(kDisplayBins - 1, b + radius);
+            double acc = 0.0;
+            int n = 0;
+            for (int i = slo; i <= shi; ++i) {
+                if (cfg->bins[(std::size_t)i].empty) continue;
+                acc += dbToPower(smoothTmp_[(std::size_t)i]);
+                ++n;
+            }
+            out = (n > 0) ? (float)(10.0 * std::log10(acc / (double)n)) : kFloorDb;
+            if (out < kFloorDb) out = kFloorDb;
+            if (out > 0.0f) out = 0.0f;
         }
+        if (cfg->bins[(std::size_t)b].empty) out = kFloorDb;
         if (out > peak) peak = out;
-        DisplayFrame& back = frames_[(std::size_t)(1 - front_.load(std::memory_order_relaxed))];
         back.db[(std::size_t)b] = out;
+        back.empty[(std::size_t)b] = cfg->bins[(std::size_t)b].empty;
     }
 
     // Silence auto-hide (kept from the previous analyzer): the curve keeps
@@ -365,7 +414,6 @@ void SpectrumEngine::mergePublish(double dtSec) {
     } else if (++silenceCounter_ > kSilenceFramesToHide) {
         lastHasSignal_ = false;
     }
-    DisplayFrame& back = frames_[(std::size_t)(1 - front_.load(std::memory_order_relaxed))];
     back.peakDb = peak;
     back.hasSignal = lastHasSignal_;
     front_.exchange(1 - front_.load(std::memory_order_relaxed), std::memory_order_release);

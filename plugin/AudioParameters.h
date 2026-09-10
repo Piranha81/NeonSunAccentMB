@@ -20,29 +20,23 @@ inline juce::String bandEnabled(int band) {
 inline const juce::String mix    = "mix";
 inline const juce::String output = "output";
 inline const juce::String bypass = "bypass";
-// Analyzer (spectrum) settings. Non-automatable: session-persisted display
-// preferences only, never DSP. Stable IDs; appended after M1 params so old
-// sessions load with defaults (schema stays at version 1).
-inline const juce::String specLfSize   = "spec_lf_size";
-inline const juce::String specHfSize   = "spec_hf_size";
-inline const juce::String specOverlap  = "spec_overlap";
-inline const juce::String specWindow   = "spec_window";
-inline const juce::String specAttack   = "spec_attack";
-inline const juce::String specRelease  = "spec_release";
-inline const juce::String specTilt     = "spec_tilt";
-inline const juce::String specRange    = "spec_range";
-inline const juce::String specMode     = "spec_mode";
-inline const juce::String specPeakFall = "spec_peak_fall";
+// Analyzer (spectrum) settings, panel v2. Non-automatable: session-
+// persisted display preferences only, never DSP. All v1 analyzer IDs were
+// removed, so stale DAW state falls back to defaults instead of loading
+// mismatched values (only spec_range kept: identical items and order).
+// Schema stays at version 1.
+inline const juce::String specFftSize = "spec_fft_size";
+inline const juce::String specSpeed   = "spec_speed";
+inline const juce::String specSmooth  = "spec_smooth";
+inline const juce::String specTiltDb  = "spec_tilt_db";
+inline const juce::String specRange   = "spec_range";
 } // namespace ids
 
 // Shared choice item lists so the layout and the settings panel cannot drift.
-inline juce::StringArray specLfSizeItems()   { return { "8192", "16384" }; }
-inline juce::StringArray specHfSizeItems()   { return { "512", "1024", "2048" }; }
-inline juce::StringArray specOverlapItems()  { return { "0%", "50%", "75%", "87.5%" }; }
-inline juce::StringArray specWindowItems()   { return { "Hann", "Blackman-Harris", "Kaiser 8.6", "Flat-top" }; }
-inline juce::StringArray specTiltItems()     { return { "0", "1.5", "3", "4.5", "6" }; }
-inline juce::StringArray specRangeItems()    { return { "60", "90", "120" }; }
-inline juce::StringArray specModeItems()     { return { "Live", "RT Avg", "RT Max" }; }
+inline juce::StringArray specFftSizeItems() { return { "2048", "4096", "8192", "16384" }; }
+inline juce::StringArray specSmoothItems()  { return { "Off", "1/12", "1/6", "1/3", "1/1" }; }
+inline juce::StringArray specTiltDbItems()  { return { "0", "3", "4.5", "6" }; }
+inline juce::StringArray specRangeItems()   { return { "60", "90", "120" }; }
 
 // Identifies the parameter-schema version inside saved state.
 inline constexpr const char* kSchemaVersionLabel = "schema_version";

@@ -16,10 +16,10 @@ namespace {
 
 // Display-bin center frequencies must match the engine merge tables:
 // fc(b) = 20 * 1000^((b + 0.5) / 512). x positions use the same log mapping
-// as the grid labels below (20 Hz..24 kHz across the width) so the curve
-// always aligns with the frequency labels.
+// as the grid labels below (exactly 20 Hz..20 kHz across the width) so the
+// curve always aligns with the frequency labels and ends at the right edge.
 constexpr float kMapMinHz = 20.0f;
-constexpr float kMapMaxHz = 24000.0f;
+constexpr float kMapMaxHz = 20000.0f;
 
 float binNorm(int b) noexcept {
     const double fc = 20.0 * std::pow(1000.0, ((double)b + 0.5) / (double)kDisplayBins);
@@ -42,20 +42,16 @@ AnalyzerSettings readAnalyzerSettings(juce::AudioProcessorValueTreeState& apvts)
             return v->load();
         return fallback;
     };
-    s.lfSize = (choice(params::ids::specLfSize, 1) == 0) ? 8192 : 16384;
-    const int hfIdx = choice(params::ids::specHfSize, 1);
-    s.hfSize = (hfIdx == 0) ? 512 : ((hfIdx == 2) ? 2048 : 1024);
-    const int ovIdx = choice(params::ids::specOverlap, 2);
-    s.overlapPct = (ovIdx == 0) ? 0 : ((ovIdx == 1) ? 50 : ((ovIdx == 2) ? 75 : 87));
-    s.window = (dsp::SpecWindow)choice(params::ids::specWindow, 0);
-    s.attackMs = value(params::ids::specAttack, 15.0f);
-    s.releaseMs = value(params::ids::specRelease, 300.0f);
-    const float tilts[] = { 0.0f, 1.5f, 3.0f, 4.5f, 6.0f };
-    s.tiltDbPerOct = tilts[juce::jlimit(0, 4, choice(params::ids::specTilt, 3))];
+    const int fftIdx = choice(params::ids::specFftSize, 2);
+    const int fftSizes[] = { 2048, 4096, 8192, 16384 };
+    s.fftSize = fftSizes[juce::jlimit(0, 3, fftIdx)];
+    s.speedMs = value(params::ids::specSpeed, 300.0f);
+    const float smooths[] = { 0.0f, 1.0f / 12.0f, 1.0f / 6.0f, 1.0f / 3.0f, 1.0f };
+    s.smoothOct = smooths[juce::jlimit(0, 4, choice(params::ids::specSmooth, 0))];
+    const float tilts[] = { 0.0f, 3.0f, 4.5f, 6.0f };
+    s.tiltDbPerOct = tilts[juce::jlimit(0, 3, choice(params::ids::specTiltDb, 2))];
     const int rangeIdx = choice(params::ids::specRange, 1);
     s.rangeDb = (rangeIdx == 0) ? 60 : ((rangeIdx == 2) ? 120 : 90);
-    s.mode = (AnalyzerMode)choice(params::ids::specMode, 0);
-    s.peakFallDbS = value(params::ids::specPeakFall, 6.0f);
     return s;
 }
 
@@ -67,10 +63,8 @@ SpectrumAnalyzer::SpectrumAnalyzer(juce::AudioProcessorValueTreeState& apvts,
     for (int b = 0; b < kDisplayBins; ++b)
         binNorm_[(std::size_t)b] = binNorm(b);
     static const juce::StringArray kSpecIds = {
-        params::ids::specLfSize, params::ids::specHfSize, params::ids::specOverlap,
-        params::ids::specWindow, params::ids::specAttack, params::ids::specRelease,
-        params::ids::specTilt, params::ids::specRange, params::ids::specMode,
-        params::ids::specPeakFall,
+        params::ids::specFftSize, params::ids::specSpeed, params::ids::specSmooth,
+        params::ids::specTiltDb, params::ids::specRange,
     };
     for (const auto& id : kSpecIds)
         apvts_.addParameterListener(id, this);
@@ -82,10 +76,8 @@ SpectrumAnalyzer::SpectrumAnalyzer(juce::AudioProcessorValueTreeState& apvts,
 SpectrumAnalyzer::~SpectrumAnalyzer() {
     stopTimer();
     static const juce::StringArray kSpecIds = {
-        params::ids::specLfSize, params::ids::specHfSize, params::ids::specOverlap,
-        params::ids::specWindow, params::ids::specAttack, params::ids::specRelease,
-        params::ids::specTilt, params::ids::specRange, params::ids::specMode,
-        params::ids::specPeakFall,
+        params::ids::specFftSize, params::ids::specSpeed, params::ids::specSmooth,
+        params::ids::specTiltDb, params::ids::specRange,
     };
     for (const auto& id : kSpecIds)
         apvts_.removeParameterListener(id, this);
@@ -143,7 +135,7 @@ void SpectrumAnalyzer::paintGrid(juce::Graphics& g, juce::Rectangle<float> bound
     g.drawRect(bounds, 0.8f);
 
     const float minFreq = 20.0f;
-    const float maxFreq = 24000.0f;
+    const float maxFreq = 20000.0f;
     const float logMin = std::log10(minFreq);
     const float logMax = std::log10(maxFreq);
     const float logRange = logMax - logMin;
@@ -234,7 +226,7 @@ void SpectrumAnalyzer::rebuildCurve(juce::Rectangle<float> bounds) {
     curvePath_.clear();
     fillPath_.clear();
     hasCurve_ = false;
-    if (!hasFrame_ || !frame_.hasSignal) return;
+    if (!hasFrame_ || !frame_.hasSignal || bounds.getWidth() < 1.0f) return;
 
     const float range = (float)juce::jmax(20, rangeDb_);
     auto dbToY = [&](float db) {
@@ -243,20 +235,59 @@ void SpectrumAnalyzer::rebuildCurve(juce::Rectangle<float> bounds) {
         return bounds.getBottom() - norm * bounds.getHeight();
     };
 
-    // Left-flush: start exactly at the left bound with the first bin value.
-    float firstY = juce::jlimit(bounds.getY(), bounds.getBottom(),
-                                dbToY(frame_.db[0]));
-    curvePath_.startNewSubPath(bounds.getX(), firstY);
-    for (int b = 1; b < kDisplayBins; ++b) {
-        const float x = bounds.getX() + binNorm_[(std::size_t)b] * bounds.getWidth();
-        const float y = juce::jlimit(bounds.getY(), bounds.getBottom(),
-                                     dbToY(frame_.db[(std::size_t)b]));
-        curvePath_.lineTo(x, y);
+    // Per-pixel stroke: bins are aggregated per screen column (max dB wins),
+    // so the trace is continuous with no bin-quantization steps. Bins with
+    // no contributing FFT bins break the path and are never rendered.
+    const float x0 = bounds.getX();
+    const float w = bounds.getWidth();
+    bool penDown = false;
+    bool any = false;
+    int curCol = -1;
+    float bestY = 0.0f; // loudest (min y) in the pending column
+    float firstX = x0, endX = x0;
+    const auto drawColPoint = [&](int col, float y) {
+        const float x = x0 + juce::jlimit(0.0f, w - 1.0f, (float)col);
+        const float yc = juce::jlimit(bounds.getY(), bounds.getBottom(), y);
+        if (!penDown) {
+            curvePath_.startNewSubPath(x, yc);
+            penDown = true;
+            firstX = x;
+        } else {
+            curvePath_.lineTo(x, yc);
+        }
+        endX = x;
+        any = true;
+    };
+    for (int b = 0; b < kDisplayBins; ++b) {
+        if (frame_.empty[(std::size_t)b]) {
+            if (curCol >= 0) {
+                drawColPoint(curCol, bestY);
+                curCol = -1;
+            }
+            penDown = false; // break: empty bins are never rendered
+            continue;
+        }
+        const float y = dbToY(frame_.db[(std::size_t)b]);
+        int col = (int)(binNorm_[(std::size_t)b] * w);
+        if (col < 0) col = 0;
+        if (col > (int)w) col = (int)w;
+        if (curCol < 0) {
+            curCol = col;
+            bestY = y;
+        } else if (col == curCol) {
+            if (y < bestY) bestY = y;
+        } else {
+            drawColPoint(curCol, bestY);
+            curCol = col;
+            bestY = y;
+        }
     }
+    if (curCol >= 0) drawColPoint(curCol, bestY);
+    if (!any) return;
+    // Fill drops vertically at the last drawn point: no diagonal tail.
     fillPath_ = curvePath_;
-    fillPath_.lineTo(bounds.getRight(), bounds.getBottom());
-    fillPath_.lineTo(bounds.getX(), bounds.getBottom());
-    fillPath_.lineTo(bounds.getX(), firstY);
+    fillPath_.lineTo(endX, bounds.getBottom());
+    fillPath_.lineTo(firstX, bounds.getBottom());
     fillPath_.closeSubPath();
     hasCurve_ = true;
 }

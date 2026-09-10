@@ -311,3 +311,27 @@ TEST_CASE("tilt and ballistics helpers behave", "[dsp][spectrum]") {
     REQUIRE(dsp::linearToDb(1.0f) == Catch::Approx(0.0f).margin(1e-6f));
     REQUIRE(dsp::linearToDb(0.0f) < -200.0f); // floored, finite
 }
+
+TEST_CASE("sub-bin dB interpolation is exact on-bin and smooth off-bin", "[dsp][spectrum]") {
+    // Samples of the parabola y(k) = -6 - 2*(k - 10.4)^2 at bins 9/10/11:
+    // on-bin queries return the bin value; the off-bin query at the true
+    // vertex (frac 0.4) reconstructs the -6 dB peak exactly.
+    constexpr std::size_t N = 64;
+    std::array<float, N> mag{};
+    mag.fill(1e-9f);
+    const auto peak = [](double k) { return -6.0 - 2.0 * (k - 10.4) * (k - 10.4); };
+    mag[9] = (float)std::pow(10.0, peak(9.0) / 20.0);
+    mag[10] = (float)std::pow(10.0, peak(10.0) / 20.0);
+    mag[11] = (float)std::pow(10.0, peak(11.0) / 20.0);
+    const float onBin = dsp::interpBinDb(mag.data(), N, 10, 0.0);
+    REQUIRE(onBin == Catch::Approx((float)peak(10.0)).margin(1e-4f));
+    const float vertex = dsp::interpBinDb(mag.data(), N, 10, 0.4);
+    REQUIRE(vertex == Catch::Approx(-6.0f).margin(1e-3f));
+    REQUIRE(vertex > onBin); // parabola rises toward the true peak
+    // Edges: linear fallback stays finite and bounded by its neighbours.
+    const float lo = dsp::interpBinDb(mag.data(), N, 0, -1.0);
+    const float hi = dsp::interpBinDb(mag.data(), N, N - 1, 1.0);
+    REQUIRE(std::isfinite(lo));
+    REQUIRE(std::isfinite(hi));
+    REQUIRE(lo <= 20.0f * std::log10(1e-9f) + 1.0f);
+}

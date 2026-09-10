@@ -42,34 +42,33 @@ inline constexpr float kSilenceThresholdDb = -80.0f;
 inline constexpr int kSilenceFramesToHide = 15;
 // Preallocated maxima: biggest supported FFT on either path.
 inline constexpr int kMaxFftSize = 16384;
-// Minimum hop durations so small blocks + high overlap cannot explode CPU.
+// Minimum hop durations so small blocks cannot explode CPU (fixed 75 %
+// overlap on both paths keeps the natural hops well above these).
 inline constexpr double kMinHopSecLf = 0.010;
 inline constexpr double kMinHopSecHf = 0.005;
-// Supported sizes (indices match the spec_* APVTS choices).
-inline constexpr int kLfSizes[] = { 8192, 16384 };
-inline constexpr int kHfSizes[] = { 512, 1024, 2048 };
-
-// Analysis mode (matches the spec_mode choice order).
-enum class AnalyzerMode : int { Live = 0, RtAvg = 1, RtMax = 2 };
+// Supported LF sizes (indices match the spec_fft_size APVTS choice).
+inline constexpr int kLfSizes[] = { 2048, 4096, 8192, 16384 };
+// Internal constants (panel v2): HF path, overlap, window, ballistics attack.
+inline constexpr int kHfSize = 1024;
+inline constexpr float kOverlapFrac = 0.75f;
+inline constexpr float kAttackMs = 10.0f;
 
 // Plain settings snapshot. The component builds this from APVTS on the
 // message thread; the bench builds it directly. No APVTS dependency here.
 struct AnalyzerSettings {
-    int lfSize = 16384;
-    int hfSize = 1024;
-    int overlapPct = 75; // 0 / 50 / 75 / 87 (87 means 87.5 %)
-    dsp::SpecWindow window = dsp::SpecWindow::Hann;
-    float attackMs = 15.0f;   // 5..50
-    float releaseMs = 300.0f; // 100..1000
-    float tiltDbPerOct = 4.5f; // 0 / 1.5 / 3 / 4.5 / 6
-    int rangeDb = 90;          // 60 / 90 / 120 (paint mapping + floor only)
-    AnalyzerMode mode = AnalyzerMode::Live;
-    float peakFallDbS = 6.0f; // RT Max fall rate, dB/s
+    int fftSize = 8192;         // LF path: 2048 / 4096 / 8192 / 16384
+    float speedMs = 300.0f;     // release/averaging time: 50..1000
+    float smoothOct = 0.0f;     // fractional-octave smoothing: 0 = off
+    float tiltDbPerOct = 4.5f;  // 0 / 3 / 4.5 / 6
+    int rangeDb = 90;           // 60 / 90 / 120 (paint mapping + floor only)
 };
 
-// One published frame: display-bin dB values plus signal presence.
+// One published frame: display-bin dB values, per-bin empty mask (no FFT
+// bin contributes — e.g. above Nyquist — so the view must skip them), plus
+// signal presence.
 struct DisplayFrame {
     std::array<float, kDisplayBins> db{};
+    std::array<bool, kDisplayBins> empty{};
     float peakDb = -120.0f;
     bool hasSignal = false;
 };
@@ -130,9 +129,13 @@ private:
 
     struct BinMap {
         int lo = 0;
-        int count = 0;
-        bool useMax = false; // display bin narrower than an FFT bin
-        float weight = 0.0f; // path blend weight (0 = path unused here)
+        int count = 0; // FFT bins in [fLo, fHi): power-mean mode
+        // Display bin narrower than one FFT bin: log-parabolic dB
+        // interpolation at the bin center instead of nearest-bin sampling.
+        bool interp = false;
+        int interpC = 0;      // center FFT bin
+        float interpFrac = 0.0f; // fractional offset in bins, [-0.5, 0.5]
+        float weight = 0.0f;  // path blend weight (0 = path unused here)
     };
 
     struct BinEntry {
@@ -140,6 +143,7 @@ private:
         BinMap hf;
         float tiltDb = 0.0f;
         float centerLog2 = 0.0f;
+        bool empty = false; // no contributing FFT bin on any used path
     };
 
     struct Config {
@@ -148,6 +152,9 @@ private:
         PathConfig lf;
         PathConfig hf;
         std::vector<BinEntry> bins; // kDisplayBins entries
+        int smoothRadius = 0; // display bins (±) for fractional-octave smoothing
+        double lfInvBinHz = 0.0; // 1 / LF bin width: power-density normalization
+        double hfInvBinHz = 0.0; // 1 / HF bin width (paths share one unit)
     };
 
     struct PathRuntime {
@@ -161,6 +168,8 @@ private:
     class Worker;
 
     std::shared_ptr<const Config> buildConfig(const AnalyzerSettings& s, double sampleRate);
+    // dB -> power via the precomputed table (worker only).
+    [[nodiscard]] float dbToPower(float db) const noexcept;
     void checkConfig(); // worker: adopt pending settings / sample-rate change
     void drainRing();   // worker: move ring samples into path staging
     bool processPath(const PathConfig& cfg, PathRuntime& rt); // worker: hops → FFTs
@@ -185,9 +194,13 @@ private:
     PathRuntime hfRt_;
     std::vector<float> drainTmp_; // ring drain scratch, preallocated
 
-    // Ballistics state (worker only).
+    // Ballistics + smoothing scratch (worker only, preallocated).
     std::array<float, kDisplayBins> smooth_{};
-    std::array<float, kDisplayBins> peakHold_{};
+    std::array<float, kDisplayBins> smoothTmp_{};
+    // dB -> power lookup (0.02 dB steps over [-120, 0], ~24 KB): the
+    // fractional-octave smoother needs one power conversion per bin in its
+    // window per merge; a table keeps the max corner inside budget.
+    std::vector<float> dbToPowLUT_;
     int silenceCounter_ = 0;
     bool lastHasSignal_ = false;
 

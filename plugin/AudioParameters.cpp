@@ -89,16 +89,11 @@ juce::AudioProcessorValueTreeState::ParameterLayout createLayout() {
             juce::AudioParameterFloatAttributes{}.withAutomatable(false));
     };
 
-    layout.add(nonAutoChoice(ids::specLfSize, "Spectrum LF Size", specLfSizeItems(), 1));
-    layout.add(nonAutoChoice(ids::specHfSize, "Spectrum HF Size", specHfSizeItems(), 1));
-    layout.add(nonAutoChoice(ids::specOverlap, "Spectrum Overlap", specOverlapItems(), 2));
-    layout.add(nonAutoChoice(ids::specWindow, "Spectrum Window", specWindowItems(), 0));
-    layout.add(nonAutoFloat(ids::specAttack, "Spectrum Attack", 5.0f, 50.0f, 0.1f, 15.0f));
-    layout.add(nonAutoFloat(ids::specRelease, "Spectrum Release", 100.0f, 1000.0f, 1.0f, 300.0f));
-    layout.add(nonAutoChoice(ids::specTilt, "Spectrum Tilt", specTiltItems(), 3));
+    layout.add(nonAutoChoice(ids::specFftSize, "Spectrum FFT Size", specFftSizeItems(), 2));
+    layout.add(nonAutoFloat(ids::specSpeed, "Spectrum Speed", 50.0f, 1000.0f, 1.0f, 300.0f));
+    layout.add(nonAutoChoice(ids::specSmooth, "Spectrum Smoothing", specSmoothItems(), 0));
+    layout.add(nonAutoChoice(ids::specTiltDb, "Spectrum Tilt", specTiltDbItems(), 2));
     layout.add(nonAutoChoice(ids::specRange, "Spectrum Range", specRangeItems(), 1));
-    layout.add(nonAutoChoice(ids::specMode, "Spectrum Mode", specModeItems(), 0));
-    layout.add(nonAutoFloat(ids::specPeakFall, "Spectrum Peak Fall", 1.0f, 24.0f, 0.1f, 6.0f));
 
     return layout;
 }

@@ -9,8 +9,7 @@
 
 namespace accent::gui {
 
-SpectrumSettingsOverlay::SpectrumSettingsOverlay(juce::AudioProcessorValueTreeState& apvts)
-    : apvts_(apvts) {
+SpectrumSettingsOverlay::SpectrumSettingsOverlay(juce::AudioProcessorValueTreeState& apvts) {
     setVisible(false);
     setWantsKeyboardFocus(true);
     setInterceptsMouseClicks(true, true);
@@ -30,18 +29,12 @@ SpectrumSettingsOverlay::SpectrumSettingsOverlay(juce::AudioProcessorValueTreeSt
         l.setColour(juce::Label::textColourId, Theme::textDim());
         l.setFont(juce::Font(juce::FontOptions(13.0f).withName("Inter")));
     };
-    setupLabel(lfLabel_);
-    setupLabel(hfLabel_);
-    setupLabel(overlapLabel_);
-    setupLabel(windowLabel_);
-    setupLabel(attackLabel_);
-    setupLabel(releaseLabel_);
+    setupLabel(fftLabel_);
+    setupLabel(speedLabel_);
+    setupLabel(smoothLabel_);
     setupLabel(tiltLabel_);
     setupLabel(rangeLabel_);
-    setupLabel(modeLabel_);
-    setupLabel(fallLabel_);
-    for (auto* l : { &lfLabel_, &hfLabel_, &overlapLabel_, &windowLabel_, &attackLabel_,
-                     &releaseLabel_, &tiltLabel_, &rangeLabel_, &modeLabel_, &fallLabel_ })
+    for (auto* l : { &fftLabel_, &speedLabel_, &smoothLabel_, &tiltLabel_, &rangeLabel_ })
         addAndMakeVisible(l);
 
     auto setupCombo = [](juce::ComboBox& c) {
@@ -50,68 +43,39 @@ SpectrumSettingsOverlay::SpectrumSettingsOverlay(juce::AudioProcessorValueTreeSt
         c.setColour(juce::ComboBox::outlineColourId, Theme::hairline());
         c.setColour(juce::ComboBox::arrowColourId, Theme::textDim());
     };
-    for (auto* c : { &lfBox_, &hfBox_, &overlapBox_, &windowBox_,
-                     &tiltBox_, &rangeBox_, &modeBox_ }) {
+    for (auto* c : { &fftBox_, &smoothBox_, &tiltBox_, &rangeBox_ }) {
         setupCombo(*c);
         addAndMakeVisible(c);
     }
-    lfBox_.addItemList(params::specLfSizeItems(), 1);
-    hfBox_.addItemList(params::specHfSizeItems(), 1);
-    overlapBox_.addItemList(params::specOverlapItems(), 1);
-    windowBox_.addItemList(params::specWindowItems(), 1);
-    tiltBox_.addItemList(params::specTiltItems(), 1);
+    fftBox_.addItemList(params::specFftSizeItems(), 1);
+    smoothBox_.addItemList(params::specSmoothItems(), 1);
+    tiltBox_.addItemList(params::specTiltDbItems(), 1);
     rangeBox_.addItemList(params::specRangeItems(), 1);
-    modeBox_.addItemList(params::specModeItems(), 1);
 
-    auto setupSlider = [](juce::Slider& s, const juce::String& suffix) {
-        s.setSliderStyle(juce::Slider::LinearHorizontal);
-        s.setTextBoxStyle(juce::Slider::TextBoxRight, false, 72, 20);
-        s.setTextValueSuffix(suffix);
-        s.setColour(juce::Slider::thumbColourId, Theme::accent());
-        s.setColour(juce::Slider::trackColourId, Theme::hairline());
-        s.setColour(juce::Slider::backgroundColourId, Theme::surface0());
-        s.setColour(juce::Slider::textBoxTextColourId, Theme::text());
-        s.setColour(juce::Slider::textBoxBackgroundColourId, Theme::surface0());
-        s.setColour(juce::Slider::textBoxOutlineColourId, Theme::hairline());
-    };
-    setupSlider(attackSlider_, " ms");
-    setupSlider(releaseSlider_, " ms");
-    setupSlider(fallSlider_, " dB/s");
-    addAndMakeVisible(attackSlider_);
-    addAndMakeVisible(releaseSlider_);
-    addAndMakeVisible(fallSlider_);
+    speedSlider_.setSliderStyle(juce::Slider::LinearHorizontal);
+    speedSlider_.setTextBoxStyle(juce::Slider::TextBoxRight, false, 72, 20);
+    speedSlider_.setTextValueSuffix(" ms");
+    speedSlider_.setColour(juce::Slider::thumbColourId, Theme::accent());
+    speedSlider_.setColour(juce::Slider::trackColourId, Theme::hairline());
+    speedSlider_.setColour(juce::Slider::backgroundColourId, Theme::surface0());
+    speedSlider_.setColour(juce::Slider::textBoxTextColourId, Theme::text());
+    speedSlider_.setColour(juce::Slider::textBoxBackgroundColourId, Theme::surface0());
+    speedSlider_.setColour(juce::Slider::textBoxOutlineColourId, Theme::hairline());
+    addAndMakeVisible(speedSlider_);
 
-    lfAtt_ = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(
-        apvts_, params::ids::specLfSize, lfBox_);
-    hfAtt_ = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(
-        apvts_, params::ids::specHfSize, hfBox_);
-    overlapAtt_ = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(
-        apvts_, params::ids::specOverlap, overlapBox_);
-    windowAtt_ = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(
-        apvts_, params::ids::specWindow, windowBox_);
+    fftAtt_ = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(
+        apvts, params::ids::specFftSize, fftBox_);
+    speedAtt_ = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(
+        apvts, params::ids::specSpeed, speedSlider_);
+    smoothAtt_ = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(
+        apvts, params::ids::specSmooth, smoothBox_);
     tiltAtt_ = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(
-        apvts_, params::ids::specTilt, tiltBox_);
+        apvts, params::ids::specTiltDb, tiltBox_);
     rangeAtt_ = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(
-        apvts_, params::ids::specRange, rangeBox_);
-    modeAtt_ = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(
-        apvts_, params::ids::specMode, modeBox_);
-    attackAtt_ = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(
-        apvts_, params::ids::specAttack, attackSlider_);
-    releaseAtt_ = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(
-        apvts_, params::ids::specRelease, releaseSlider_);
-    fallAtt_ = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(
-        apvts_, params::ids::specPeakFall, fallSlider_);
-
-    apvts_.addParameterListener(params::ids::specMode, this);
-    updatePeakFallEnabled();
-}
-
-SpectrumSettingsOverlay::~SpectrumSettingsOverlay() {
-    apvts_.removeParameterListener(params::ids::specMode, this);
+        apvts, params::ids::specRange, rangeBox_);
 }
 
 void SpectrumSettingsOverlay::showPanel() {
-    updatePeakFallEnabled();
     setVisible(true);
     toFront(true);
     grabKeyboardFocus();
@@ -119,20 +83,6 @@ void SpectrumSettingsOverlay::showPanel() {
 
 void SpectrumSettingsOverlay::hidePanel() {
     setVisible(false);
-}
-
-void SpectrumSettingsOverlay::parameterChanged(const juce::String& id, float) {
-    if (id == params::ids::specMode)
-        juce::MessageManager::callAsync([this] { updatePeakFallEnabled(); });
-}
-
-void SpectrumSettingsOverlay::updatePeakFallEnabled() {
-    int current = 0;
-    if (auto* p = dynamic_cast<juce::AudioParameterChoice*>(
-            apvts_.getParameter(params::ids::specMode)))
-        current = p->getIndex();
-    fallSlider_.setEnabled(current == 2); // RT Max only
-    fallLabel_.setAlpha(current == 2 ? 1.0f : 0.4f);
 }
 
 void SpectrumSettingsOverlay::paint(juce::Graphics& g) {
@@ -151,7 +101,7 @@ void SpectrumSettingsOverlay::resized() {
     const int gap = 8;
     const int pad = 18;
     const int titleH = 30;
-    const int rows = 10;
+    const int rows = 5;
     const int cardH = pad * 2 + titleH + 4 + rows * (rowH + gap) - gap;
     cardBounds_ = juce::Rectangle<int>(0, 0, cardW, cardH);
     cardBounds_.setCentre(getLocalBounds().getCentre());
@@ -169,16 +119,11 @@ void SpectrumSettingsOverlay::resized() {
         c.setBounds(ctlX, y, ctlW, rowH);
         y += rowH + gap;
     };
-    placeRow(lfLabel_, lfBox_);
-    placeRow(hfLabel_, hfBox_);
-    placeRow(overlapLabel_, overlapBox_);
-    placeRow(windowLabel_, windowBox_);
-    placeRow(attackLabel_, attackSlider_);
-    placeRow(releaseLabel_, releaseSlider_);
+    placeRow(fftLabel_, fftBox_);
+    placeRow(speedLabel_, speedSlider_);
+    placeRow(smoothLabel_, smoothBox_);
     placeRow(tiltLabel_, tiltBox_);
     placeRow(rangeLabel_, rangeBox_);
-    placeRow(modeLabel_, modeBox_);
-    placeRow(fallLabel_, fallSlider_);
 }
 
 void SpectrumSettingsOverlay::mouseDown(const juce::MouseEvent& e) {
