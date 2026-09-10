@@ -187,7 +187,7 @@ void SpectrumAnalyzer::paintGrid(juce::Graphics& g, juce::Rectangle<float> bound
     {
         g.setColour(Theme::grid());
         const int labelW = 38;
-        const int gap = 2; // grid hugs the dB labels
+        const float gap = 0.8f; // grid hugs the dB labels
         const float startX = bounds.getX() + 4.0f + (float)labelW + (float)gap;
         const float w = bounds.getRight() - startX;
         for (int db = gridTop; db >= gridBottom; db -= 10) {
