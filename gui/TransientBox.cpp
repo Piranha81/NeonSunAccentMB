@@ -8,6 +8,59 @@
 
 namespace accent::gui {
 
+namespace {
+
+// Full-envelope contour metrics (reference-image shape): rise from the
+// bottom-left to a sharp attack peak, decay easing into a flat sustain
+// plateau, then a steepening release slope down to bottom-right. Static
+// geometry anchored to the neutral center; shared by the painted curve and
+// the halo contour so the two can never drift apart.
+constexpr float kEnvH = 28.0f;
+
+struct EnvelopeGeom {
+    float left = 0.0f;
+    float w = 0.0f;
+    float right = 0.0f;
+    float startY = 0.0f;   // rise origin (= release tail end)
+    float peakX = 0.0f;
+    float peakY = 0.0f;    // sharp attack peak
+    float plateauY = 0.0f; // flat sustain level
+    float platX0 = 0.0f;   // plateau start
+    float platX1 = 0.0f;   // plateau end (release knee)
+    float tailEndY = 0.0f; // release end
+};
+
+EnvelopeGeom envelopeGeom(float left, float w, float zeroY, float topLimit) {
+    EnvelopeGeom e;
+    e.left = left;
+    e.w = w;
+    e.right = left + w;
+    e.startY = zeroY + kEnvH * 0.84f;
+    e.peakX = left + w * 0.36f;
+    e.peakY = juce::jmax(topLimit, zeroY - 34.2f);
+    e.plateauY = zeroY;
+    e.platX0 = left + w * 0.58f;
+    e.platX1 = left + w * 0.78f;
+    e.tailEndY = zeroY + kEnvH * 0.84f;
+    return e;
+}
+
+void buildEnvelopeContour(juce::Path& p, const EnvelopeGeom& e) {
+    p.startNewSubPath(e.left, e.startY);
+    p.cubicTo(e.left + e.w * 0.26f, e.startY,
+              e.peakX - 16.0f, e.peakY + 1.2f,
+              e.peakX, e.peakY);
+    p.cubicTo(e.peakX + 16.0f, e.peakY + 1.2f,
+              e.platX0 - e.w * 0.12f, e.plateauY,
+              e.platX0, e.plateauY);
+    p.lineTo(e.platX1, e.plateauY);
+    p.cubicTo(e.platX1 + e.w * 0.02f, e.plateauY + kEnvH * 0.02f,
+              e.right - e.w * 0.08f, e.plateauY + kEnvH * 0.55f,
+              e.right, e.tailEndY);
+}
+
+} // namespace
+
 TransientBox::TransientBox(juce::AudioProcessorValueTreeState& apvts,
                            plugin::SharedState& shared,
                            Kind kind)
@@ -190,45 +243,15 @@ void TransientBox::paint(juce::Graphics& g) {
         curveW = bounds.getWidth();
     }
     float curveLeft = bounds.getX() + (bounds.getWidth() - curveW) * 0.5f;
-    float curveRight = curveLeft + curveW;
 
-    // static Attack envelope — starts at sustain-end height, even higher peak, still inside
-    if (kind_ == Kind::Attack) {
-        float left = curveLeft;
-        float right = curveRight;
-        float w = curveW;
-        float zeroY = curveBaseY;
-        const float envH = 28.0f;
-        const float startY = zeroY + envH * 0.84f; // same height where sustain curve ends
-        float peakX = left + w * 0.36f;
-        float peakY = juce::jmax(bounds.getY() + 4.0f, zeroY - 34.2f);
+    // Full-envelope contour (reference-image shape), identical for Attack
+    // and Sustain; color, stroke width, and drag behavior unchanged.
+    {
         juce::Path env;
-        env.startNewSubPath(left, startY);
-        env.cubicTo(left + w * 0.26f, startY,
-                    peakX - 16.0f, peakY + 1.2f,
-                    peakX, peakY);
-        env.cubicTo(peakX + 16.0f, peakY + 1.2f,
-                    right - w * 0.34f, zeroY - 1.4f,
-                    right, zeroY - 0.8f);
+        buildEnvelopeContour(env, envelopeGeom(curveLeft, curveW, curveBaseY,
+                                               bounds.getY() + 4.0f));
         g.setColour(juce::Colour(0xFF35363B));
         g.strokePath(env, juce::PathStrokeType(4.9f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
-    } else {
-        // static Sustain envelope — straight until midpoint, more abrupt 30deg steeper
-        {
-            float left = curveLeft;
-            float right = curveRight;
-            float w = curveW;
-            float zeroY = curveBaseY;
-            const float envH = 28.0f;
-            juce::Path env;
-            env.startNewSubPath(left, zeroY);
-            env.lineTo(left + w * 0.60f, zeroY);
-            env.cubicTo(left + w * 0.64f, zeroY + envH * 0.02f,
-                        right - w * 0.12f, zeroY + envH * 0.60f,
-                        right, zeroY + envH * 0.84f);
-            g.setColour(juce::Colour(0xFF35363B));
-            g.strokePath(env, juce::PathStrokeType(4.9f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
-        }
     }
     // One-sided directional halo — driven exclusively by smoothed DSP dB.
     // Strictly above the curve for gain increase, strictly below for reduction.
@@ -245,40 +268,16 @@ void TransientBox::paint(juce::Graphics& g) {
                 const float norm = juce::jlimit(0.0f, 1.0f,
                                                 std::fabs(meterDb) / std::fabs(paramDb));
                 if (norm > 0.0f) {
-                    // Rebuild the identical static contour (same numbers as above;
-                    // static curve itself is untouched).
+                    // Same shared contour as the painted curve (never drifts).
+                    const EnvelopeGeom eg = envelopeGeom(curveLeft, curveW, curveBaseY,
+                                                         bounds.getY() + 4.0f);
                     juce::Path contour;
+                    buildEnvelopeContour(contour, eg);
                     float extremeY = curveBaseY;
-                    if (kind_ == Kind::Attack) {
-                        float left = curveLeft;
-                        float right = curveRight;
-                        float w = curveW;
-                        float zeroY = curveBaseY;
-                        const float envH = 28.0f;
-                        const float startY = zeroY + envH * 0.84f;
-                        float peakX = left + w * 0.36f;
-                        float peakY = juce::jmax(bounds.getY() + 4.0f, zeroY - 34.2f);
-                        contour.startNewSubPath(left, startY);
-                        contour.cubicTo(left + w * 0.26f, startY,
-                                        peakX - 16.0f, peakY + 1.2f,
-                                        peakX, peakY);
-                        contour.cubicTo(peakX + 16.0f, peakY + 1.2f,
-                                        right - w * 0.34f, zeroY - 1.4f,
-                                        right, zeroY - 0.8f);
-                        extremeY = isIncrease ? peakY : startY;
-                    } else {
-                        float left = curveLeft;
-                        float right = curveRight;
-                        float w = curveW;
-                        float zeroY = curveBaseY;
-                        const float envH = 28.0f;
-                        contour.startNewSubPath(left, zeroY);
-                        contour.lineTo(left + w * 0.60f, zeroY);
-                        contour.cubicTo(left + w * 0.64f, zeroY + envH * 0.02f,
-                                        right - w * 0.12f, zeroY + envH * 0.60f,
-                                        right, zeroY + envH * 0.84f);
-                        extremeY = isIncrease ? zeroY : (zeroY + envH * 0.84f);
-                    }
+                    if (kind_ == Kind::Attack)
+                        extremeY = isIncrease ? eg.peakY : eg.startY;
+                    else
+                        extremeY = isIncrease ? eg.plateauY : eg.tailEndY;
                     const float innerTop = bounds.getY() + 1.0f;
                     const float innerBottom = bounds.getBottom() - 1.0f;
                     const float dist = isIncrease ? (extremeY - innerTop)
