@@ -10,24 +10,24 @@ namespace accent::gui {
 
 namespace {
 
-// Full-envelope contour metrics (reference-image shape): rise from the
-// bottom-left to a sharp attack peak, decay easing into a flat sustain
-// plateau, then a steepening release slope down to bottom-right. Static
-// geometry anchored to the neutral center; shared by the painted curve and
-// the halo contour so the two can never drift apart.
+// Per-kind envelope metrics (reference half-image shapes). Static geometry
+// anchored to the neutral center; shared by the painted curve and the halo
+// contour so the two can never drift apart. Segments are kept straight
+// where the reference is straight (chord-aligned control points); curvature
+// lives only in the peak rounding, the decay ease, and the sustain knee.
 constexpr float kEnvH = 28.0f;
 
 struct EnvelopeGeom {
     float left = 0.0f;
     float w = 0.0f;
     float right = 0.0f;
-    float startY = 0.0f;   // rise origin (= release tail end)
+    float startY = 0.0f;    // attack rise origin (bottom-left)
     float peakX = 0.0f;
-    float peakY = 0.0f;    // sharp attack peak
-    float plateauY = 0.0f; // flat sustain level
-    float platX0 = 0.0f;   // plateau start
-    float platX1 = 0.0f;   // plateau end (release knee)
-    float tailEndY = 0.0f; // release end
+    float peakY = 0.0f;     // sharp attack peak
+    float attackEndY = 0.0f; // attack decay end (right edge, mid height)
+    float plateauY = 0.0f;  // flat sustain level
+    float kneeX = 0.0f;     // sustain knee (flat-to-diagonal joint)
+    float tailEndY = 0.0f;  // sustain release end (bottom-right)
 };
 
 EnvelopeGeom envelopeGeom(float left, float w, float zeroY, float topLimit) {
@@ -36,26 +36,41 @@ EnvelopeGeom envelopeGeom(float left, float w, float zeroY, float topLimit) {
     e.w = w;
     e.right = left + w;
     e.startY = zeroY + kEnvH * 0.84f;
-    e.peakX = left + w * 0.36f;
+    e.peakX = left + w * 0.57f;
     e.peakY = juce::jmax(topLimit, zeroY - 34.2f);
+    e.attackEndY = e.peakY + 0.48f * (e.startY - e.peakY);
     e.plateauY = zeroY;
-    e.platX0 = left + w * 0.58f;
-    e.platX1 = left + w * 0.78f;
+    e.kneeX = left + w * 0.47f;
     e.tailEndY = zeroY + kEnvH * 0.84f;
     return e;
 }
 
-void buildEnvelopeContour(juce::Path& p, const EnvelopeGeom& e) {
+// Attack (left half-image): straight rise, sharp peak, steep-out decay
+// easing flat toward the right edge.
+void buildAttackContour(juce::Path& p, const EnvelopeGeom& e) {
     p.startNewSubPath(e.left, e.startY);
-    p.cubicTo(e.left + e.w * 0.26f, e.startY,
-              e.peakX - 16.0f, e.peakY + 1.2f,
+    // Rise exactly on the chord (no scoop): controls at the chord thirds.
+    p.cubicTo(e.left + (e.peakX - e.left) / 3.0f,
+              e.startY + (e.peakY - e.startY) / 3.0f,
+              e.left + 2.0f * (e.peakX - e.left) / 3.0f,
+              e.startY + 2.0f * (e.peakY - e.startY) / 3.0f,
               e.peakX, e.peakY);
-    p.cubicTo(e.peakX + 16.0f, e.peakY + 1.2f,
-              e.platX0 - e.w * 0.12f, e.plateauY,
-              e.platX0, e.plateauY);
-    p.lineTo(e.platX1, e.plateauY);
-    p.cubicTo(e.platX1 + e.w * 0.02f, e.plateauY + kEnvH * 0.02f,
-              e.right - e.w * 0.08f, e.plateauY + kEnvH * 0.55f,
+    // Decay: steep out of the peak (~45 deg), flattening to the edge.
+    const float drop = e.attackEndY - e.peakY;
+    p.cubicTo(e.peakX + e.w * 0.08f, e.peakY + drop * 0.70f,
+              e.right - e.w * 0.22f, e.attackEndY - drop * 0.05f,
+              e.right, e.attackEndY);
+}
+
+// Sustain (right half-image): flat line, tight knee, straight diagonal to
+// bottom-right (chord-aligned middle, no scoop).
+void buildSustainContour(juce::Path& p, const EnvelopeGeom& e) {
+    p.startNewSubPath(e.left, e.plateauY);
+    p.lineTo(e.kneeX, e.plateauY);
+    const float drop = e.tailEndY - e.plateauY;
+    const float run = e.right - e.kneeX;
+    p.cubicTo(e.kneeX + e.w * 0.05f, e.plateauY,
+              e.right - e.w * 0.13f, e.tailEndY - e.w * 0.13f * (drop / run),
               e.right, e.tailEndY);
 }
 
@@ -244,12 +259,16 @@ void TransientBox::paint(juce::Graphics& g) {
     }
     float curveLeft = bounds.getX() + (bounds.getWidth() - curveW) * 0.5f;
 
-    // Full-envelope contour (reference-image shape), identical for Attack
-    // and Sustain; color, stroke width, and drag behavior unchanged.
+    // Per-kind contour (reference half-image shape); color, stroke width,
+    // and drag behavior unchanged.
     {
+        const EnvelopeGeom eg = envelopeGeom(curveLeft, curveW, curveBaseY,
+                                             bounds.getY() + 4.0f);
         juce::Path env;
-        buildEnvelopeContour(env, envelopeGeom(curveLeft, curveW, curveBaseY,
-                                               bounds.getY() + 4.0f));
+        if (kind_ == Kind::Attack)
+            buildAttackContour(env, eg);
+        else
+            buildSustainContour(env, eg);
         g.setColour(juce::Colour(0xFF35363B));
         g.strokePath(env, juce::PathStrokeType(4.9f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
     }
@@ -268,16 +287,18 @@ void TransientBox::paint(juce::Graphics& g) {
                 const float norm = juce::jlimit(0.0f, 1.0f,
                                                 std::fabs(meterDb) / std::fabs(paramDb));
                 if (norm > 0.0f) {
-                    // Same shared contour as the painted curve (never drifts).
+                    // Same per-kind contour as the painted curve (never drifts).
                     const EnvelopeGeom eg = envelopeGeom(curveLeft, curveW, curveBaseY,
                                                          bounds.getY() + 4.0f);
                     juce::Path contour;
-                    buildEnvelopeContour(contour, eg);
                     float extremeY = curveBaseY;
-                    if (kind_ == Kind::Attack)
+                    if (kind_ == Kind::Attack) {
+                        buildAttackContour(contour, eg);
                         extremeY = isIncrease ? eg.peakY : eg.startY;
-                    else
+                    } else {
+                        buildSustainContour(contour, eg);
                         extremeY = isIncrease ? eg.plateauY : eg.tailEndY;
+                    }
                     const float innerTop = bounds.getY() + 1.0f;
                     const float innerBottom = bounds.getBottom() - 1.0f;
                     const float dist = isIncrease ? (extremeY - innerTop)
