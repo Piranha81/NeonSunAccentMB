@@ -21,13 +21,12 @@ struct EnvelopeGeom {
     float left = 0.0f;
     float w = 0.0f;
     float right = 0.0f;
-    float startY = 0.0f;    // attack rise origin (bottom-left)
+    float startY = 0.0f;   // attack rise origin (bottom-left)
     float peakX = 0.0f;
-    float peakY = 0.0f;     // sharp attack peak
-    float attackEndY = 0.0f; // attack decay end (right edge, mid height)
-    float plateauY = 0.0f;  // flat sustain level
-    float kneeX = 0.0f;     // sustain knee (flat-to-diagonal joint)
-    float tailEndY = 0.0f;  // sustain release end (bottom-right)
+    float peakY = 0.0f;    // attack apex height (drawn exactly)
+    float plateauY = 0.0f; // flat level shared by both boxes (center)
+    float kneeX = 0.0f;    // sustain knee (flat-to-diagonal joint)
+    float tailEndY = 0.0f; // sustain release end (bottom-right)
 };
 
 EnvelopeGeom envelopeGeom(float left, float w, float zeroY, float topLimit) {
@@ -38,28 +37,56 @@ EnvelopeGeom envelopeGeom(float left, float w, float zeroY, float topLimit) {
     e.startY = zeroY + kEnvH * 0.84f;
     e.peakX = left + w * 0.57f;
     e.peakY = juce::jmax(topLimit, zeroY - 34.2f);
-    e.attackEndY = e.peakY + 0.48f * (e.startY - e.peakY);
     e.plateauY = zeroY;
     e.kneeX = left + w * 0.47f;
     e.tailEndY = zeroY + kEnvH * 0.84f;
     return e;
 }
 
-// Attack (left half-image): straight rise, sharp peak, steep-out decay
-// easing flat toward the right edge.
+// Attack (left half-image): straight rise, softly rounded peak at the exact
+// target height, straight fall, small blend into a short horizontal stub at
+// plateau level — so it meets the sustain flat in the center.
 void buildAttackContour(juce::Path& p, const EnvelopeGeom& e) {
+    // Virtual fall line: peak target to the plateau corner (right edge).
+    auto onFall = [&](float x) {
+        const float t = (x - e.peakX) / (e.right - e.peakX);
+        return e.peakY + t * (e.plateauY - e.peakY);
+    };
+    // Unit directions of rise and fall (screen coords, y down).
+    float rdx = e.peakX - e.left, rdy = e.peakY - e.startY;
+    const float rl = std::sqrt(rdx * rdx + rdy * rdy);
+    rdx /= rl; rdy /= rl;
+    const float b0x = e.right - e.w * 0.24f;
+    float wdx = b0x - e.peakX, wdy = onFall(b0x) - e.peakY;
+    const float wl = std::sqrt(wdx * wdx + wdy * wdy);
+    wdx /= wl; wdy /= wl;
+    // Rounded peak: quadratic around a lifted virtual corner; the lift
+    // cancels the quadratic sagitta so the drawn apex keeps peakY exactly.
+    constexpr float kPeakR = 9.0f;
+    const float cx = e.peakX - 0.5f * kPeakR * (wdx - rdx);
+    const float cy = e.peakY - 0.5f * kPeakR * (wdy - rdy);
+    const float r0x = cx - kPeakR * rdx, r0y = cy - kPeakR * rdy;
+    const float d0x = cx + kPeakR * wdx, d0y = cy + kPeakR * wdy;
     p.startNewSubPath(e.left, e.startY);
-    // Rise exactly on the chord (no scoop): controls at the chord thirds.
-    p.cubicTo(e.left + (e.peakX - e.left) / 3.0f,
-              e.startY + (e.peakY - e.startY) / 3.0f,
-              e.left + 2.0f * (e.peakX - e.left) / 3.0f,
-              e.startY + 2.0f * (e.peakY - e.startY) / 3.0f,
-              e.peakX, e.peakY);
-    // Decay: steep out of the peak (~45 deg), flattening to the edge.
-    const float drop = e.attackEndY - e.peakY;
-    p.cubicTo(e.peakX + e.w * 0.08f, e.peakY + drop * 0.70f,
-              e.right - e.w * 0.22f, e.attackEndY - drop * 0.05f,
-              e.right, e.attackEndY);
+    // Straight rise to the rounding start (chord controls, no scoop).
+    p.cubicTo(e.left + (r0x - e.left) / 3.0f,
+              e.startY + (r0y - e.startY) / 3.0f,
+              e.left + 2.0f * (r0x - e.left) / 3.0f,
+              e.startY + 2.0f * (r0y - e.startY) / 3.0f,
+              r0x, r0y);
+    p.quadraticTo(cx, cy, d0x, d0y);
+    // Straight fall to the blend start.
+    const float b0y = onFall(b0x);
+    p.cubicTo(d0x + (b0x - d0x) / 3.0f,
+              d0y + (b0y - d0y) / 3.0f,
+              d0x + 2.0f * (b0x - d0x) / 3.0f,
+              d0y + 2.0f * (b0y - d0y) / 3.0f,
+              b0x, b0y);
+    // Small blend into the short horizontal stub at plateau level.
+    const float h0x = e.right - e.w * 0.10f;
+    const float mX = (b0x + h0x) * 0.5f;
+    p.cubicTo(mX, onFall(mX), h0x - e.w * 0.03f, e.plateauY, h0x, e.plateauY);
+    p.lineTo(e.right, e.plateauY);
 }
 
 // Sustain (right half-image): flat line, tight knee, straight diagonal to
