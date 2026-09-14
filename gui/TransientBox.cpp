@@ -55,7 +55,11 @@ void buildAttackContour(juce::Path& p, const EnvelopeGeom& e) {
     float rdx = e.peakX - e.left, rdy = e.peakY - e.startY;
     const float rl = std::sqrt(rdx * rdx + rdy * rdy);
     rdx /= rl; rdy /= rl;
-    const float b0x = e.right - e.w * 0.20f;
+    // Blend-start placed well left of the stub so the ~0.14w ease spreads
+    // the ~21-degree turn gradually. A shorter ease bends immediately with
+    // high initial curvature, which renders as a kink bump at B0 under the
+    // 4.9px rounded stroke despite the C1 tangent match.
+    const float b0x = e.right - e.w * 0.24f;
     float wdx = b0x - e.peakX, wdy = onFall(b0x) - e.peakY;
     const float wl = std::sqrt(wdx * wdx + wdy * wdy);
     wdx /= wl; wdy /= wl;
@@ -75,20 +79,23 @@ void buildAttackContour(juce::Path& p, const EnvelopeGeom& e) {
               r0x, r0y);
     p.quadraticTo(cx, cy, d0x, d0y);
     // Straight fall to the blend start, leaving D0 exactly along the peak
-    // exit tangent (first control on the exit ray) so no kink bump forms;
-    // second control on the chord keeps the middle straight.
+    // exit tangent and arriving at B0 exactly along the same fall ray, so
+    // the joint into the plateau blend stays C1 (no kink bump). Both
+    // controls lie on the fall ray (wdx,wdy), never on the d0->b0 chord.
     const float b0y = onFall(b0x);
-    float fdx = b0x - d0x, fdy = b0y - d0y;
+    const float fdx = b0x - d0x, fdy = b0y - d0y;
     const float fl = std::sqrt(fdx * fdx + fdy * fdy);
     const float c1x = d0x + wdx * fl / 3.0f, c1y = d0y + wdy * fl / 3.0f;
-    fdx /= fl; fdy /= fl;
     p.cubicTo(c1x, c1y,
-              b0x - fdx * fl / 3.0f, b0y - fdy * fl / 3.0f,
+              b0x - wdx * fl / 3.0f, b0y - wdy * fl / 3.0f,
               b0x, b0y);
-    // Small blend into the short horizontal stub at plateau level.
-    const float h0x = e.right - e.w * 0.12f;
-    const float mX = (b0x + h0x) * 0.5f;
-    p.cubicTo(mX, onFall(mX), h0x - e.w * 0.03f, e.plateauY, h0x, e.plateauY);
+    // Small blend into the short horizontal stub at plateau level. C1 on
+    // both ends: first control on the fall ray with a short (~1/3) lead-out
+    // so the curve leaves the diagonal without bulging above the chord,
+    // second control on the plateau level for a horizontal arrival.
+    const float h0x = e.right - e.w * 0.10f;
+    const float e1x = b0x + (h0x - b0x) / 3.0f;
+    p.cubicTo(e1x, onFall(e1x), h0x - e.w * 0.03f, e.plateauY, h0x, e.plateauY);
     p.lineTo(e.right, e.plateauY);
 }
 

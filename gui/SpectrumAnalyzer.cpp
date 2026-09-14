@@ -184,14 +184,19 @@ void SpectrumAnalyzer::paintGrid(juce::Graphics& g, juce::Rectangle<float> bound
     };
     const int gridTop = (int)std::lround(topDb_);
     const int gridBottom = (int)std::lround(bottomDb_);
+    // Per-row line starts: each line begins 2px past its own number's glyphs
+    // (same font as the labels) — the same proximity the vertical lines keep
+    // to the freq labels. Left-aligned numbers vary in width ("-100" vs
+    // "-30"), so a shared start X could hug only the widest one.
+    const juce::Font dbFont(juce::FontOptions(15.0f));
     {
         g.setColour(Theme::grid());
-        const int labelW = 38;
-        const float gap = 0.8f; // grid hugs the dB labels
-        const float startX = bounds.getX() + 4.0f + (float)labelW + (float)gap;
-        const float w = bounds.getRight() - startX;
+        const float gap = 2.0f; // line-to-glyph gap, mirrors vertical gapAbove
         for (int db = gridTop; db >= gridBottom; db -= 10) {
             const float y = dbGridToY((float)db);
+            const float glyphW = juce::GlyphArrangement::getStringWidth(dbFont, juce::String(db));
+            const float startX = bounds.getX() + 4.0f + glyphW + gap;
+            const float w = bounds.getRight() - startX;
             if (w > 0.0f)
                 g.fillRect(juce::Rectangle<float>(startX, y, w, 0.5f));
         }
@@ -219,7 +224,7 @@ void SpectrumAnalyzer::paintGrid(juce::Graphics& g, juce::Rectangle<float> bound
     // dB labels — same style as freq labels, Top..Bottom step 10, inclusive.
     {
         g.setColour(Theme::textDim().withAlpha(0.5f));
-        g.setFont(juce::FontOptions(15.0f));
+        g.setFont(dbFont);
         for (int db = gridTop; db >= gridBottom; db -= 10) {
             const float y = dbGridToY((float)db);
             juce::String t = juce::String(db);
