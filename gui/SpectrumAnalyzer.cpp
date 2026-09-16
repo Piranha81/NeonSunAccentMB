@@ -188,7 +188,7 @@ void SpectrumAnalyzer::paintGrid(juce::Graphics& g, juce::Rectangle<float> bound
     // (same font as the labels) — the same proximity the vertical lines keep
     // to the freq labels. Left-aligned numbers vary in width ("-100" vs
     // "-30"), so a shared start X could hug only the widest one.
-    const juce::Font dbFont(juce::FontOptions(15.0f));
+    const juce::Font dbFont(juce::FontOptions(14.0f));
     {
         g.setColour(Theme::grid());
         const float gap = 2.0f; // line-to-glyph gap, mirrors vertical gapAbove
@@ -204,7 +204,7 @@ void SpectrumAnalyzer::paintGrid(juce::Graphics& g, juce::Rectangle<float> bound
 
     // freq labels — 10 labeled log positions, Xk formatting, base placement
     g.setColour(Theme::textDim().withAlpha(0.5f));
-    g.setFont(juce::FontOptions(15.0f));
+    g.setFont(juce::FontOptions(14.0f));
     {
         const float labeled[] = {20,50,100,200,500,1000,2000,5000,10000,20000};
         for (float f : labeled) {

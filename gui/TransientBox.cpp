@@ -366,6 +366,37 @@ void TransientBox::paint(juce::Graphics& g) {
             }
         }
     }
+    // Dynamic processing readout: actual applied DSP gain (smoothed proc dB,
+    // same source as the glow meter — never the user-set param). Anchored to
+    // the neutral center, just below it and clear of both curves' strokes;
+    // sustain sits slightly left where its curve is still flat. Drawn last so
+    // it stays legible over the glow trail.
+    if (readoutAlpha_ > 0.01f && std::fabs(shownProcDb_) >= 0.05f) {
+        juce::String rt = (shownProcDb_ > 0.0f ? juce::String("+") : juce::String())
+                        + juce::String(shownProcDb_, 1) + " dB";
+        const float readoutCY = curveBaseY + 20.0f;
+        constexpr float readoutW = 76.0f;
+        const float readoutCX = curveLeft + curveW * 0.5f
+                              + (kind_ == Kind::Sustain ? -18.0f : 0.0f);
+        juce::Rectangle<float> rr(readoutCX - readoutW * 0.5f, readoutCY - 8.0f,
+                                  readoutW, 16.0f);
+        g.setFont(juce::FontOptions(15.0f));
+        // Heavy black padding around every glyph so the value reads over
+        // glow: solid 2px border plus a soft 3px halo ring.
+        for (int ox = -3; ox <= 3; ++ox)
+            for (int oy = -3; oy <= 3; ++oy) {
+                if (ox == 0 && oy == 0) continue;
+                const int m = juce::jmax(std::abs(ox), std::abs(oy));
+                if (m == 3)
+                    g.setColour(juce::Colours::black.withAlpha(0.30f * readoutAlpha_));
+                else
+                    g.setColour(juce::Colours::black.withAlpha(readoutAlpha_));
+                g.drawText(rt, rr.translated((float)ox, (float)oy),
+                           juce::Justification::centred, false);
+            }
+        g.setColour(Theme::textDim().withAlpha(readoutAlpha_));
+        g.drawText(rt, rr, juce::Justification::centred, false);
+    }
 }
 
 void TransientBox::resized() {}
@@ -440,6 +471,39 @@ void TransientBox::mouseDoubleClick(const juce::MouseEvent&) {
 
 void TransientBox::timerCallback() {
     updateMeterSmoothing();
+    // Readout peak-picks the same smoothed DSP proc dB as the glow meter:
+    // extremes accumulate over each 1 s window, then publish once — max when
+    // gaining, min when cutting — so the value steps calmly. A quiet window
+    // falls through to the hold (~1 s) then fade (never a static 0.0 dB).
+    intervalMaxDb_ = juce::jmax(intervalMaxDb_, smoothedProcDb_);
+    intervalMinDb_ = juce::jmin(intervalMinDb_, smoothedProcDb_);
+    if (--intervalTicks_ <= 0) {
+        intervalTicks_ = kReadoutIntervalTicks;
+        const float candidate = smoothedProcDb_ >= 0.0f ? intervalMaxDb_ : intervalMinDb_;
+        intervalMaxDb_ = -1.0e9f;
+        intervalMinDb_ = 1.0e9f;
+        if (std::fabs(candidate) >= 0.05f) {
+            shownProcDb_ = candidate;
+            holdTicks_ = kReadoutHoldTicks;
+            fadeTicks_ = kReadoutFadeTicks;
+            readoutAlpha_ = 1.0f;
+        }
+    }
+    if (readoutAlpha_ > 0.01f && std::fabs(shownProcDb_) >= 0.05f
+        && std::fabs(smoothedProcDb_) >= 0.05f) {
+        // Fresh activity inside the current window: keep the hold alive so a
+        // lone quiet window can't start the fade mid-processing.
+        holdTicks_ = kReadoutHoldTicks;
+        fadeTicks_ = kReadoutFadeTicks;
+        readoutAlpha_ = 1.0f;
+    } else if (holdTicks_ > 0) {
+        --holdTicks_;
+    } else if (fadeTicks_ > 0) {
+        --fadeTicks_;
+        readoutAlpha_ = (float)fadeTicks_ / (float)kReadoutFadeTicks;
+    } else {
+        readoutAlpha_ = 0.0f;
+    }
     repaint();
     // Keep tooltip visible briefly (~1 s) after mouseExit so user can
     // move onto the label and click the numeric value.

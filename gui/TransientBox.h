@@ -47,6 +47,22 @@ private:
     float getProcDb() const;
     void updateMeterSmoothing();
     float smoothedProcDb_ = 0.0f;
+    // Dynamic processing readout (DSP proc dB only, never the user param):
+    // holds the last active value ~1 s after audio stops, then fades out.
+    // Driven from the 30 Hz timer alongside the glow meter.
+    float shownProcDb_ = 0.0f;
+    int holdTicks_ = 0;
+    int fadeTicks_ = 0;
+    float readoutAlpha_ = 0.0f;
+    static constexpr int kReadoutHoldTicks = 30;
+    static constexpr int kReadoutFadeTicks = 9;
+    // 1 s peak-pick window (30 Hz timer): extremes of the smoothed DSP proc
+    // dB per interval so the readout steps calmly instead of tracking every
+    // wobble. Published max when gaining, min when cutting.
+    static constexpr int kReadoutIntervalTicks = 30;
+    float intervalMaxDb_ = -1.0e9f;
+    float intervalMinDb_ = 1.0e9f;
+    int intervalTicks_ = kReadoutIntervalTicks;
     float dbRangeFloor() const;
     float dbRangeCeil() const;
 

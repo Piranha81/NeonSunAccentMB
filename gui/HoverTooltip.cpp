@@ -5,10 +5,10 @@
 
 namespace accent::gui {
 
-// Hover-label font: Inter Medium 16.0 -> 25.6 hard-coded (160%). No font
-// resource for hover labels exists in the project, so the family is kept.
+// Hover-label font: Inter Medium 15.0, matching the readout size. Layout
+// measures from this font, so the popup sizes itself accordingly.
 static juce::Font hoverLabelFont() {
-    return juce::Font(juce::FontOptions(25.6f).withName("Inter").withStyle("Medium"));
+    return juce::Font(juce::FontOptions(15.0f).withName("Inter").withStyle("Medium"));
 }
 
 HoverTooltip::HoverTooltip() {
