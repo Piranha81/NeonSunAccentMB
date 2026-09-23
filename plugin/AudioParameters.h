@@ -20,6 +20,11 @@ inline juce::String bandEnabled(int band) {
 inline const juce::String mix    = "mix";
 inline const juce::String output = "output";
 inline const juce::String bypass = "bypass";
+// Lookahead detector toggle. Persisted session setting (same non-automatable
+// convention as spec_*), default ON. Dormant in the UI for now: it will be
+// surfaced later in a dedicated plugin-settings panel, so no editor binds it
+// yet. Fully functional via state load; DSP mirrors it per block.
+inline const juce::String lookaheadEnabled = "lookahead_enabled";
 // Analyzer (spectrum) settings, panel v2. Non-automatable: session-
 // persisted display preferences only, never DSP. All v1 analyzer IDs were
 // removed, so stale DAW state falls back to defaults instead of loading

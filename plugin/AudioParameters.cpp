@@ -74,6 +74,10 @@ juce::AudioProcessorValueTreeState::ParameterLayout createLayout() {
 
     layout.add(std::make_unique<juce::AudioParameterBool>(ids::bypass, "Bypass", false));
 
+    layout.add(std::make_unique<juce::AudioParameterBool>(
+        ids::lookaheadEnabled, "Lookahead", true,
+        juce::AudioParameterBoolAttributes{}.withAutomatable(false)));
+
     // Spectrum analyzer display settings: persisted per session, never
     // automated (DAW session recall + existing state save/restore carry them).
     const auto nonAutoChoice = [](const String& id, const String& name,

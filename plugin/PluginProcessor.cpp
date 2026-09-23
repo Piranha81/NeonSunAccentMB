@@ -1,6 +1,8 @@
 // PluginProcessor.cpp
 #include "PluginProcessor.h"
 
+#include <cmath>
+
 #include <juce_core/juce_core.h>
 
 #include "../gui/AccentEditor.h"
@@ -43,10 +45,32 @@ void AudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock) {
 
     shaper_.prepare(static_cast<float>(sampleRate), allocBlock, allocCh);
     preparedChannels_ = allocCh;
+
+    // Lookahead toggle is persisted: align DSP + reported latency with the
+    // loaded state before the first block.
+    const bool lookOn =
+        apvts.getRawParameterValue(params::ids::lookaheadEnabled)->load() >= 0.5f;
+    shaper_.setLookaheadEnabled(lookOn);
+    reportedLatency_ = lookaheadLatencySamples(sampleRate, lookOn);
+    setLatencySamples(reportedLatency_);
 }
 
 void AudioProcessor::releaseResources() {
     shaper_.reset();
+}
+
+void AudioProcessor::handleAsyncUpdate() {
+    // Message thread only: safe to take the listener lock inside
+    // setLatencySamples (the VST3 wrapper then raises kLatencyChanged).
+    // Re-reads the parameter so a toggle-toggled-back state settles correctly.
+    const bool lookOn =
+        apvts.getRawParameterValue(params::ids::lookaheadEnabled)->load() >= 0.5f;
+    const double sr = lastSampleRate_.load(std::memory_order_acquire);
+    const int want = lookaheadLatencySamples(sr, lookOn);
+    if (want != reportedLatency_.load(std::memory_order_acquire)) {
+        reportedLatency_.store(want, std::memory_order_release);
+        setLatencySamples(want);
+    }
 }
 
 void AudioProcessor::fillControls(dsp::Controls& c) const noexcept {
@@ -58,6 +82,15 @@ void AudioProcessor::fillControls(dsp::Controls& c) const noexcept {
     c.mix = apvts.getRawParameterValue(params::ids::mix)->load();
     c.outputDb = apvts.getRawParameterValue(params::ids::output)->load();
     c.bypass = apvts.getRawParameterValue(params::ids::bypass)->load() >= 0.5f;
+    c.lookaheadEnabled =
+        apvts.getRawParameterValue(params::ids::lookaheadEnabled)->load() >= 0.5f;
+}
+
+int AudioProcessor::lookaheadLatencySamples(double sampleRate, bool enabled) const noexcept {
+    if (!enabled || sampleRate <= 0.0)
+        return 0;
+    return (int)std::lround(
+        (double)dsp::DetectorConfig{}.lookaheadMs * 0.001 * sampleRate);
 }
 
 void AudioProcessor::processBlock(juce::AudioBuffer<float>& buffer,
@@ -96,6 +129,17 @@ void AudioProcessor::processBlock(juce::AudioBuffer<float>& buffer,
     // ---- DSP ---------------------------------------------------------------
     dsp::Controls c;
     fillControls(c);
+
+    // Lookahead toggle: request a message-thread latency re-report; the DSP
+    // crossfades path alignment over ~10 ms (click-free). setLatencySamples
+    // takes the listener lock, so it must never run here on the audio thread
+    // (see handleAsyncUpdate). Hosts apply PDC from the reported value.
+    {
+        const double sr = lastSampleRate_.load(std::memory_order_acquire);
+        const int want = lookaheadLatencySamples(sr, c.lookaheadEnabled);
+        if (want != reportedLatency_.load(std::memory_order_acquire))
+            triggerAsyncUpdate(); // coalesced; handler re-reads the parameter
+    }
 
     auto* writePtrs = buffer.getArrayOfWritePointers();
     const float* const* readPtrs = const_cast<const float* const*>(writePtrs);

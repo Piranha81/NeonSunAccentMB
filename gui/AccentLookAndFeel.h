@@ -52,6 +52,12 @@ struct Theme {
     static juce::Colour meterUp()          { return accentBase(); }
     static juce::Colour meterDown()        { return juce::Colour(0xFF7FB0D6); }
 
+    // --- Step 3E: mouse-wheel editing — the single shared step for the four
+    // parameter-bound controls (Attack/Sustain/Mix/Output), as a fraction of
+    // each parameter's own range (per-parameter custom steps stay out).
+    // Wheel-up increases, Shift+wheel is fine (x0.1, JUCE convention).
+    static constexpr float kWheelStepSpan = 1.0f / 60.0f;
+
     // --- B.3 Geometry — actual numbers per latest spec (20% bigger, 30% closer)
     static constexpr float kButtonH = 36.0f; // 20% bigger
     static constexpr float kRadius  = 10.8f;

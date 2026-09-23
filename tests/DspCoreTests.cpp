@@ -18,26 +18,17 @@ namespace dsp = neon::accent::dsp;
 namespace {
 
 // Runs one channel through the shaper, returning the output sample buffer.
+// Legacy OFF-mode path (exact Step 3B behavior, undelayed).
 std::vector<float> runShaper(dsp::TransientShaper& sh,
                              const std::vector<float>& input,
                              const dsp::Controls& c) {
+    dsp::Controls off = c;
+    off.lookaheadEnabled = false;
     std::vector<float> output(input.size(), 0.0f);
     float* inArr[] = { const_cast<float*>(input.data()) };
     float* outArr[] = { output.data() };
-    sh.process(inArr, outArr, static_cast<int>(input.size()), 1, c);
+    sh.process(inArr, outArr, static_cast<int>(input.size()), 1, off);
     return output;
-}
-
-std::vector<float> steadyTone(std::size_t n, float amplitude) {
-    std::vector<float> v(n, amplitude);
-    return v;
-}
-
-std::vector<float> impulseTrain(std::size_t n, std::size_t period, float amplitude) {
-    std::vector<float> v(n, 0.0f);
-    for (std::size_t i = 0; i < n; i += period)
-        v[i] = amplitude;
-    return v;
 }
 
 } // namespace
@@ -166,15 +157,25 @@ TEST_CASE("bypass drives output towards transparency", "[dsp][transparency]") {
     REQUIRE(std::fabs(lastOut - lastIn) / (lastIn + 1e-6f) < 1e-4f);
 }
 
-TEST_CASE("sustain gain boosts a steady sustain-dominated tone", "[dsp][envelope]") {
-    // A long constant-level tone settles into the "sustain" region, so the
-    // sustain control drives the level while attack has little effect.
+TEST_CASE("sustain gain lifts decaying tails, not steady material", "[dsp][envelope]") {
+    // Step 3B law: sustain acts when the slow envelope exceeds the reference
+    // (decay/tail), never as static gain on steady material. A decaying kick
+    // body must get louder with sustain +6 dB while the first onset window
+    // stays bit-identical (slow context still at digital silence there).
     dsp::TransientShaper baseline;
     baseline.prepare(48000.0f, 1024, 1);
     dsp::TransientShaper boosted;
     boosted.prepare(48000.0f, 1024, 1);
 
-    const auto input = steadyTone(48000, 0.25f);
+    constexpr float sr = 48000.0f;
+    std::vector<float> input(48000, 0.0f);
+    float phase = 0.0f;
+    for (int n = 0; n < 48000; ++n) {
+        const float t = (float)n / sr;
+        if (t > 0.6f) break;
+        phase += 2.0f * 3.14159265f * (50.0f + 130.0f * std::exp(-t * 30.0f)) / sr;
+        input[(std::size_t)n] = 0.9f * std::exp(-t * 9.0f) * std::sin(phase);
+    }
 
     dsp::Controls neutral;
     dsp::Controls sustained;
@@ -183,19 +184,36 @@ TEST_CASE("sustain gain boosts a steady sustain-dominated tone", "[dsp][envelope
     const auto ref = runShaper(baseline, input, neutral);
     const auto out = runShaper(boosted, input, sustained);
 
-    // After the settling period the steady tone should be ~ +6 dB louder.
-    REQUIRE(out.back() > ref.back() * 1.8f);
+    auto windowRms = [](const std::vector<float>& v, int a, int b) {
+        double sum = 0.0;
+        for (int i = a; i < b; ++i) sum += (double)v[(std::size_t)i] * v[(std::size_t)i];
+        return std::sqrt(sum / (double)(b - a));
+    };
+    auto windowDiff = [](const std::vector<float>& v, const std::vector<float>& r,
+                         int a, int b) {
+        double m = 0.0;
+        for (int i = a; i < b; ++i)
+            m = std::max(m, (double)std::fabs(v[(std::size_t)i] - r[(std::size_t)i]));
+        return m;
+    };
+    // Onset window [0, 20 ms): untouched; body window [40, 180 ms): lifted.
+    REQUIRE(windowDiff(out, ref, 0, 960) == 0.0);
+    REQUIRE(windowRms(out, 1920, 8640) > windowRms(ref, 1920, 8640) * 1.01);
 }
 
-TEST_CASE("attack gain emphasizes transient spikes that exceed the floor", "[dsp][envelope]") {
-    // An impulse train contains sharp offsets that the fast detector follows
-    // above the slow floor, so raising attack boosts the peak level clearly.
+TEST_CASE("attack gain emphasizes transient onsets that exceed the local level", "[dsp][envelope]") {
+    // Step 2A detector: gain is built dynamically from the contrast mask with
+    // 2 ms attack smoothing, so emphasis needs onset energy (a burst), not an
+    // isolated single sample. A 1 kHz burst onset with attack +12 dB must
+    // clearly exceed the neutral onset peak.
     dsp::TransientShaper neutral;
     neutral.prepare(48000.0f, 1024, 1);
     dsp::TransientShaper accented;
     accented.prepare(48000.0f, 1024, 1);
 
-    const auto input = impulseTrain(48000, 24000, 1.0f);
+    std::vector<float> input(48000, 0.0f);
+    for (int i = 0; i < 4800; ++i) // 0.1 s burst at 1 kHz
+        input[i] = 0.5f * std::sin(2.0f * 3.14159265f * 1000.0f * (float)i / 48000.0f);
 
     dsp::Controls n;
     dsp::Controls a;
@@ -204,9 +222,9 @@ TEST_CASE("attack gain emphasizes transient spikes that exceed the floor", "[dsp
     auto outNeutral = runShaper(neutral, input, n);
     auto outAttack = runShaper(accented, input, a);
 
-    // The boost happens at the impulse; check the max absolute output value.
+    // The boost happens at the onset; check the first-20 ms window peak.
     float peakNeutral = 0.0f, peakAttack = 0.0f;
-    for (std::size_t i = 0; i < input.size(); ++i) {
+    for (int i = 0; i < 960; ++i) {
         peakNeutral = std::max(peakNeutral, std::fabs(outNeutral[i]));
         peakAttack = std::max(peakAttack, std::fabs(outAttack[i]));
     }

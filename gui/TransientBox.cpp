@@ -458,6 +458,27 @@ void TransientBox::mouseDrag(const juce::MouseEvent& e) {
 }
 void TransientBox::mouseUp(const juce::MouseEvent&) { dragging_ = false; repaint(); }
 
+void TransientBox::mouseWheelMove(const juce::MouseEvent& e,
+                                  const juce::MouseWheelDetails& wheel) {
+    // Step 3E: minimal wheel editing — one shared span-fraction step via the
+    // exact drag-commit path (setDb: clamp + setValueNotifyingHost, so the
+    // host sees wheel edits exactly like drags). Wheel-up increases; the
+    // isReversed term keeps physical-up = increase on all platforms (JUCE
+    // Slider convention). No focus change, no other control affected.
+    if (e.mods.isAnyMouseButtonDown() || wheel.deltaY == 0.0f
+        || e.eventTime == lastWheelTime_)
+        return;
+    lastWheelTime_ = e.eventTime;
+    const float dir = (wheel.deltaY * (wheel.isReversed ? -1.0f : 1.0f)) > 0.0f
+                      ? 1.0f : -1.0f;
+    const float span = dbRangeCeil() - dbRangeFloor();
+    const float step = span * Theme::kWheelStepSpan
+                     * (e.mods.isShiftDown() ? 0.1f : 1.0f);
+    setDb(getDb() + dir * step);
+    if (hovering_) showHoverTip(); // keep second hover line current
+    repaint();
+}
+
 void TransientBox::mouseDoubleClick(const juce::MouseEvent&) {
     // Bug fix: double-click resets only this control to 0 dB, no bypass/disable of either
     if (param_) {

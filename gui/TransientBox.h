@@ -24,6 +24,8 @@ public:
     void mouseDrag(const juce::MouseEvent& e) override;
     void mouseUp(const juce::MouseEvent&) override;
     void mouseDoubleClick(const juce::MouseEvent&) override;
+    void mouseWheelMove(const juce::MouseEvent& e,
+                        const juce::MouseWheelDetails& wheel) override;
     void timerCallback() override; // meter smoothing only — never geometry
 
     void setNeutralBounds(juce::Rectangle<int> r);
@@ -78,6 +80,9 @@ private:
     juce::String paramId_;
     juce::Rectangle<int> neutralBounds_;
     bool hasNeutral_ = false;
+    // Step 3E: last wheel event time (dedupes platform duplicate events so
+    // one notch is exactly one step — same guard as juce::Slider).
+    juce::Time lastWheelTime_;
 
     // 1-second tooltip persistence after mouseExit (only visibility).
     int tooltipDelayMs_ = 0; // ms countdown (30 Hz tick ≈ 30 ms decrement)

@@ -22,6 +22,8 @@ public:
     void mouseDrag(const juce::MouseEvent& e) override;
     void mouseUp(const juce::MouseEvent& e) override;
     void mouseDoubleClick(const juce::MouseEvent& e) override;
+    void mouseWheelMove(const juce::MouseEvent& e,
+                        const juce::MouseWheelDetails& wheel) override;
 
 private:
     float getValue() const;
@@ -33,6 +35,9 @@ private:
     juce::String label_;
     juce::String suffix_;
     juce::RangedAudioParameter* param_ = nullptr;
+    // Step 3E: last wheel event time (dedupes platform duplicate events so
+    // one notch is exactly one step — same guard as juce::Slider).
+    juce::Time lastWheelTime_;
     bool dragging_ = false;
     juce::Point<int> dragStart_;
     float valueAtDragStart_ = 0.0f;

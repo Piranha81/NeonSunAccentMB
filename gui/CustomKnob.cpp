@@ -212,6 +212,25 @@ void CustomKnob::mouseDrag(const juce::MouseEvent& e) {
     repaint();
 }
 void CustomKnob::mouseUp(const juce::MouseEvent&) { dragging_ = false; repaint(); }
+void CustomKnob::mouseWheelMove(const juce::MouseEvent& e,
+                                const juce::MouseWheelDetails& wheel) {
+    // Step 3E: minimal wheel editing — one shared span-fraction step via the
+    // exact drag-commit path (setValue: clamp + setValueNotifyingHost, so the
+    // host sees wheel edits exactly like drags). Wheel-up increases; the
+    // isReversed term keeps physical-up = increase on all platforms (JUCE
+    // Slider convention). No focus change, no other control affected.
+    if (!param_ || e.mods.isAnyMouseButtonDown() || wheel.deltaY == 0.0f
+        || e.eventTime == lastWheelTime_)
+        return;
+    lastWheelTime_ = e.eventTime;
+    const float dir = (wheel.deltaY * (wheel.isReversed ? -1.0f : 1.0f)) > 0.0f
+                      ? 1.0f : -1.0f;
+    auto& range = param_->getNormalisableRange();
+    const float step = (range.end - range.start) * Theme::kWheelStepSpan
+                     * (e.mods.isShiftDown() ? 0.1f : 1.0f);
+    setValue(getValue() + dir * step);
+    repaint();
+}
 void CustomKnob::mouseDoubleClick(const juce::MouseEvent&) {
     if (!param_) return;
     if (paramId_ == "mix") setValue(1.0f);
