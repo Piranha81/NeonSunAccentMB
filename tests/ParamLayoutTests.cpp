@@ -11,8 +11,47 @@
 #include <juce_audio_processors/juce_audio_processors.h>
 
 #include "../plugin/AudioParameters.h"
+#include "../plugin/CrossoverParams.h"
 
 namespace {
+
+namespace params = accent::params;
+
+float getBandAtk(juce::AudioProcessorValueTreeState& apvts, int b) {
+    return dynamic_cast<juce::AudioParameterFloat*>(
+        apvts.getParameter(params::ids::bandAttack(b)))->get();
+}
+float getBandSus(juce::AudioProcessorValueTreeState& apvts, int b) {
+    return dynamic_cast<juce::AudioParameterFloat*>(
+        apvts.getParameter(params::ids::bandSustain(b)))->get();
+}
+void setBandAtkSus(juce::AudioProcessorValueTreeState& apvts, int b,
+                   float atk, float sus) {
+    if (auto* p = dynamic_cast<juce::AudioParameterFloat*>(
+            apvts.getParameter(params::ids::bandAttack(b)))) {
+        const auto& r = p->getNormalisableRange();
+        p->setValueNotifyingHost(r.convertTo0to1(
+            juce::jlimit(r.start, r.end, atk)));
+    }
+    if (auto* p = dynamic_cast<juce::AudioParameterFloat*>(
+            apvts.getParameter(params::ids::bandSustain(b)))) {
+        const auto& r = p->getNormalisableRange();
+        p->setValueNotifyingHost(r.convertTo0to1(
+            juce::jlimit(r.start, r.end, sus)));
+    }
+}
+void setXover(juce::AudioProcessorValueTreeState& apvts, int n,
+              bool enabled, float hz) {
+    if (auto* p = dynamic_cast<juce::AudioParameterBool*>(
+            apvts.getParameter(params::ids::xoverEnabled(n))))
+        p->setValueNotifyingHost(enabled ? 1.0f : 0.0f);
+    if (auto* q = dynamic_cast<juce::AudioParameterFloat*>(
+            apvts.getParameter(params::ids::xoverHz(n)))) {
+        const auto& r = q->getNormalisableRange();
+        q->setValueNotifyingHost(r.convertTo0to1(
+            juce::jlimit(r.start, r.end, hz)));
+    }
+}
 
 class StubProcessor final : public juce::AudioProcessor {
 public:
@@ -52,9 +91,12 @@ TEST_CASE("lookahead toggle layout", "[params]") {
     REQUIRE(p->get() == true); // default ON
     REQUIRE(p->isAutomatable() == false); // persisted setting, not automated
 
-    // Layout census via the state tree: 4 bands x (attack + sustain +
-    // enabled) + mix + output + bypass + lookahead + 6 spec_* = 22.
-    REQUIRE(proc.apvts.state.getNumChildren() == 22);
+    // Layout census via the state tree (Step 4D): 6 bands x (attack +
+    // sustain + enabled + mute + solo) + mix + output + bypass + lookahead
+    // + 6 spec_* + 5 xover (enabled + hz) = 50. Automatable: band_0 x3 +
+    // mix/output/bypass + 5 xover_hz = 11 (bands 1..5 + xover_enabled +
+    // mute/solo dormant).
+    REQUIRE(proc.apvts.state.getNumChildren() == 50);
     int automatable = 0;
     for (int i = 0; i < proc.apvts.state.getNumChildren(); ++i) {
         const auto id = proc.apvts.state.getChild(i).getProperty("id").toString();
@@ -62,8 +104,7 @@ TEST_CASE("lookahead toggle layout", "[params]") {
             if (q->isAutomatable())
                 ++automatable;
     }
-    // Everything except the 6 spec_* display settings and lookahead.
-    REQUIRE(automatable == 15);
+    REQUIRE(automatable == 11);
 }
 
 TEST_CASE("lookahead toggle survives state save/load", "[params]") {
@@ -80,4 +121,283 @@ TEST_CASE("lookahead toggle survives state save/load", "[params]") {
     REQUIRE(findLookahead(dst.apvts)->get() == true);
     dst.apvts.replaceState(tree); // ...then loads the saved OFF.
     REQUIRE(findLookahead(dst.apvts)->get() == false);
+}
+
+// ---------------------------------------------------------------------------
+// Step 4A: dormant crossover layer (bands 0..5, xover 0..4). Band 0 stays
+// public exactly as before; slots 1..5 + xover nodes are persisted,
+// non-automatable (hz automatable), UI-invisible.
+// ---------------------------------------------------------------------------
+
+TEST_CASE("4a crossover dormant layout", "[params][4a]") {
+    StubProcessor proc;
+    // Band 0 public, unchanged.
+    REQUIRE(dynamic_cast<juce::AudioParameterFloat*>(
+        proc.apvts.getParameter(params::ids::bandAttack(0)))->isAutomatable());
+    REQUIRE(dynamic_cast<juce::AudioParameterFloat*>(
+        proc.apvts.getParameter(params::ids::bandSustain(0)))->isAutomatable());
+    REQUIRE(proc.apvts.getParameter(params::ids::bandEnabled(0))->isAutomatable());
+    // Slots 1..5 fully dormant with neutral defaults.
+    for (int b = 1; b <= 5; ++b) {
+        auto* a = dynamic_cast<juce::AudioParameterFloat*>(
+            proc.apvts.getParameter(params::ids::bandAttack(b)));
+        auto* s = dynamic_cast<juce::AudioParameterFloat*>(
+            proc.apvts.getParameter(params::ids::bandSustain(b)));
+        REQUIRE(a != nullptr);
+        REQUIRE(s != nullptr);
+        REQUIRE(!a->isAutomatable());
+        REQUIRE(!s->isAutomatable());
+        REQUIRE(a->get() == 0.0f);
+        REQUIRE(s->get() == 0.0f);
+        REQUIRE(!proc.apvts.getParameter(params::ids::bandEnabled(b))->isAutomatable());
+        REQUIRE(dynamic_cast<juce::AudioParameterBool*>(
+            proc.apvts.getParameter(params::ids::bandEnabled(b)))->get() == true);
+    }
+    // Xover nodes: disabled by default, hz defaults coherent + ranged.
+    constexpr float kDefHz[5] = { 150.0f, 500.0f, 1500.0f, 5000.0f, 12000.0f };
+    for (int n = 0; n < 5; ++n) {
+        auto* e = dynamic_cast<juce::AudioParameterBool*>(
+            proc.apvts.getParameter(params::ids::xoverEnabled(n)));
+        auto* h = dynamic_cast<juce::AudioParameterFloat*>(
+            proc.apvts.getParameter(params::ids::xoverHz(n)));
+        REQUIRE(e != nullptr);
+        REQUIRE(h != nullptr);
+        REQUIRE(e->get() == false); // zero nodes => single band by default
+        REQUIRE(!e->isAutomatable());
+        REQUIRE(h->isAutomatable());
+        REQUIRE(h->get() == kDefHz[n]);
+        const auto& r = h->getNormalisableRange();
+        REQUIRE(r.start == 25.0f);
+        REQUIRE(r.end == 20000.0f);
+    }
+    REQUIRE(params::enabledXoverCount(proc.apvts) == 0);
+}
+
+TEST_CASE("4a slot insert/remove semantics", "[params][4a]") {
+    StubProcessor proc;
+    // Known 3-node set with distinct per-slot band params.
+    setXover(proc.apvts, 0, true, 200.0f);
+    setXover(proc.apvts, 1, true, 1000.0f);
+    setXover(proc.apvts, 2, true, 5000.0f);
+    setBandAtkSus(proc.apvts, 0, 1.0f, -1.0f);
+    setBandAtkSus(proc.apvts, 1, 2.0f, -2.0f);
+    setBandAtkSus(proc.apvts, 2, 3.0f, -3.0f);
+    setBandAtkSus(proc.apvts, 3, 4.0f, -4.0f);
+    float f[5]{};
+    REQUIRE(params::orderedXoverFreqs(proc.apvts, f) == 3);
+    REQUIRE(f[0] == 200.0f);
+    REQUIRE(f[1] == 1000.0f);
+    REQUIRE(f[2] == 5000.0f);
+
+    // Insert 450 Hz between bands 1 and 2 (the feasible window between 200
+    // and 1000 Hz under the 2.0 ratio rule is [400, 500]): bands above shift
+    // one slot right, the new upper band inherits the split band's params.
+    REQUIRE(params::insertCrossoverNode(proc.apvts, 450.0f));
+    REQUIRE(params::enabledXoverCount(proc.apvts) == 4);
+    REQUIRE(params::orderedXoverFreqs(proc.apvts, f) == 4);
+    REQUIRE(f[0] == 200.0f);
+    REQUIRE(f[1] == 450.0f);
+    REQUIRE(f[2] == 1000.0f);
+    REQUIRE(f[3] == 5000.0f);
+    REQUIRE(getBandAtk(proc.apvts, 0) == 1.0f);
+    REQUIRE(getBandAtk(proc.apvts, 1) == 2.0f);
+    REQUIRE(getBandAtk(proc.apvts, 2) == 2.0f); // inherited from split band 1
+    REQUIRE(getBandAtk(proc.apvts, 3) == 3.0f); // shifted right
+    REQUIRE(getBandAtk(proc.apvts, 4) == 4.0f); // shifted right
+    REQUIRE(getBandSus(proc.apvts, 2) == -2.0f);
+    REQUIRE(getBandSus(proc.apvts, 3) == -3.0f);
+
+    // Remove the 1000 Hz node (order index 2): merged band keeps the LOWER
+    // neighbour's params (band 2 == 2.0 dB), higher bands shift left.
+    REQUIRE(params::removeCrossoverNode(proc.apvts, 2));
+    REQUIRE(params::enabledXoverCount(proc.apvts) == 3);
+    REQUIRE(params::orderedXoverFreqs(proc.apvts, f) == 3);
+    REQUIRE(f[0] == 200.0f);
+    REQUIRE(f[1] == 450.0f);
+    REQUIRE(f[2] == 5000.0f);
+    REQUIRE(getBandAtk(proc.apvts, 2) == 2.0f); // lower neighbour kept
+    REQUIRE(getBandAtk(proc.apvts, 3) == 4.0f); // shifted left
+    REQUIRE(getBandSus(proc.apvts, 2) == -2.0f);
+    REQUIRE(getBandSus(proc.apvts, 3) == -4.0f);
+
+    // Removal never errors: out-of-range indices are no-ops.
+    REQUIRE(!params::removeCrossoverNode(proc.apvts, 3));
+    REQUIRE(!params::removeCrossoverNode(proc.apvts, -1));
+    REQUIRE(params::enabledXoverCount(proc.apvts) == 3);
+
+    // Insertion at the 5-node maximum is a no-op.
+    REQUIRE(params::insertCrossoverNode(proc.apvts, 8000.0f));
+    REQUIRE(params::insertCrossoverNode(proc.apvts, 9000.0f));
+    REQUIRE(params::enabledXoverCount(proc.apvts) == 5);
+    REQUIRE(!params::insertCrossoverNode(proc.apvts, 10000.0f));
+    REQUIRE(params::enabledXoverCount(proc.apvts) == 5);
+
+    // Infeasible insertion coerces instead of erroring: 600 Hz cannot sit
+    // between 200 and 1000 Hz (feasible window [400, 500]), so it clamps.
+    StubProcessor tight;
+    setXover(tight.apvts, 0, true, 200.0f);
+    setXover(tight.apvts, 1, true, 1000.0f);
+    REQUIRE(params::insertCrossoverNode(tight.apvts, 600.0f));
+    REQUIRE(params::orderedXoverFreqs(tight.apvts, f) == 3);
+    REQUIRE(f[0] == 200.0f);
+    REQUIRE(f[1] == 500.0f);
+    REQUIRE(f[2] == 1000.0f);
+}
+
+TEST_CASE("4a crossover persistence and upgrade", "[params][4a]") {
+    StubProcessor src;
+    setXover(src.apvts, 0, true, 150.0f);
+    setXover(src.apvts, 3, true, 2500.0f);
+    setBandAtkSus(src.apvts, 2, 6.0f, -6.0f);
+
+    juce::ValueTree tree = src.apvts.copyState();
+    StubProcessor dst;
+    dst.apvts.replaceState(tree);
+    float f[5]{};
+    REQUIRE(params::enabledXoverCount(dst.apvts) == 2);
+    REQUIRE(params::orderedXoverFreqs(dst.apvts, f) == 2);
+    REQUIRE(f[0] == 150.0f);
+    REQUIRE(f[1] == 2500.0f);
+    REQUIRE(getBandAtk(dst.apvts, 2) == 6.0f);
+    REQUIRE(getBandSus(dst.apvts, 2) == -6.0f);
+
+    // Old-session upgrade: strip every 4A key (xover_* + band_4/5_*) from the
+    // saved tree to mimic a version-1 session, then load into a FRESH
+    // instance (the host path) — missing keys fall back to coherent
+    // single-band defaults while band_0 values survive. (On a dirty
+    // instance JUCE keeps current values for missing keys — pre-existing
+    // semantics shared by every parameter, verified against the 8.0.13
+    // replaceState/flush sources.)
+    setBandAtkSus(src.apvts, 0, 3.0f, -3.0f);
+    juce::ValueTree oldTree = src.apvts.copyState();
+    for (int i = oldTree.getNumChildren() - 1; i >= 0; --i) {
+        const auto id = oldTree.getChild(i).getProperty("id").toString();
+        if (id.startsWith("xover_") || id.startsWith("band_4_")
+            || id.startsWith("band_5_"))
+            oldTree.removeChild(i, nullptr);
+    }
+    StubProcessor upgraded;
+    upgraded.apvts.replaceState(oldTree);
+    REQUIRE(params::enabledXoverCount(upgraded.apvts) == 0); // single band
+    REQUIRE(getBandAtk(upgraded.apvts, 0) == 3.0f);          // band_0 survives
+    REQUIRE(getBandSus(upgraded.apvts, 0) == -3.0f);
+
+    // Dirty frequency input coerces coherently: descending + ratio violation
+    // sorts ascending with the one-octave minimum enforced.
+    StubProcessor dirty;
+    setXover(dirty.apvts, 0, true, 5000.0f);
+    setXover(dirty.apvts, 1, true, 100.0f);
+    setXover(dirty.apvts, 2, true, 150.0f); // 150 < 100*2: must rise to 200
+    REQUIRE(params::orderedXoverFreqs(dirty.apvts, f) == 3);
+    REQUIRE(f[0] == 100.0f);
+    REQUIRE(f[1] == 200.0f);
+    REQUIRE(f[2] == 5000.0f);
+}
+
+// ---------------------------------------------------------------------------
+// Step 4D: dormant solo/mute per slot (all six bands, band 0 included).
+// Persisted, non-automatable, UI-invisible; defaults keep neutrality.
+// Schema v2 -> v3 (new params, same convention as 4A).
+// ---------------------------------------------------------------------------
+
+namespace {
+
+bool getBandMute(juce::AudioProcessorValueTreeState& apvts, int b) {
+    return dynamic_cast<juce::AudioParameterBool*>(
+        apvts.getParameter(params::ids::bandMute(b)))->get();
+}
+bool getBandSolo(juce::AudioProcessorValueTreeState& apvts, int b) {
+    return dynamic_cast<juce::AudioParameterBool*>(
+        apvts.getParameter(params::ids::bandSolo(b)))->get();
+}
+void setBandMuteSolo(juce::AudioProcessorValueTreeState& apvts, int b,
+                     bool mute, bool solo) {
+    if (auto* p = dynamic_cast<juce::AudioParameterBool*>(
+            apvts.getParameter(params::ids::bandMute(b))))
+        p->setValueNotifyingHost(mute ? 1.0f : 0.0f);
+    if (auto* p = dynamic_cast<juce::AudioParameterBool*>(
+            apvts.getParameter(params::ids::bandSolo(b))))
+        p->setValueNotifyingHost(solo ? 1.0f : 0.0f);
+}
+
+} // namespace
+
+TEST_CASE("4d solo/mute dormant layout", "[params][4d]") {
+    StubProcessor proc;
+    REQUIRE(params::kSchemaVersion == 3);
+    for (int b = 0; b <= 5; ++b) {
+        auto* m = dynamic_cast<juce::AudioParameterBool*>(
+            proc.apvts.getParameter(params::ids::bandMute(b)));
+        auto* s = dynamic_cast<juce::AudioParameterBool*>(
+            proc.apvts.getParameter(params::ids::bandSolo(b)));
+        REQUIRE(m != nullptr);
+        REQUIRE(s != nullptr);
+        REQUIRE(m->get() == false); // neutral defaults: full sum
+        REQUIRE(s->get() == false);
+        REQUIRE(!m->isAutomatable());
+        REQUIRE(!s->isAutomatable());
+    }
+}
+
+TEST_CASE("4d solo/mute persistence and upgrade", "[params][4d]") {
+    StubProcessor src;
+    setBandMuteSolo(src.apvts, 0, true, false);
+    setBandMuteSolo(src.apvts, 2, false, true);
+    setBandMuteSolo(src.apvts, 2, true, true); // mute+solo: both persist
+    setXover(src.apvts, 0, true, 150.0f);
+    setBandAtkSus(src.apvts, 2, 6.0f, -6.0f);
+
+    // v3 round-trip preserves routing flags alongside everything else.
+    juce::ValueTree tree = src.apvts.copyState();
+    StubProcessor dst;
+    dst.apvts.replaceState(tree);
+    REQUIRE(getBandMute(dst.apvts, 0) == true);
+    REQUIRE(getBandSolo(dst.apvts, 0) == false);
+    REQUIRE(getBandMute(dst.apvts, 2) == true);
+    REQUIRE(getBandSolo(dst.apvts, 2) == true);
+    REQUIRE(getBandMute(dst.apvts, 1) == false);
+    REQUIRE(getBandSolo(dst.apvts, 1) == false);
+    REQUIRE(params::enabledXoverCount(dst.apvts) == 1);
+    REQUIRE(getBandAtk(dst.apvts, 2) == 6.0f);
+
+    // v2-session upgrade: strip every 4D key (band_*_mute/solo) to mimic a
+    // version-2 session, then load into a FRESH instance — missing keys
+    // fall back to neutral (false/false = full sum) while the rest
+    // survives. Same JUCE replaceState semantics the 4A upgrade relies on.
+    setBandAtkSus(src.apvts, 0, 3.0f, -3.0f);
+    juce::ValueTree oldTree = src.apvts.copyState();
+    for (int i = oldTree.getNumChildren() - 1; i >= 0; --i) {
+        const auto id = oldTree.getChild(i).getProperty("id").toString();
+        if (id.endsWith("_mute") || id.endsWith("_solo"))
+            oldTree.removeChild(i, nullptr);
+    }
+    StubProcessor upgraded;
+    upgraded.apvts.replaceState(oldTree);
+    for (int b = 0; b <= 5; ++b) {
+        REQUIRE(getBandMute(upgraded.apvts, b) == false);
+        REQUIRE(getBandSolo(upgraded.apvts, b) == false);
+    }
+    REQUIRE(getBandAtk(upgraded.apvts, 0) == 3.0f); // band_0 survives
+    REQUIRE(params::enabledXoverCount(upgraded.apvts) == 1);
+}
+
+TEST_CASE("4d mute/solo ride with insert/remove slots", "[params][4d]") {
+    StubProcessor proc;
+    setXover(proc.apvts, 0, true, 200.0f);
+    setXover(proc.apvts, 1, true, 1000.0f);
+    setBandMuteSolo(proc.apvts, 1, true, false);  // band 1 muted
+    setBandMuteSolo(proc.apvts, 2, false, true);  // band 2 soloed
+    // Insert 450 Hz between bands 1 and 2: bands above shift right with
+    // their routing flags; the new upper band inherits the split band's.
+    REQUIRE(params::insertCrossoverNode(proc.apvts, 450.0f));
+    REQUIRE(getBandMute(proc.apvts, 1) == true);  // split band keeps mute
+    REQUIRE(getBandMute(proc.apvts, 2) == true);  // inherited from band 1
+    REQUIRE(getBandSolo(proc.apvts, 2) == false);
+    REQUIRE(getBandSolo(proc.apvts, 3) == true);  // shifted right
+    // Remove the 450 Hz node (order index 1): merge keeps the LOWER
+    // neighbour's flags; higher bands shift left.
+    REQUIRE(params::removeCrossoverNode(proc.apvts, 1));
+    REQUIRE(getBandMute(proc.apvts, 1) == true);  // lower neighbour kept
+    REQUIRE(getBandMute(proc.apvts, 2) == false);
+    REQUIRE(getBandSolo(proc.apvts, 2) == true);  // shifted left
 }

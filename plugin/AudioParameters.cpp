@@ -30,29 +30,81 @@ juce::AudioProcessorValueTreeState::ParameterLayout createLayout() {
     constexpr int bands = dsp::kMaxBands;
 
     for (int b = 0; b < bands; ++b) {
+        // Step 4A: band 0 stays public exactly as before; bands 1..5 are
+        // dormant (persisted, non-automatable, UI-invisible) until per-band
+        // processing arrives. NOTE: band_1..3 attack/sustain/enabled were
+        // automatable before 4A (inert, no DSP read them); the 4A spec
+        // mandates dormant for slots 1..5, so they flip here (reported).
+        const bool dormant = (b > 0);
+        const auto dormFloat = [dormant](juce::AudioParameterFloatAttributes a) {
+            return dormant ? a.withAutomatable(false) : a;
+        };
         layout.add(std::make_unique<juce::AudioParameterFloat>(
             ids::bandAttack(b), "Band " + juce::String(b + 1) + " Attack",
             juce::NormalisableRange<float>(dsp::kAttackDbFloor,
                                            dsp::kAttackDbCeil, 0.01f),
             0.0f,
-            juce::AudioParameterFloatAttributes{}
+            dormFloat(juce::AudioParameterFloatAttributes{}
                 .withStringFromValueFunction(
                     [](float v, int) { return juce::String(v, 2) + " dB"; })
-                .withValueFromStringFunction([](const String& s) { return s.getFloatValue(); })));
+                .withValueFromStringFunction([](const String& s) { return s.getFloatValue(); }))));
 
         layout.add(std::make_unique<juce::AudioParameterFloat>(
             ids::bandSustain(b), "Band " + juce::String(b + 1) + " Sustain",
             juce::NormalisableRange<float>(dsp::kSustainDbFloor,
                                            dsp::kSustainDbCeil, 0.01f),
             0.0f,
-            juce::AudioParameterFloatAttributes{}
+            dormFloat(juce::AudioParameterFloatAttributes{}
                 .withStringFromValueFunction(
                     [](float v, int) { return juce::String(v, 2) + " dB"; })
-                .withValueFromStringFunction([](const String& s) { return s.getFloatValue(); })));
+                .withValueFromStringFunction([](const String& s) { return s.getFloatValue(); }))));
 
         // Double-click reset flag: when false the band is neutral & meter frozen.
+        if (dormant) {
+            layout.add(std::make_unique<juce::AudioParameterBool>(
+                ids::bandEnabled(b), "Band " + juce::String(b + 1) + " Enabled", true,
+                juce::AudioParameterBoolAttributes{}.withAutomatable(false)));
+        } else {
+            layout.add(std::make_unique<juce::AudioParameterBool>(
+                ids::bandEnabled(b), "Band " + juce::String(b + 1) + " Enabled", true));
+        }
+
+        // Step 4D dormant routing flags (all six slots, band 0 included):
+        // persisted session settings, never automated, UI-invisible.
+        // Defaults (false/false) keep the sum bit-identical (weights ride
+        // at exactly 1.0). Solo/mute scope the multiband sum only; the
+        // gated full-band path ignores them.
+        for (int r = 0; r < 2; ++r) {
+            const bool isMute = (r == 0);
+            layout.add(std::make_unique<juce::AudioParameterBool>(
+                isMute ? ids::bandMute(b) : ids::bandSolo(b),
+                "Band " + juce::String(b + 1) + (isMute ? " Mute" : " Solo"),
+                false,
+                juce::AudioParameterBoolAttributes{}.withAutomatable(false)));
+        }
+    }
+
+    // Crossover nodes (Step 4A, dormant layer): enabled = persisted setting,
+    // hz = automatable 25..20000 Hz with log feel. Defaults are a coherent
+    // log-spaced set (all nodes disabled, so single-band behaviour).
+    // Frequency order among enabled nodes defines the band slots.
+    constexpr float kDefXoverHz[dsp::kMaxXovers] =
+        { 150.0f, 500.0f, 1500.0f, 5000.0f, 12000.0f };
+    for (int n = 0; n < dsp::kMaxXovers; ++n) {
         layout.add(std::make_unique<juce::AudioParameterBool>(
-            ids::bandEnabled(b), "Band " + juce::String(b + 1) + " Enabled", true));
+            ids::xoverEnabled(n), "Crossover " + juce::String(n + 1) + " Enabled",
+            false,
+            juce::AudioParameterBoolAttributes{}.withAutomatable(false)));
+        juce::NormalisableRange<float> hzRange(dsp::kXoverMinHz,
+                                               dsp::kXoverMaxHz, 0.1f);
+        hzRange.setSkewForCentre(700.0f); // log feel for host automation
+        layout.add(std::make_unique<juce::AudioParameterFloat>(
+            ids::xoverHz(n), "Crossover " + juce::String(n + 1) + " Hz",
+            hzRange, kDefXoverHz[n],
+            juce::AudioParameterFloatAttributes{}
+                .withStringFromValueFunction(
+                    [](float v, int) { return juce::String(v, 0) + " Hz"; })
+                .withValueFromStringFunction([](const String& s) { return s.getFloatValue(); })));
     }
 
     layout.add(std::make_unique<juce::AudioParameterFloat>(

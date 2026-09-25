@@ -21,7 +21,9 @@
 ## 3. Parameters — single source of truth
 
 - All automatable params via `AudioProcessorValueTreeState`.
-- IDs: stable `snake_case`, versioned `kSchemaVersion`. M1 covers `band_0_attack`, `band_0_sustain`, `band_0_enabled`, `mix`, `output`, `bypass`. Future bands reuse `band_1..3_*`. Never rename.
+- IDs: stable `snake_case`, versioned `kSchemaVersion` (now 3). M1 covers `band_0_attack`,
+  `band_0_sustain`, `band_0_enabled`, `mix`, `output`, `bypass`. Dormant multiband slots reuse
+  `band_1..5_*` + `xover_0..4_enabled/hz` + `band_0..5_mute/solo` (4D). Never rename.
 - GUI reflects APVTS; no parallel state. Double-click `Attack/Sustain` → `0 dB` + `band_0_enabled=false` (meter frozen).
 - State save/restore must version-gate; reject unknown/future schemas.
 
@@ -48,7 +50,7 @@
 
 ## 7. Milestone 1 scope
 
-- Single-band only. Crossover insertion UI is visual-only (circled `+` on hover). `kMaxBands=4` reserved.
+- Single-band UI (band 0); crossover DSP ships headless (`kMaxBands=6`, up to 5 nodes, dormant APVTS). Crossover insertion UI is visual-only (circled `+` on hover). Current multiband state: see `docs/multiband-handoff.md` (latest Step section wins).
 - No M/S, no AAX, no settings panel logic (stub), no multi-band DSP.
 - Spectrum: pre-DSP input only, lock-free FIFO, message-thread FFT.
 

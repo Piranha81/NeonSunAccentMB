@@ -50,8 +50,51 @@ TEST_CASE("parameter range constants are as specified", "[dsp]") {
     REQUIRE(dsp::kSustainDbCeil == +24.0f);
     REQUIRE(dsp::kOutputDbFloor == -24.0f);
     REQUIRE(dsp::kOutputDbCeil == +12.0f);
-    REQUIRE(dsp::TransientShaper::maxBands() == 4);
+    REQUIRE(dsp::TransientShaper::maxBands() == 6); // Step 4A: 5 nodes => 6 bands
     REQUIRE(dsp::TransientShaper::maxBands() == dsp::kMaxBands);
+    REQUIRE(dsp::kMaxXovers == 5);
+    // Step 4D routing flags default neutral (full sum, bit-identical).
+    REQUIRE(dsp::BandControls{}.mute == false);
+    REQUIRE(dsp::BandControls{}.solo == false);
+}
+
+// ---------------------------------------------------------------------------
+// Step 4D solo/mute routing weights (pure logic, no audio).
+// ---------------------------------------------------------------------------
+TEST_CASE("soloMuteWeights routes the multiband sum", "[dsp][4d]") {
+    auto weights = [](int m, std::array<bool, 6> mu, std::array<bool, 6> so) {
+        float w[6]{};
+        dsp::soloMuteWeights(m, mu.data(), so.data(), w);
+        return std::array<float, 6>{ w[0], w[1], w[2], w[3], w[4], w[5] };
+    };
+    const std::array<bool, 6> none{ false, false, false, false, false, false };
+    // Defaults: full sum on any band count (4C bit-identity premise).
+    for (int m = 1; m <= 6; ++m)
+        REQUIRE(weights(m, none, none)
+                == std::array<float, 6>{ 1, 1, 1, 1, 1, 1 });
+    // Muted band excluded; the rest untouched.
+    std::array<bool, 6> mu = none;
+    mu[2] = true;
+    REQUIRE(weights(4, mu, none)
+            == std::array<float, 6>{ 1, 1, 0, 1, 1, 1 });
+    // Any solo: only soloed (and unmuted) sounding bands reach the sum.
+    std::array<bool, 6> so = none;
+    so[0] = true;
+    REQUIRE(weights(3, none, so)
+            == std::array<float, 6>{ 1, 0, 0, 1, 1, 1 });
+    // Mute wins over solo on the same band.
+    std::array<bool, 6> both = none;
+    both[0] = true;
+    REQUIRE(weights(3, both, both)
+            == std::array<float, 6>{ 0, 0, 0, 1, 1, 1 });
+    // Solo scoped to sounding slots: a dormant-slot solo is a no-op.
+    std::array<bool, 6> dorm = none;
+    dorm[5] = true;
+    REQUIRE(weights(3, none, dorm)
+            == std::array<float, 6>{ 1, 1, 1, 1, 1, 1 });
+    // Degenerate counts clamp to a sane single band.
+    REQUIRE(weights(0, none, none)
+            == std::array<float, 6>{ 1, 1, 1, 1, 1, 1 });
 }
 
 // ---------------------------------------------------------------------------

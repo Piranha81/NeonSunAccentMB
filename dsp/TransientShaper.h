@@ -10,13 +10,40 @@
 #include <cstddef>
 #include <vector>
 
+#include "Crossover.h"
 #include "SmoothedValue.h"
 
 namespace neon::accent::dsp {
 
-/// Maximum number of future crossover bands. M1 activates band 0 only; the
-/// constant keeps the parameter/DSP layout stable for later milestones.
-constexpr int kMaxBands = 4;
+/// Maximum crossover bands (Step 4A: up to 5 nodes => up to 6 bands).
+/// Band 0 carries the audible full-band path; bands 1..5 hold dormant
+/// parameters until per-band processing arrives (Step 4C). NOTE: the
+/// multiband-handoff doc still quotes the M1 reservation of 4 — superseded
+/// here by the user-approved 4A decision (6 bands), recorded in the report.
+constexpr int kMaxBands = 6;
+// Band slots 0..kMaxXovers double as the compensation index range.
+static_assert(kMaxXovers + 1 == kMaxBands,
+              "crossover compensation slots must cover all bands");
+
+/// Per-band envelope-timing scale (Step 4C): M = active bands (nodes+1),
+/// i = slot 0..M-1 (0 = lowest). M == 1 is exactly 1.0 (full-band
+/// constants, bit-identical); M >= 2 gives band0 x4 .. top x0.25 with
+/// geometric interpolation (4^((M-1-2i)/(M-1))). Pure function so the
+/// harness unit-tests the table without running audio.
+[[nodiscard]] inline float bandTimeScale(int numBands, int band) noexcept {
+    if (numBands <= 1)
+        return 1.0f;
+    const int m = (numBands < 2) ? 2 : ((numBands > kMaxBands) ? kMaxBands : numBands);
+    const int i = (band < 0) ? 0 : ((band > m - 1) ? m - 1 : band);
+    const float expo = (float)(m - 1 - 2 * i) / (float)(m - 1);
+    return std::pow(4.0f, expo);
+}
+
+/// Per-band attack-decay time: 8 ms * sqrt(scale) (M = 3: 16/8/4 ms).
+/// Knee, exponent mapping, clamps and the gain smoother stay GLOBAL.
+[[nodiscard]] inline float bandDecayMs(float attackDecayMs, float scale) noexcept {
+    return attackDecayMs * std::sqrt(scale);
+}
 
 /// Convert a bipolar gain in dBs to a linear multiply.
 [[nodiscard]] inline float dbToLinear(float db) noexcept {
@@ -63,6 +90,17 @@ struct DetectorConfig {
     float gainMaxDb = +18.0f;
     // Path-alignment crossfade on lookahead toggle (click-free).
     float alignTimeMs = 10.0f;
+    // Crossover reconfiguration crossfade on node add/remove or frequency
+    // move (click-free). New constant for 4A; no existing timing is altered.
+    float xoverFadeMs = 10.0f;
+    // Crossover retune slew limit, octaves per second (Step 4B): effective
+    // node frequencies glide toward the target at most this fast, so even
+    // block-rate full-range teleportation becomes bounded small steps per
+    // block instead of one full-range filter jump. Ramps and musical moves
+    // (few oct/s) track with negligible lag; only teleports get eased.
+    // 10 oct/s keeps block-alternating min/max torture under the 3x click
+    // bound (measured); new slots still snap (masked by blend-from-0).
+    float xoverSlewOctPerSec = 10.0f;
     // Guards log(0), ratios and denormals.
     float epsilon = 1e-12f;
 };
@@ -72,7 +110,33 @@ struct BandControls {
     float attackDb   = 0.0f;
     float sustainDb  = 0.0f;
     bool  disabled   = false; // double-click reset: module off, meter frozen
+    // Step 4D: dormant routing flags (persisted APVTS, UI-invisible).
+    // Muted bands are excluded from the output sum; when any SOUNDING slot
+    // is soloed, only soloed (and unmuted) bands reach the sum. Mute wins
+    // over solo on the same band. Evaluated in the multiband branch only —
+    // the gated full-band path ignores them (bit-identical by construction).
+    bool  mute = false;
+    bool  solo = false;
 };
+
+/// Per-band audibility weights for the multiband sum (Step 4D). Pure
+/// function so the harness unit-tests the routing without running audio.
+/// soundingBands = M (only slots < M are evaluated); non-sounding slots
+/// read 1.0 (unused by the sum). Solo is scoped to sounding slots, so
+/// soloing a dormant slot is an audible no-op; mute wins over solo.
+inline void soloMuteWeights(int soundingBands, const bool* mute,
+                            const bool* solo, float* weights) noexcept {
+    const int m = (soundingBands < 1) ? 1
+        : ((soundingBands > kMaxBands) ? kMaxBands : soundingBands);
+    bool anySolo = false;
+    for (int b = 0; b < m; ++b)
+        anySolo = anySolo || solo[b];
+    for (int b = 0; b < kMaxBands; ++b) {
+        if (b >= m) { weights[b] = 1.0f; continue; }
+        if (mute[b]) { weights[b] = 0.0f; continue; }
+        weights[b] = (!anySolo || solo[b]) ? 1.0f : 0.0f;
+    }
+}
 
 /// Whole-shape parameter set delivered by the plugin each block.
 struct Controls {
@@ -81,6 +145,10 @@ struct Controls {
     float outputDb = 0.0f;  // -24..+12 post gain
     bool  bypass   = false; // global bypass (click-free ramp)
     bool  lookaheadEnabled = true; // 2 ms feed-forward detector (APVTS mirror)
+    // Crossover node target (Step 4A): ascending Hz, already coerced
+    // plugin-side (sorted, min-ratio). 0 = bypassed, bit-identical path.
+    std::array<float, kMaxXovers> xoverHz{};
+    int numXovers = 0; // active node count, 0..kMaxXovers
 };
 
 /// Peak modulation gains within the last processed block (legacy, param-derived).
@@ -101,6 +169,17 @@ struct Meters {
     // sample-to-sample delta. Used by the developer validation harness.
     float maxTargetDb = 0.0f;
     float maxSlewDb   = 0.0f;
+    // Step 4D per-band meters (published to SharedState, observation-only).
+    // bandGainDb[b]: peak |smoothed applied gain| over the block, in dB —
+    // the band's dynGainDb trajectory (safety smoother 0.5/1.0 ms), same
+    // per-block cadence as maxTargetDb. bandPeak[b]: peak |shaped band
+    // sample| over the block, linear, for the future UI. Inactive
+    // (non-sounding) slots report identity (0 dB gain, 0 peak); the
+    // zero-node full-band path leaves all six at identity. Muted or
+    // soloed-out bands still report (processing runs; routing only gates
+    // the sum). Appended after all prior fields: existing offsets stay.
+    std::array<float, kMaxBands> bandGainDb{};
+    std::array<float, kMaxBands> bandPeak{};
 };
 
 class TransientShaper {
@@ -159,6 +238,15 @@ private:
     DetectorConfig detectorCfg_{};
     bool lookaheadEnabled_ = true; // latched per block + via setter
     int lookaheadSamples_ = 0;     // integer delay for the current rate
+    // Variable LR4 splitter (Step 4A: split+sum unity; Step 4C applies
+    // per-band gains between split and sum). Audio tree runs on the
+    // aligned (delayed-when-ON) path; adds no latency.
+    Crossover xover_{};
+    // Sidechain tree (Step 4C): independent instance + states, fed the
+    // UNDELAYED input; its S-bank bands drive the linked band detectors.
+    // Driven with the same per-block target so its slew trajectory matches
+    // the audio tree's; its blend is never read (S bank only).
+    Crossover scXover_{};
 
     // Precomputed one-pole coefficients from prepare (sample-rate aware).
     float fastAttC_ = 1.0f;
@@ -170,6 +258,68 @@ private:
     float gainAttC_ = 1.0f;
     float gainRelC_ = 1.0f;
     float attackDecayC_ = 1.0f; // fixed exponential closing of the attack hold
+
+    /// Per-band envelope coefficients for one (M, slot) cell: same seven
+    /// followers as the full-band path, precomputed in prepare() for every
+    /// M = 1..6 (row 1 reproduces the full-band constants bit-exactly).
+    /// Knee/exponents/clamps/gain smoother are GLOBAL (members above).
+    struct BandCoeffs {
+        float fastAtt = 1.0f, fastRel = 1.0f;
+        float refAtt = 1.0f, refRel = 1.0f;
+        float slowAtt = 1.0f, slowRel = 1.0f;
+        float decay = 1.0f;
+    };
+    // [M][slot], M = 1..kMaxBands (row 0 unused); only slots < M sound.
+    BandCoeffs bandTable_[kMaxBands + 1][kMaxBands]{};
+
+    /// Linked per-band detector state (Step 4C): ONE envelope set per band
+    /// fed with max(L, R) band power, so both channels share the band's
+    /// gain trajectory. Silent while zero nodes sound (full-band path owns
+    /// detection then, bit-identical to before).
+    struct BandDet {
+        float fastPower = 0.0f;
+        float refPower = 0.0f;
+        float slowPower = 0.0f;
+        float holdDb = 0.0f;    // peak-held attack target (per-band decay)
+        float dynGainDb = 0.0f; // smoothed dynamic gain (global smoother)
+        float gainLin = 1.0f;   // current linear gain (both channels)
+    };
+    std::array<BandDet, kMaxBands> bandDet_{};
+    // Frozen per-band gains at the last crossover blend restart: the P bank
+    // keeps sounding with these while the S bank uses live gains, so the
+    // output never snaps (filter-state snapshot equivalent for gains).
+    std::array<float, kMaxBands> frozenGain_{
+        { 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f } };
+    int prevNumXovers_ = 0; // topology tracker for band reset/seed
+    bool wasXover_ = false; // gate-off tracker (seeds full-band from band 0)
+    // Step 4D solo/mute audibility ramps (one per slot, ~10 ms fade
+    // convention shared with the xover blend: prepared with xoverFadeMs).
+    // Stepped per sample in the band loop; slot-indexed like frozen gains
+    // (same weight feeds both blend banks). Untouched at zero nodes.
+    std::array<Smoother, kMaxBands> soloW_;
+    // Per-sample scratch (prepare-sized by channel count; reused, never
+    // allocated in process): dry, aligned dry, sidechain bands (nch x 6).
+    std::vector<float> mbDry_, mbAlign_, mbSide_;
+
+    // Shared detector/gain core: three power envelopes, contrast law,
+    // peak-hold attack close, silence gates, ±18 clamp, safety smoother.
+    // Full-band AND per-band paths call it with IDENTICAL op order, so the
+    // zero-node path stays bit-identical. Returns the linear gain; effA /
+    // effS / target feed the caller's metering. gainActive=false takes the
+    // settled-neutral fast path (envelopes still track for instant
+    // re-engagement; gain math is identically unity and skipped).
+    static float detectorCore(const DetectorConfig& dc, float power,
+                              float atkExp, float susExp,
+                              const BandCoeffs& ke,
+                              float gainAttC, float gainRelC,
+                              float& fast, float& ref, float& slow,
+                              float& hold, float& dyn,
+                              float& effA, float& effS, float& target,
+                              float& maxTargetDb, float& maxSlewDb,
+                              bool gainActive) noexcept;
+    void resetBandDets() noexcept; // all linked states to neutral (unity)
+    void seedBandsFromFullBand(int chCount) noexcept; // 0->N continuity
+    void seedFullBandFromBand0(int chCount) noexcept; // N->0 continuity
 };
 
 /// Flush a float value to zero if it fell below the denormal threshold.

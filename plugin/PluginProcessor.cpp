@@ -74,16 +74,39 @@ void AudioProcessor::handleAsyncUpdate() {
 }
 
 void AudioProcessor::fillControls(dsp::Controls& c) const noexcept {
-    constexpr int band = 0;
-    auto& b = c.bands[band];
-    b.attackDb = apvts.getRawParameterValue(params::ids::bandAttack(band))->load();
-    b.sustainDb = apvts.getRawParameterValue(params::ids::bandSustain(band))->load();
-    b.disabled = !apvts.getRawParameterValue(params::ids::bandEnabled(band))->load();
+    // Step 4C: all six band triplets are functional (bands 1..5 still
+    // UI-invisible/dormant, but state load or host automation driving them
+    // shapes only their band). Band 0 reads exactly as before.
+    for (int band = 0; band < dsp::kMaxBands; ++band) {
+        auto& b = c.bands[(std::size_t)band];
+        b.attackDb = apvts.getRawParameterValue(params::ids::bandAttack(band))->load();
+        b.sustainDb = apvts.getRawParameterValue(params::ids::bandSustain(band))->load();
+        b.disabled = !apvts.getRawParameterValue(params::ids::bandEnabled(band))->load();
+        // Step 4D dormant routing (persisted, UI-invisible). Fresh atomic
+        // reads like every other control; the DSP ramps weights ~10 ms.
+        b.mute = apvts.getRawParameterValue(params::ids::bandMute(band))->load() >= 0.5f;
+        b.solo = apvts.getRawParameterValue(params::ids::bandSolo(band))->load() >= 0.5f;
+    }
     c.mix = apvts.getRawParameterValue(params::ids::mix)->load();
     c.outputDb = apvts.getRawParameterValue(params::ids::output)->load();
     c.bypass = apvts.getRawParameterValue(params::ids::bypass)->load() >= 0.5f;
     c.lookaheadEnabled =
         apvts.getRawParameterValue(params::ids::lookaheadEnabled)->load() >= 0.5f;
+    // Crossover node target (Step 4A): fresh atomic reads like every other
+    // control, coerced to ascending + min-ratio here on the audio thread
+    // (no allocation: fixed local arrays, insertion sort in the helper).
+    // Zero enabled nodes => bypassed, bit-identical to the previous path.
+    {
+        bool en[dsp::kMaxXovers]{};
+        float hz[dsp::kMaxXovers]{};
+        for (int n = 0; n < dsp::kMaxXovers; ++n) {
+            en[n] = apvts.getRawParameterValue(params::ids::xoverEnabled(n))->load() >= 0.5f;
+            hz[n] = apvts.getRawParameterValue(params::ids::xoverHz(n))->load();
+        }
+        const dsp::XoverTarget t = dsp::normalizeXoverNodes(en, hz);
+        c.numXovers = t.count;
+        c.xoverHz = t.hz;
+    }
 }
 
 int AudioProcessor::lookaheadLatencySamples(double sampleRate, bool enabled) const noexcept {
@@ -154,6 +177,14 @@ void AudioProcessor::processBlock(juce::AudioBuffer<float>& buffer,
     // Actual DSP processing amounts for the future meter (dB, 0 = none).
     shared.attackProcDb.store(m.attackProcDb, std::memory_order_release);
     shared.sustainProcDb.store(m.sustainProcDb, std::memory_order_release);
+    // Step 4D per-band meters (observation-only publish; same release/acquire
+    // convention, no locks, no allocation — fixed loop over six atomics).
+    for (int b = 0; b < dsp::kMaxBands; ++b) {
+        shared.bandGainDb[(std::size_t)b].store(
+            m.bandGainDb[(std::size_t)b], std::memory_order_release);
+        shared.bandPeak[(std::size_t)b].store(
+            m.bandPeak[(std::size_t)b], std::memory_order_release);
+    }
 }
 
 juce::AudioProcessorEditor* AudioProcessor::createEditor() {

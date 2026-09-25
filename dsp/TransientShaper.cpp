@@ -29,6 +29,137 @@ constexpr float kMeterDbEpsilon   = 0.05f; // below = "no gain/cut", snapped to 
 
 } // namespace
 
+// Shared detector/gain core. Op order below is LOAD-BEARING for the
+// zero-node bit-identity proof ([golden4c]): the full-band path executed
+// these exact statements inline before 4C; the helper only parametrizes
+// the coefficient source. Do not reorder without re-recording goldens.
+float TransientShaper::detectorCore(const DetectorConfig& dc, float power,
+                                    float atkExp, float susExp,
+                                    const BandCoeffs& ke,
+                                    float gainAttC, float gainRelC,
+                                    float& fast, float& ref, float& slow,
+                                    float& hold, float& dyn,
+                                    float& effA, float& effS, float& target,
+                                    float& maxTargetDb,
+                                    float& maxSlewDb,
+                                    bool gainActive) noexcept {
+    const float eps = dc.epsilon;
+    fast += (power > fast ? ke.fastAtt : ke.fastRel) * (power - fast);
+    ref  += (power > ref  ? ke.refAtt  : ke.refRel)  * (power - ref);
+    slow += (power > slow ? ke.slowAtt : ke.slowRel) * (power - slow);
+    fast = flushDenormal(fast);
+    ref  = flushDenormal(ref);
+    slow = flushDenormal(slow);
+    if (!gainActive) {
+        // Settled-neutral: hold/dyn are exactly 0, exponents are 0, so the
+        // block below would compute target 0, gain 1, no meter scoring.
+        // Skipped identically (envelopes above still track the signal).
+        effA = effS = target = 0.0f;
+        return 1.0f;
+    }
+
+    // Non-negative contrasts vs the shared reference envelope.
+    // Attack lives only when fast > ref; sustain only when
+    // slow > ref. Soft knee suppresses noise; large genuine
+    // contrasts are never capped here.
+    const float atkContrast =
+        std::max(0.0f, 10.0f * std::log10((fast + eps) / (ref + eps)));
+    const float susContrast =
+        std::max(0.0f, 10.0f * std::log10((slow + eps) / (ref + eps)));
+    effA = std::max(0.0f, atkContrast - dc.contrastKneeDb);
+    effS = std::max(0.0f, susContrast - dc.contrastKneeDb);
+
+    // Contrast-proportional target (ratio/exponent law).
+    // Attack contribution goes through a deterministic
+    // peak-hold + fixed exponential close: stronger onsets
+    // re-trigger via max(), weaker ones are masked. Sign-aware
+    // (valley for cuts) so Attack−6 keeps working; the literal
+    // max() alone would pin cuts at 0 dB.
+    const float atkRaw = atkExp * effA;
+    if (atkRaw >= 0.0f) {
+        if (hold < 0.0f)
+            hold = 0.0f;
+        hold = std::max(atkRaw, hold * ke.decay);
+    } else {
+        if (hold > 0.0f)
+            hold = 0.0f;
+        hold = std::min(atkRaw, hold * ke.decay);
+    }
+    hold = flushDenormal(hold);
+
+    target = hold + susExp * effS;
+
+    // Soft silence suppression (multiplicative only): full target
+    // above −70 dBFS envelope power, fading to exactly 0 at −90.
+    // Gated by BOTH slow and reference power: after a transient
+    // dies, slow stays elevated for seconds while the reference
+    // collapses, which would otherwise park the target at the
+    // clamp and dump +18 dB onto whatever arrives next. The
+    // reference gate releases parked gain; at real onsets the
+    // reference reaches signal level within ~1 sample, so attack
+    // arrival is unaffected.
+    const float slowDb = 10.0f * std::log10(slow + eps);
+    const float refDb = 10.0f * std::log10(ref + eps);
+    target *= smoothstep(dc.silenceFloorDb, dc.silenceFullDb, slowDb);
+    target *= smoothstep(dc.silenceFloorDb, dc.silenceFullDb, refDb);
+
+    // Only the final target may be limited (existing safety clamp).
+    target = std::clamp(target, dc.gainMinDb, dc.gainMaxDb);
+
+    // Safety smoother only (anti-zipper); the trajectory is set
+    // by the envelope relationships, not by this ramp.
+    float g = dyn;
+    g += (target > g ? gainAttC : gainRelC) * (target - g);
+    maxSlewDb = std::max(maxSlewDb, std::fabs(g - dyn));
+    g = flushDenormal(g);
+    dyn = g;
+    maxTargetDb = std::max(maxTargetDb, std::fabs(target));
+
+    return std::pow(10.0f, g * 0.05f);
+}
+
+void TransientShaper::resetBandDets() noexcept {
+    for (auto& b : bandDet_)
+        b = BandDet{};
+}
+
+void TransientShaper::seedBandsFromFullBand(int chCount) noexcept {
+    // 0->N continuity: live band gains start where the full-band path was,
+    // so the frozen P snapshot reproduces the current sound bit-exactly.
+    // Envelopes seed from the channel-averaged full-band powers (plausible,
+    // self-correcting within ms); hold/gain copy exactly (what matters).
+    const int n = std::clamp(chCount, 1, numChannels_);
+    float f = 0.0f, r = 0.0f, s = 0.0f, h = 0.0f, g = 0.0f;
+    for (int ch = 0; ch < n; ++ch) {
+        const Channel& c = channels_[(std::size_t)ch];
+        f += c.fastPower; r += c.referencePower; s += c.slowPower;
+        h += c.attackHoldDb; g += c.dynGainDb;
+    }
+    const float inv = 1.0f / (float)n;
+    const float gl = std::pow(10.0f, (g * inv) * 0.05f);
+    for (auto& b : bandDet_) {
+        b.fastPower = f * inv; b.refPower = r * inv; b.slowPower = s * inv;
+        b.holdDb = h * inv; b.dynGainDb = g * inv; b.gainLin = gl;
+    }
+}
+
+void TransientShaper::seedFullBandFromBand0(int chCount) noexcept {
+    // N->0 continuity at gate-off: the full-band detectors resume from the
+    // settled band-0 state (adapted to current signal during the blend
+    // tail, when the sidechain already hears the full signal). Gains copy
+    // exactly; envelopes are plausible and self-correct within ms.
+    const BandDet& b0 = bandDet_[0];
+    const int n = std::clamp(chCount, 1, numChannels_);
+    for (int ch = 0; ch < n; ++ch) {
+        Channel& c = channels_[(std::size_t)ch];
+        c.fastPower = b0.fastPower;
+        c.referencePower = b0.refPower;
+        c.slowPower = b0.slowPower;
+        c.attackHoldDb = b0.holdDb;
+        c.dynGainDb = b0.dynGainDb;
+    }
+}
+
 void TransientShaper::prepare(float sampleRate, int maxBlockSize,
                               int numChannels) noexcept {
     (void)maxBlockSize; // no per-block work buffers needed (in-place)
@@ -46,12 +177,52 @@ void TransientShaper::prepare(float sampleRate, int maxBlockSize,
     gainRelC_ = onePoleCoeff(sampleRate, dc.gainReleaseMs * 0.001f);
     attackDecayC_ = std::exp(-1.0f / ((dc.attackDecayMs * 0.001f) * sampleRate));
 
+    // Per-band timing table (Step 4C): every M = 1..6 fully derived here —
+    // no pow/div/sqrt anywhere near the sample loop. Row 1 reproduces the
+    // full-band constants bit-exactly (scale exactly 1.0).
+    for (int m = 1; m <= kMaxBands; ++m) {
+        for (int b = 0; b < kMaxBands; ++b) {
+            const float sc = bandTimeScale(m, b);
+            BandCoeffs& ke = bandTable_[m][b];
+            ke.fastAtt = onePoleCoeff(sampleRate, dc.fastAttackMs * sc * 0.001f);
+            ke.fastRel = onePoleCoeff(sampleRate, dc.fastReleaseMs * sc * 0.001f);
+            ke.refAtt  = onePoleCoeff(sampleRate, dc.referenceAttackMs * sc * 0.001f);
+            ke.refRel  = onePoleCoeff(sampleRate, dc.referenceReleaseMs * sc * 0.001f);
+            ke.slowAtt = onePoleCoeff(sampleRate, dc.slowAttackMs * sc * 0.001f);
+            ke.slowRel = onePoleCoeff(sampleRate, dc.slowReleaseMs * sc * 0.001f);
+            ke.decay   = std::exp(-1.0f / ((bandDecayMs(dc.attackDecayMs, sc) * 0.001f)
+                                           * sampleRate));
+        }
+    }
+
     // Integer lookahead delay for this rate; delay line holds the delay plus
     // a full max block so taps stay valid across block boundaries.
     lookaheadSamples_ = (int)std::lround(dc.lookaheadMs * 0.001f * sampleRate);
     if (lookaheadSamples_ < 0)
         lookaheadSamples_ = 0;
     const int delayCap = lookaheadSamples_ + std::max(maxBlockSize, 1) + 1;
+
+    // Crossover banks sized for the 5-node maximum (silent while default
+    // 0-node target holds; no latency added — IIR only).
+    xover_.prepare(sampleRate, numChannels_, dc.xoverFadeMs,
+                   dc.xoverSlewOctPerSec);
+    scXover_.prepare(sampleRate, numChannels_, dc.xoverFadeMs,
+                     dc.xoverSlewOctPerSec);
+
+    // Multiband per-sample scratch (reused; never allocated in process).
+    mbDry_.assign((std::size_t)numChannels_, 0.0f);
+    mbAlign_.assign((std::size_t)numChannels_, 0.0f);
+    mbSide_.assign((std::size_t)numChannels_ * kMaxBands, 0.0f);
+    resetBandDets();
+    frozenGain_.fill(1.0f);
+    prevNumXovers_ = 0;
+    wasXover_ = false;
+    // Step 4D solo/mute ramps: neutral at 1.0 (full sum); per-block targets
+    // steer from here, so preset-loaded solos fade in click-free (~10 ms).
+    for (auto& w : soloW_) {
+        w.prepare(sampleRate, dc.xoverFadeMs);
+        w.reset(1.0f);
+    }
 
     channels_.clear();
     channels_.resize(numChannels_);
@@ -87,6 +258,14 @@ void TransientShaper::setLookaheadEnabled(bool on) noexcept {
 }
 
 void TransientShaper::reset() noexcept {
+    xover_.reset();
+    scXover_.reset();
+    resetBandDets();
+    frozenGain_.fill(1.0f);
+    prevNumXovers_ = 0;
+    wasXover_ = false;
+    for (auto& w : soloW_)
+        w.reset(1.0f); // neutral; per-block targets steer from here
     for (auto& ch : channels_) {
         ch.attackGain.reset(1.0f);
         ch.sustainGain.reset(1.0f);
@@ -111,7 +290,7 @@ void TransientShaper::process(const float* const* in, float* const* out,
         return;
 
     const int chCount = std::min<int>(std::max(numChannels, 1), numChannels_);
-    const auto& band = c.bands[0]; // M1: single band active.
+    const auto& band = c.bands[0]; // full-band path controls (0 nodes).
 
     // A band is "shaped" only when it applies a non-neutral gain and is not
     // disabled and not fully bypassed. The neutral case is bit-transparent.
@@ -142,8 +321,37 @@ void TransientShaper::process(const float* const* in, float* const* out,
     // (a shared sample-stepped smoother would advance once per channel per
     // sample and desync them mid-toggle; caught by 3c-toggle).
 
+    // Crossover target latches per block (sorted + coerced plugin-side);
+    // the tree crossfades internally over ~10 ms on add/remove/move.
+    // Zero nodes = bypassed: the gate below keeps the path bit-identical
+    // at ~zero cost. The splitter runs on the aligned (delayed-when-ON)
+    // signal; the detector still reads undelayed full-band input.
+    // Step 4C: the sidechain tree shadows the same target (its S bank feeds
+    // the linked band detectors); setTarget reports blend restarts so gains
+    // can be frozen for the P bank exactly when states snapshot.
+    const bool restarted = xover_.setTarget(c.numXovers, c.xoverHz.data(), numSamples);
+    scXover_.setTarget(c.numXovers, c.xoverHz.data(), numSamples);
+    const bool useXover = xover_.engaged();
+
+    // Step 4C handoff bookkeeping. Full-band-only cost: three compares.
+    const int countNow = std::clamp(c.numXovers, 0, kMaxXovers);
+    const bool countChanged = (countNow != prevNumXovers_);
+    if (countChanged && prevNumXovers_ == 0 && countNow > 0 && chCount > 0)
+        seedBandsFromFullBand(chCount);
+    if (restarted)
+        for (int b = 0; b < kMaxBands; ++b)
+            frozenGain_[(std::size_t)b] = bandDet_[(std::size_t)b].gainLin;
+    if (countChanged && prevNumXovers_ > 0)
+        resetBandDets(); // N->M / N->0: fresh slots + shifted content
+    if (wasXover_ && !useXover && chCount > 0)
+        seedFullBandFromBand0(chCount);
+    if (countChanged)
+        prevNumXovers_ = countNow;
+    wasXover_ = useXover;
+    // Sounding slots this block (S bank; 1 when gated).
+    const int mBands = useXover ? xover_.soundingBands() : 1;
+
     const DetectorConfig& dc = detectorCfg_;
-    const float eps = dc.epsilon;
     // Normalized exponents: parameters translate natural envelope contrast
     // into gain; the material sets the instantaneous amount. ±6 dB = ×1.
     const float atkExp = atkTarget / 6.0f;
@@ -160,6 +368,51 @@ void TransientShaper::process(const float* const* in, float* const* out,
     float maxTargetDb = 0.0f;
     float maxSlewDb = 0.0f;
 
+    // Full-band coefficient view for the shared core (members, unchanged).
+    const BandCoeffs fullKe{ fastAttC_, fastRelC_, refAttC_, refRelC_,
+                             slowAttC_, slowRelC_, attackDecayC_ };
+
+    // Step 4C per-band parameters (sounding slots only). Gated behind
+    // useXover so the zero-node path pays nothing here.
+    float atkExpB[kMaxBands]{}, susExpB[kMaxBands]{};
+    float atkLinB[kMaxBands]{}, susLinB[kMaxBands]{};
+    bool shapedB[kMaxBands]{};
+    bool bandMeter = false;
+    const BandCoeffs* const bandKe = bandTable_[mBands];
+    // Step 4D per-band meter accumulators (peak over the block; inactive
+    // slots keep identity 0). Written to meters_ at the end; the zero-node
+    // path never touches them (stays at the {} default).
+    float bandDb[kMaxBands]{}, bandPk[kMaxBands]{};
+    if (useXover) {
+        for (int b = 0; b < mBands; ++b) {
+            const auto& bc = c.bands[(std::size_t)b];
+            const float at = bc.disabled ? 0.0f : bc.attackDb;
+            const float su = bc.disabled ? 0.0f : bc.sustainDb;
+            atkExpB[b] = at / 6.0f;
+            susExpB[b] = su / 6.0f;
+            atkLinB[b] = dbToLinear(at);
+            susLinB[b] = dbToLinear(su);
+            shapedB[b] = !fullyBypassed && !bc.disabled
+                         && (bc.attackDb != 0.0f || bc.sustainDb != 0.0f);
+            if (shapedB[b])
+                bandMeter = true;
+        }
+        // Step 4D solo/mute targets (pure routing logic, unit-tested).
+        // Gated with everything else multiband: the full-band path never
+        // sees these flags, so zero-node behaviour is untouched.
+        bool mutes[kMaxBands]{}, solos[kMaxBands]{};
+        for (int b = 0; b < mBands; ++b) {
+            mutes[b] = c.bands[(std::size_t)b].mute;
+            solos[b] = c.bands[(std::size_t)b].solo;
+        }
+        float wt[kMaxBands]{};
+        soloMuteWeights(mBands, mutes, solos, wt);
+        for (int b = 0; b < kMaxBands; ++b)
+            soloW_[(std::size_t)b].setTarget(wt[b]);
+    }
+    const bool meterOn = useXover ? bandMeter : meterActive;
+
+    if (!useXover) {
     for (int chIdx = 0; chIdx < chCount; ++chIdx) {
         const float* src = in[chIdx];
         float* dst = out[chIdx];
@@ -198,86 +451,21 @@ void TransientShaper::process(const float* const* in, float* const* out,
                 // Three-envelope differential detector (per channel, power).
                 // Reads the UNDELAYED input in both modes; gain lands on the
                 // delayed sample when lookahead is on (feed-forward).
+                // Step 4C: shared core (identical op order to the inline
+                // block it replaces — see the bit-identity note there).
                 const float power = dry * dry;
-                float fast = ch.fastPower;
-                float ref  = ch.referencePower;
-                float slow = ch.slowPower;
-                fast += (power > fast ? fastAttC_ : fastRelC_) * (power - fast);
-                ref  += (power > ref  ? refAttC_  : refRelC_)  * (power - ref);
-                slow += (power > slow ? slowAttC_ : slowRelC_) * (power - slow);
-                fast = flushDenormal(fast);
-                ref  = flushDenormal(ref);
-                slow = flushDenormal(slow);
-                ch.fastPower = fast;
-                ch.referencePower = ref;
-                ch.slowPower = slow;
-
-                // Non-negative contrasts vs the shared reference envelope.
-                // Attack lives only when fast > ref; sustain only when
-                // slow > ref. Soft knee suppresses noise; large genuine
-                // contrasts are never capped here.
-                const float atkContrast =
-                    std::max(0.0f, 10.0f * std::log10((fast + eps) / (ref + eps)));
-                const float susContrast =
-                    std::max(0.0f, 10.0f * std::log10((slow + eps) / (ref + eps)));
-                const float effA = std::max(0.0f, atkContrast - dc.contrastKneeDb);
-                const float effS = std::max(0.0f, susContrast - dc.contrastKneeDb);
-
-                // Contrast-proportional target (ratio/exponent law).
-                // Attack contribution goes through a deterministic
-                // peak-hold + fixed 8 ms exponential close: stronger onsets
-                // re-trigger via max(), weaker ones are masked. Sign-aware
-                // (valley for cuts) so Attack−6 keeps working; the literal
-                // max() alone would pin cuts at 0 dB.
-                const float atkRaw = atkExp * effA;
-                float hold = ch.attackHoldDb;
-                if (atkRaw >= 0.0f) {
-                    if (hold < 0.0f)
-                        hold = 0.0f;
-                    hold = std::max(atkRaw, hold * attackDecayC_);
-                } else {
-                    if (hold > 0.0f)
-                        hold = 0.0f;
-                    hold = std::min(atkRaw, hold * attackDecayC_);
-                }
-                hold = flushDenormal(hold);
-                ch.attackHoldDb = hold;
-
-                float target = hold + susExp * effS;
-
-                // Soft silence suppression (multiplicative only): full target
-                // above −70 dBFS envelope power, fading to exactly 0 at −90.
-                // Gated by BOTH slow and reference power: after a transient
-                // dies, slow stays elevated for seconds while the reference
-                // collapses, which would otherwise park the target at the
-                // clamp and dump +18 dB onto whatever arrives next. The
-                // reference gate releases parked gain; at real onsets the
-                // reference reaches signal level within ~1 sample, so attack
-                // arrival is unaffected.
-                const float slowDb = 10.0f * std::log10(slow + eps);
-                const float refDb = 10.0f * std::log10(ref + eps);
-                target *= smoothstep(dc.silenceFloorDb, dc.silenceFullDb, slowDb);
-                target *= smoothstep(dc.silenceFloorDb, dc.silenceFullDb, refDb);
-
-                // Only the final target may be limited (existing safety clamp).
-                target = std::clamp(target, dc.gainMinDb, dc.gainMaxDb);
-
-                // Safety smoother only (anti-zipper); the trajectory is set
-                // by the envelope relationships, not by this ramp.
-                float g = ch.dynGainDb;
-                g += (target > g ? gainAttC_ : gainRelC_) * (target - g);
-                maxSlewDb = std::max(maxSlewDb, std::fabs(g - ch.dynGainDb));
-                g = flushDenormal(g);
-                ch.dynGainDb = g;
-                maxTargetDb = std::max(maxTargetDb, std::fabs(target));
-
-                wet = dry * std::pow(10.0f, g * 0.05f);
+                float effA = 0.0f, effS = 0.0f, target = 0.0f;
+                const float gainLin = detectorCore(
+                    dc, power, atkExp, susExp, fullKe, gainAttC_, gainRelC_,
+                    ch.fastPower, ch.referencePower, ch.slowPower,
+                    ch.attackHoldDb, ch.dynGainDb,
+                    effA, effS, target, maxTargetDb, maxSlewDb,
+                    true); // full-band always runs the complete core
 
                 // Path alignment: the same gain hits the delayed sample and
                 // the direct sample; the align crossfade blends the two
                 // complete paths (0 = direct/3B, 1 = lookahead). At settled
                 // 0/1 this collapses exactly to one path.
-                const float gainLin = std::pow(10.0f, g * 0.05f);
                 const float a = ch.alignMix.next();
                 wet = dry * gainLin;
                 wet = a * (delayed * gainLin) + (1.0f - a) * wet;
@@ -316,11 +504,163 @@ void TransientShaper::process(const float* const* in, float* const* out,
             const float processed = (mix * (wet - dryAlign) + dryAlign) * outGain;
 
             const float byp = ch.bypassLevel.next();
-            dst[s] = byp * processed + (1.0f - byp) * dryAlign;
+            float y = byp * processed + (1.0f - byp) * dryAlign;
+            dst[s] = y;
+        }
+    }
+    } else {
+        // Step 4C per-band linked path (runs only while nodes sound).
+        // Architecture per sample: (1) per-channel delay/align on the full
+        // signal (same ops as the unshaped full-band path); (2) sidechain
+        // split of the UNDELAYED dry through the independent tree;
+        // (3) ONE linked detector per band on max(L,R) band power with the
+        // band's timing row; (4) audio split of the ALIGNED signal through
+        // both blend banks, per-bank gains, blend; (5) global mix/output/
+        // bypass with the aligned dry (same formulas as full-band).
+        for (int chIdx = 0; chIdx < chCount; ++chIdx) {
+            Channel& ch = channels_[(std::size_t)chIdx];
+            ch.outputGain.setTarget(outLin);
+            ch.mixValue.setTarget(mixTarget);
+            ch.bypassLevel.setTarget(bypassTarget);
+            ch.alignMix.setTarget(lookaheadEnabled_ ? 1.0f : 0.0f);
+        }
+        for (int s = 0; s < numSamples; ++s) {
+            for (int chIdx = 0; chIdx < chCount; ++chIdx) {
+                Channel& ch = channels_[(std::size_t)chIdx];
+                const float dry = in[chIdx][s];
+                float delayed = 0.0f;
+                {
+                    const int cap = (int)ch.delayBuf_.size();
+                    if (cap > 0) {
+                        ch.delayBuf_[(std::size_t)ch.delayPos] = dry;
+                        int tap = ch.delayPos - lookaheadSamples_;
+                        tap %= cap;
+                        if (tap < 0)
+                            tap += cap;
+                        delayed = ch.delayBuf_[(std::size_t)tap];
+                        if (++ch.delayPos >= cap)
+                            ch.delayPos = 0;
+                    } else {
+                        delayed = dry;
+                    }
+                }
+                const float a = ch.alignMix.next();
+                mbDry_[(std::size_t)chIdx] = dry;
+                mbAlign_[(std::size_t)chIdx] = a * delayed + (1.0f - a) * dry;
+            }
+            for (int chIdx = 0; chIdx < chCount; ++chIdx)
+                scXover_.splitSounding(chIdx, mbDry_[(std::size_t)chIdx],
+                                       &mbSide_[(std::size_t)chIdx * kMaxBands]);
+            // Step 4D audibility ramps (~10 ms; slot-indexed, shared by
+            // both blend banks below). All six step every sample so every
+            // slot's ramp stays live (P-bank extras included); defaults
+            // ride at exactly 1.0. Flushed: a muted-then-idle weight must
+            // not park in denormal range (same convention as detectors).
+            float wB[kMaxBands]{};
+            for (int b = 0; b < kMaxBands; ++b)
+                wB[b] = flushDenormal(soloW_[(std::size_t)b].next());
+            for (int b = 0; b < mBands; ++b) {
+                float pwr = 0.0f;
+                for (int chIdx = 0; chIdx < chCount; ++chIdx) {
+                    const float v =
+                        mbSide_[(std::size_t)chIdx * kMaxBands + b];
+                    pwr = std::max(pwr, v * v);
+                }
+                BandDet& bd = bandDet_[(std::size_t)b];
+                float effA = 0.0f, effS = 0.0f, target = 0.0f;
+                // Settled-neutral bands skip the gain math (envelopes still
+                // track, so automation re-engages from live state). Active
+                // while shaped or while hold/dyn are still relaxing.
+                const bool active = shapedB[b] || bd.dynGainDb != 0.0f
+                                    || bd.holdDb != 0.0f;
+                bd.gainLin = detectorCore(
+                    dc, pwr, atkExpB[b], susExpB[b], bandKe[b],
+                    gainAttC_, gainRelC_,
+                    bd.fastPower, bd.refPower, bd.slowPower,
+                    bd.holdDb, bd.dynGainDb,
+                    effA, effS, target, maxTargetDb, maxSlewDb, active);
+                // Step 4D per-band meter: peak |smoothed applied gain|.
+                bandDb[b] = std::max(bandDb[b], std::fabs(bd.dynGainDb));
+                // Metering: same per-term scoring as full-band; absVal is
+                // the linked peak amplitude (observation only).
+                const float absVal = std::sqrt(pwr);
+                if (bandMeter && absVal >= kMeterSilenceLin) {
+                    const float atkTerm = std::clamp(atkExpB[b] * effA,
+                                                     dc.gainMinDb, dc.gainMaxDb);
+                    const float atkScore = absVal * std::fabs(atkTerm);
+                    if (effA > 0.0f && atkScore > bestAtkScore) {
+                        bestAtkScore = atkScore;
+                        atkAtBest = atkTerm;
+                    }
+                    const float susTerm = std::clamp(susExpB[b] * effS,
+                                                     dc.gainMinDb, dc.gainMaxDb);
+                    const float susScore = absVal * std::fabs(susTerm);
+                    if (effS > 0.0f && susScore > bestSusScore) {
+                        bestSusScore = susScore;
+                        susAtBest = susTerm;
+                    }
+                }
+            }
+            for (int chIdx = 0; chIdx < chCount; ++chIdx) {
+                Channel& ch = channels_[(std::size_t)chIdx];
+                float bP[kMaxBands]{}, bS[kMaxBands]{};
+                const float ab = xover_.splitBlended(
+                    chIdx, mbAlign_[(std::size_t)chIdx], bP, bS);
+                float wet;
+                if (ab >= 1.0f - 1e-6f) {
+                    float sum = 0.0f;
+                    for (int b = 0; b < mBands; ++b) {
+                        // Step 4D: audibility weight gates the shaped band
+                        // (w=1.0 default is IEEE-exact: 4C bit-identity holds).
+                        // bandPk tracks the POST-gain band level for meters.
+                        const float sb =
+                            bS[b] * (wB[b] * bandDet_[(std::size_t)b].gainLin);
+                        bandPk[b] = std::max(bandPk[b], std::fabs(sb));
+                        sum += sb;
+                    }
+                    wet = sum;
+                } else {
+                    const int mP =
+                        std::clamp(xover_.prevBands(), 1, kMaxBands);
+                    float sP = 0.0f, sS = 0.0f;
+                    for (int b = 0; b < mP; ++b) {
+                        const float pb =
+                            bP[b] * (wB[b] * frozenGain_[(std::size_t)b]);
+                        bandPk[b] = std::max(bandPk[b], std::fabs(pb));
+                        sP += pb;
+                    }
+                    for (int b = 0; b < mBands; ++b) {
+                        const float sb =
+                            bS[b] * (wB[b] * bandDet_[(std::size_t)b].gainLin);
+                        bandPk[b] = std::max(bandPk[b], std::fabs(sb));
+                        sS += sb;
+                    }
+                    wet = (1.0f - ab) * sP + ab * sS;
+                }
+                const float dryAlign = mbAlign_[(std::size_t)chIdx];
+                const float mix = ch.mixValue.next();
+                const float outGain = ch.outputGain.next();
+                const float processed =
+                    (mix * (wet - dryAlign) + dryAlign) * outGain;
+                const float byp = ch.bypassLevel.next();
+                out[chIdx][s] = byp * processed + (1.0f - byp) * dryAlign;
+            }
+        }
+        if (bandMeter) {
+            // Legacy peaks aggregate as the max across shaped sounding
+            // bands (no metering rework: same Meters fields, same meaning).
+            atkPeak = 0.0f;
+            susPeak = 0.0f;
+            for (int b = 0; b < mBands; ++b) {
+                if (!shapedB[b])
+                    continue;
+                atkPeak = std::max(atkPeak, atkLinB[b]);
+                susPeak = std::max(susPeak, susLinB[b]);
+            }
         }
     }
 
-    if (meterActive) {
+    if (meterOn && !useXover) {
         // Legacy param-derived peaks (kept for existing tests/callers).
         atkPeak = atkLin;
         susPeak = susLin;
@@ -328,6 +668,12 @@ void TransientShaper::process(const float* const* in, float* const* out,
 
     meters_.attackPeak = atkPeak;
     meters_.sustainPeak = susPeak;
+    // Step 4D per-band meters (multiband accumulators above; the zero-node
+    // path leaves the {} identity: 0 dB gain, 0 peak on all six).
+    for (int b = 0; b < kMaxBands; ++b) {
+        meters_.bandGainDb[(std::size_t)b] = bandDb[b];
+        meters_.bandPeak[(std::size_t)b] = bandPk[b];
+    }
 
     // Actual DSP processing amounts in dB for the meter glow/readout.
     // Exactly 0.0f when bypassed/disabled/neutral, silent, term inactive,
@@ -336,7 +682,7 @@ void TransientShaper::process(const float* const* in, float* const* out,
     // (effective contrast > 0) were observed.
     // (Terms are already dB: normalized exponent times effective contrast.)
     float atkProcDb = 0.0f, susProcDb = 0.0f;
-    if (meterActive) {
+    if (meterOn) {
         if (bestAtkScore >= 0.0f)
             atkProcDb = (std::fabs(atkAtBest) < kMeterDbEpsilon) ? 0.0f : atkAtBest;
         if (bestSusScore >= 0.0f)

@@ -5,8 +5,10 @@
 
 namespace accent::params {
 
-// Stable snake_case IDs. Bands are indexed so multi-band (M2+) reuses the same
-// scheme with band_0_.. band_3_.. without breaking automation.
+// Stable snake_case IDs. Bands are indexed so multiband reuses the same
+// scheme with band_0_.. band_5_.. without breaking automation. Step 4A:
+// band_0_* stay public exactly as before; bands 1..5 are dormant
+// (persisted, non-automatable, UI-invisible) until per-band processing (4B).
 namespace ids {
 inline juce::String bandAttack(int band) {
     return "band_" + juce::String(band) + "_attack";
@@ -16,6 +18,24 @@ inline juce::String bandSustain(int band) {
 }
 inline juce::String bandEnabled(int band) {
     return "band_" + juce::String(band) + "_enabled";
+}
+// Step 4D dormant routing flags (persisted, non-automatable, UI-invisible).
+// Muted bands leave the output sum; solo scopes the sum to soloed+unmuted
+// sounding bands (mute wins on the same band). Defaults keep neutrality.
+inline juce::String bandMute(int band) {
+    return "band_" + juce::String(band) + "_mute";
+}
+inline juce::String bandSolo(int band) {
+    return "band_" + juce::String(band) + "_solo";
+}
+// Crossover nodes xover_0..xover_4 (Step 4A, dormant layer): enabled is a
+// persisted non-automatable setting (lookahead convention); hz is
+// automatable 25..20000 Hz. Frequency order defines band slots.
+inline juce::String xoverEnabled(int node) {
+    return "xover_" + juce::String(node) + "_enabled";
+}
+inline juce::String xoverHz(int node) {
+    return "xover_" + juce::String(node) + "_hz";
 }
 inline const juce::String mix    = "mix";
 inline const juce::String output = "output";
@@ -49,10 +69,15 @@ inline juce::StringArray specTopItems()     { return { "0", "-10", "-20", "-30",
 inline juce::StringArray specBottomItems()  { return { "-60", "-70", "-80", "-90", "-100", "-110", "-120", "-130" }; }
 
 // Identifies the parameter-schema version inside saved state.
+// Step 4A bumps 1 -> 2 (added band_4/5_* + xover_*); Step 4D bumps 2 -> 3
+// (added band_0..5_mute/solo). Older states load with coherent defaults
+// for the missing keys (mute/solo default false = neutral); unknown or
+// future versions are still refused outright (never mis-applied).
 inline constexpr const char* kSchemaVersionLabel = "schema_version";
-inline constexpr int         kSchemaVersion = 1;
+inline constexpr int         kSchemaVersion = 3;
 
-/// Builds the full APVTS parameter layout (M1: one band + global controls).
+/// Builds the full APVTS parameter layout (band 0 + global controls public;
+/// bands 1..5 and crossover nodes dormant until later milestones).
 juce::AudioProcessorValueTreeState::ParameterLayout createLayout();
 
 } // namespace accent::params

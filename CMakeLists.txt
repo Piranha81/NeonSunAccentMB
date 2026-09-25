@@ -44,7 +44,7 @@ include(JUCE)
 # ===========================================================================
 # Target 1: accent_dsp  (pure C++20 static library, no JUCE)
 # ===========================================================================
-add_library(accent_dsp STATIC dsp/TransientShaper.cpp)
+add_library(accent_dsp STATIC dsp/TransientShaper.cpp dsp/Crossover.cpp)
 
 target_include_directories(accent_dsp PUBLIC ${CMAKE_SOURCE_DIR}/dsp)
 target_compile_features(accent_dsp PUBLIC cxx_std_20)

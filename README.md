@@ -39,7 +39,7 @@ CI uses `base-ninja` (`Ninja Multi-Config`).
 | `output` | −24…+12 dB | 0 dB |
 | `bypass` | bool | false |
 
-Future bands reuse `band_1..3_*`. State save/restore is version-gated (`schema_version=1`).
+Future bands reuse `band_1..5_*` (+ dormant `xover_0..4_enabled/hz` + `band_0..5_mute/solo`, 4D). State save/restore is version-gated (`schema_version=3`).
 
 ## M1 behaviour
 
@@ -62,7 +62,7 @@ pluginval --strictness-level 10 --validate build/vst3/Accent_artefacts/Release/V
 
 ## Assumptions
 
-- M1 single-band only; `kMaxBands=4` reserves layout, no crossover DSP.
+- M1 single-band only; `kMaxBands=6` reserves layout (crossover DSP ships headless since 4A — see `docs/multiband-handoff.md`).
 - No M/S, no AAX/CLAP DSP.
 - Spectrum is input-only (pre-DSP mono tap); dual-resolution STFT
   (LF 8k/16k + HF 512/1k/2k, 75% overlap default) runs on a dedicated worker
