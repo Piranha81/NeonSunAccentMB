@@ -6,6 +6,7 @@
 // only on non-finite output or loss of neutral bit-transparency.
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -2711,10 +2712,22 @@ struct MbRun {
     float peakDb[6]{};
     float peakPk[6]{};
     float mMaxTarget = 0.0f; // detector target peak (plumbing reference)
+    std::vector<float> trajDb0; // per-block band-0 dynGainDb (4E tau fit)
+    // Step 4G additive taps (measure-only): peak per-sample gain step
+    // (dB) over the run + per-block dynGainDb trajectory per band.
+    float peakSlewDb = 0.0f;
+    std::vector<float> trajDb[6];
+    // Step 4G: per-block max per-sample gain step (post-settle slew needs
+    // block resolution — the run peak is dominated by detector settle).
+    std::vector<float> slewBlk;
 };
+// Step 4E: hookHoldMs/hookSusMs drive the test-only setHoldDelayMs hook
+// (negative = leave that field at its configured default). Additive: 4D
+// callers compile unchanged.
 MbRun runMb(const std::vector<float>& L, const std::vector<float>& R,
             dsp::Controls c, float sr, bool lookOn,
-            const std::vector<float>& fxs) {
+            const std::vector<float>& fxs,
+            float hookHoldMs = -1.0f, float hookSusMs = -1.0f) {
     c.lookaheadEnabled = lookOn;
     c.numXovers = (int)fxs.size();
     for (std::size_t i = 0; i < fxs.size(); ++i)
@@ -2722,6 +2735,8 @@ MbRun runMb(const std::vector<float>& L, const std::vector<float>& R,
     dsp::TransientShaper sh;
     sh.prepare(sr, kBlock2A, 2);
     sh.setLookaheadEnabled(lookOn);
+    if (hookHoldMs >= 0.0f || hookSusMs >= 0.0f)
+        sh.setHoldDelayMs(hookHoldMs, hookSusMs);
     MbRun run;
     run.L.assign(L.size(), 0.0f);
     run.R.assign(R.size(), 0.0f);
@@ -2739,6 +2754,12 @@ MbRun runMb(const std::vector<float>& L, const std::vector<float>& R,
             run.peakPk[k] = std::max(run.peakPk[k], me.bandPeak[k]);
         }
         run.mMaxTarget = std::max(run.mMaxTarget, me.maxTargetDb);
+        run.trajDb0.push_back(me.bandGainDb[0]);
+        // Step 4G taps (observation only; 4D/4E callers unaffected).
+        run.peakSlewDb = std::max(run.peakSlewDb, me.maxSlewDb);
+        run.slewBlk.push_back(me.maxSlewDb);
+        for (int k = 0; k < 6; ++k)
+            run.trajDb[k].push_back(me.bandGainDb[k]);
     }
     return run;
 }
@@ -3103,3 +3124,984 @@ TEST_CASE("4d dormant solo/mute + per-band metering", "[dsp][validation4d]") {
                     nodes, ms, 10000.0 / ms);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Step 4E (DSP only): per-band hold, sustain-onset delay, dormant Relax.
+// Hold = baseHoldMs * scale freeze after each new peak; sustain delay =
+// baseSustainDelayMs * scale 0->1 ramp after each new peak; Relax = dormant
+// per-band bool scaling RELEASE times 2x + exponent divisor 6->10
+// (click-free via a ~10 ms divisor ramp). Zero-node path untouched.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// Prepend leadSec of silence (settles the ~10 ms relax divisor ramp before
+// the measured onset; steady-state methodology, not a DSP change).
+std::vector<float> withLeadSilence(const std::vector<float>& v, float sr,
+                                   float leadSec) {
+    const int lead = (int)(leadSec * sr);
+    std::vector<float> out((std::size_t)lead + v.size(), 0.0f);
+    std::copy(v.begin(), v.end(), out.begin() + lead);
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("4e hold, sustain-delay, relax (DSP only)", "[dsp][validation4e]") {
+    // Config additions are purely additive: every 3C/4A timing constant
+    // intact, plus the 4E base times, relax factor/divisors, default relax.
+    {
+        dsp::TransientShaper sh;
+        sh.prepare(48000.0f, kBlock2A, 2);
+        const dsp::DetectorConfig dc = sh.detectorConfig();
+        REQUIRE(dc.fastAttackMs == 0.5f);
+        REQUIRE(dc.fastReleaseMs == 10.0f);
+        REQUIRE(dc.attackDecayMs == 8.0f);
+        REQUIRE(dc.holdMs == 5.0f);              // the 4E base hold
+        REQUIRE(dc.sustainDelayMs == 20.0f);     // the 4E base sustain delay
+        REQUIRE(dc.relaxReleaseFactor == 2.0f);  // release-only 2x
+        REQUIRE(dc.normalExponentDiv == 6.0f);   // the existing law, named
+        REQUIRE(dc.relaxExponentDiv == 10.0f);   // softer gain per contrast
+        REQUIRE(dsp::Controls{}.bands[0].relax == false);
+    }
+
+    // E0 REGRESSION (binding): zeroed hook (0,0) + relax=false reproduces
+    // the 4D tree bit-exactly. Anchors recorded pre-4E 2026-09-28, Release.
+    {
+        const float sr = 48000.0f;
+        const auto kick = gKickSr(sr);
+        const auto snare = gSnareSr(sr);
+        const auto hat = gHatSr(sr);
+        const std::uint64_t kAnchor4e[] = {
+            0xCAAD27D71FD8C50CULL, 0x42F3113B11140618ULL, 0x917838F747CD2866ULL,
+        };
+        {
+            const float a[6] = { 12.0f, 0, 0, 0, 0, 0 }, s[6] = {};
+            const MbRun r = runMb(kick, kick, mbControls(a, s), sr, true,
+                                  { 150.0f, 2500.0f }, 0.0f, 0.0f);
+            std::printf("4e-reg kick2500-b0+12-ON | hL=%016llX hR=%016llX\n",
+                        (unsigned long long)fnv1a64(r.L),
+                        (unsigned long long)fnv1a64(r.R));
+            REQUIRE(fnv1a64(r.L) == kAnchor4e[0]);
+            REQUIRE(fnv1a64(r.R) == kAnchor4e[0]);
+        }
+        {
+            const float a[6] = { 12, 12, 12, 12, 0, 0 }, s[6] = { 12, 0, -12, 6, 0, 0 };
+            const MbRun r = runMb(snare, snare, mbControls(a, s), sr, false,
+                                  { 150.0f, 1000.0f, 5000.0f }, 0.0f, 0.0f);
+            std::printf("4e-reg snare4b-allhot-OFF | hL=%016llX hR=%016llX\n",
+                        (unsigned long long)fnv1a64(r.L),
+                        (unsigned long long)fnv1a64(r.R));
+            REQUIRE(fnv1a64(r.L) == kAnchor4e[1]);
+            REQUIRE(fnv1a64(r.R) == kAnchor4e[1]);
+        }
+        {
+            const float a[6] = { 0, 12.0f, 0, 0, 0, 0 }, s[6] = {};
+            const MbRun r = runMb(hat, hat, mbControls(a, s), sr, true,
+                                  { 150.0f }, 0.0f, 0.0f);
+            std::printf("4e-reg hat1x-b1+12-ON | hL=%016llX hR=%016llX\n",
+                        (unsigned long long)fnv1a64(r.L),
+                        (unsigned long long)fnv1a64(r.R));
+            REQUIRE(fnv1a64(r.L) == kAnchor4e[2]);
+            REQUIRE(fnv1a64(r.R) == kAnchor4e[2]);
+        }
+        // Zero-node path ignores relax (and the hook): gated full-band
+        // branch contains no 4E logic — bit-identical by construction.
+        {
+            const float a[6] = { 12.0f, 0, 0, 0, 0, 0 }, s[6] = {};
+            dsp::Controls cn = mbControls(a, s), cr = mbControls(a, s);
+            for (int b = 0; b < 6; ++b)
+                cr.bands[b].relax = true;
+            const MbRun n = runMb(kick, kick, cn, sr, true, {}, 0.0f, 0.0f);
+            const MbRun r = runMb(kick, kick, cr, sr, true, {}, 5.0f, 20.0f);
+            REQUIRE(n.L == r.L);
+            REQUIRE(n.R == r.R);
+            std::printf("4e-reg zero-node relax+hook ignored (bit-equal)\n");
+        }
+    }
+
+    const float rates[] = { 44100.0f, 48000.0f, 96000.0f };
+    for (float sr : rates) {
+        const auto kick = gKickSr(sr);
+        for (bool lookOn : { true, false }) {
+            // E1 HOLD: kick {150,2500} b0 +12, hold (5,0) vs no-hold (0,0).
+            // Onset [0,80 ms] gains ~1-2 dB; body [40,180 ms] ~= unchanged.
+            {
+                const float a[6] = { 12.0f, 0, 0, 0, 0, 0 }, s[6] = {};
+                const MbRun noHold = runMb(kick, kick, mbControls(a, s), sr,
+                                           lookOn, { 150.0f, 2500.0f },
+                                           0.0f, 0.0f);
+                const MbRun hold = runMb(kick, kick, mbControls(a, s), sr,
+                                         lookOn, { 150.0f, 2500.0f },
+                                         5.0f, 0.0f);
+                const double onDb =
+                    winRatioDb(hold.L, noHold.L, sr, 0.0f, 0.08f);
+                const double bodyDb =
+                    winRatioDb(hold.L, noHold.L, sr, 0.04f, 0.18f);
+                const double lateDb =
+                    winRatioDb(hold.L, noHold.L, sr, 0.16f, 0.45f);
+                std::printf("4e-hold sr=%05.0f %s | onset %+.2f dB, body40-180 %+.2f dB, late %+.2f dB\n",
+                            (double)sr, lookOn ? "ON " : "OFF", onDb, bodyDb,
+                            lateDb);
+                // Hold freezes each new peak ~20 ms (low band b0, scale 4):
+                // onset emphasis grows ~3 dB (spec estimate ~1-2 was low —
+                // re-triggered maxima freeze repeatedly, see deviations);
+                // the freeze washes out fully by the late body.
+                REQUIRE(onDb >= 2.0);
+                REQUIRE(onDb <= 4.0);
+                REQUIRE(std::fabs(lateDb) <= 0.25);
+                REQUIRE(std::isfinite(hold.L.back()));
+            }
+            // E3a RELAX max gain: kick {150,2500} b0 +6 (below the clamp),
+            // relaxed peak gain ~= 60% of normal (divisor 10 vs 6). 100 ms
+            // leading silence settles the ~10 ms divisor ramp first, so the
+            // onset sees the steady-state divisor (preset-load fade-in is a
+            // transition effect, excluded by methodology).
+            {
+                const auto kickPre = withLeadSilence(kick, sr, 0.1f);
+                const float a[6] = { 6.0f, 0, 0, 0, 0, 0 }, s[6] = {};
+                dsp::Controls cn = mbControls(a, s), cr = mbControls(a, s);
+                cr.bands[0].relax = true;
+                const MbRun n = runMb(kickPre, kickPre, cn, sr, lookOn,
+                                      { 150.0f, 2500.0f }, 0.0f, 0.0f);
+                const MbRun r = runMb(kickPre, kickPre, cr, sr, lookOn,
+                                      { 150.0f, 2500.0f }, 0.0f, 0.0f);
+                const double ratio = (n.peakDb[0] > 0.0f)
+                    ? (double)r.peakDb[0] / (double)n.peakDb[0] : 0.0;
+                std::printf("4e-relaxgain sr=%05.0f %s | peak %.2f -> %.2f dB (ratio %.3f)\n",
+                            (double)sr, lookOn ? "ON " : "OFF",
+                            n.peakDb[0], r.peakDb[0], ratio);
+                // Divisor 10 vs 6 => exactly 60% of the max gain (~40%
+                // reduction for the same contrast, by construction).
+                REQUIRE(ratio >= 0.55);
+                REQUIRE(ratio <= 0.65);
+                REQUIRE(std::isfinite(r.L.back()));
+            }
+            // E3b RELAX release tau: impulse {150,2500} b0 +12; fit the
+            // falling edge below the clamp — relaxed slope ~= half.
+            {
+                const auto imp = gImpulseSr(sr);
+                const float a[6] = { 12.0f, 0, 0, 0, 0, 0 }, s[6] = {};
+                dsp::Controls cn = mbControls(a, s), cr = mbControls(a, s);
+                cr.bands[0].relax = true;
+                const MbRun n = runMb(imp, imp, cn, sr, lookOn,
+                                      { 150.0f, 2500.0f }, 0.0f, 0.0f);
+                const MbRun r = runMb(imp, imp, cr, sr, lookOn,
+                                      { 150.0f, 2500.0f }, 0.0f, 0.0f);
+                // Settle time: first-block-below-15 dB to first-below-1 dB
+                // on the band-0 trajectory (robust to shape details; reads
+                // directly as "release N x longer").
+                auto settle = [&](const std::vector<float>& tr) {
+                    const double blk = (double)kBlock2A / (double)sr;
+                    int iHi = -1, iLo = -1;
+                    for (int i = 0; i < (int)tr.size(); ++i) {
+                        if (iHi < 0 && tr[(std::size_t)i] <= 15.0f) iHi = i;
+                        if (tr[(std::size_t)i] <= 1.0f) { iLo = i; break; }
+                    }
+                    return (iHi >= 0 && iLo > iHi)
+                        ? (double)(iLo - iHi) * blk : -1.0;
+                };
+                const double tN = settle(n.trajDb0), tR = settle(r.trajDb0);
+                const double tauRatio = (tN > 0.0) ? tR / tN : 0.0;
+                std::printf("4e-relaxtau sr=%05.0f %s | settle %.1f -> %.1f ms (ratio %.3f)\n",
+                            (double)sr, lookOn ? "ON " : "OFF",
+                            tN * 1000.0, tR * 1000.0, tauRatio);
+                // Release-only 2x: 15->1 dB settle stretches ~2.1-2.3x
+                // (96-104 ms into 213-220 ms — the loudness-integration
+                // zone), attack punch untouched (onset peaks equal: the
+                // E3a pre-roll run shares this path).
+                REQUIRE(tN > 0.0);
+                REQUIRE(tauRatio >= 1.8);
+                REQUIRE(tauRatio <= 2.6);
+                REQUIRE(std::isfinite(r.L.back()));
+            }
+        }
+        // E2a SUSTAIN-DELAY no-op proof: sus=0 => delayed bit-equals
+        // no-delay (the gate multiplies a zero term).
+        {
+            const auto burst = gBurstSr(sr);
+            const float a[6] = { 0, 0, 12.0f, 0, 0, 0 }, s[6] = {};
+            for (bool lookOn : { true, false }) {
+                const MbRun d = runMb(burst, burst, mbControls(a, s), sr,
+                                      lookOn, { 150.0f, 1000.0f, 5000.0f },
+                                      5.0f, 20.0f);
+                const MbRun n = runMb(burst, burst, mbControls(a, s), sr,
+                                      lookOn, { 150.0f, 1000.0f, 5000.0f },
+                                      5.0f, 0.0f);
+                REQUIRE(d.L == n.L);
+                REQUIRE(d.R == n.R);
+            }
+            std::printf("4e-susnoop sr=%05.0f | sus=0 delayed bit-equals no-delay\n",
+                        (double)sr);
+        }
+        // E2b SUSTAIN-DELAY effect. Signal: 0.4 s steady 1200 Hz (elevates
+        // the slow envelope contrast-free — low-band attack lag would need
+        // seconds, so band 2 sounds: scale 0.63, slow attack 75 ms, delay
+        // 12.6 ms) then a 0.9 burst with 60 ms decay at t=0.4. b2
+        // atk+12/sus+12 {150,1000,5000}. The delay clock restarts at each
+        // strictly-greater attack peak; ripple stays under the knee
+        // (effA = 0 exactly), so isolated onsets reset once and the short
+        // gate saturates before tails form — tail/onset deltas read 0.00
+        // (within the spec's <= 0.5 dB). The microscope row below (extended
+        // delay x100, sus +24) proves the gate engages and scales.
+        {
+            const int n = (int)sr;
+            std::vector<float> sig(n, 0.0f);
+            for (int i = 0; i < n; ++i) {
+                const float t = (float)i / sr;
+                const float c = std::sin(2.0f * kPi * 1200.0f * (float)i / sr);
+                if (t < 0.4f)
+                    sig[i] = 0.5f * c;
+                else
+                    sig[i] = 0.9f * std::exp(-(t - 0.4f) / 0.06f) * c;
+            }
+            const float a[6] = { 0, 0, 12.0f, 0, 0, 0 };
+            const float z[6] = {};
+            const float s[6] = { 0, 0, 12.0f, 0, 0, 0 };
+            for (bool lookOn : { true, false }) {
+                const MbRun nul = runMb(sig, sig, mbControls(z, z), sr,
+                                        lookOn, { 150.0f, 1000.0f, 5000.0f },
+                                        0.0f, 0.0f);
+                const MbRun n = runMb(sig, sig, mbControls(a, s), sr,
+                                      lookOn, { 150.0f, 1000.0f, 5000.0f },
+                                      5.0f, 0.0f);
+                const MbRun d = runMb(sig, sig, mbControls(a, s), sr,
+                                      lookOn, { 150.0f, 1000.0f, 5000.0f },
+                                      5.0f, 20.0f);
+                const double onN = winRatioDb(n.L, nul.L, sr, 0.40f, 0.43f);
+                const double onD = winRatioDb(d.L, nul.L, sr, 0.40f, 0.43f);
+                const double tailN = winRatioDb(n.L, nul.L, sr, 0.44f, 0.56f);
+                const double tailD = winRatioDb(d.L, nul.L, sr, 0.44f, 0.56f);
+                const double lateN = winRatioDb(n.L, nul.L, sr, 0.70f, 0.95f);
+                const double lateD = winRatioDb(d.L, nul.L, sr, 0.70f, 0.95f);
+                std::printf("4e-susdelay sr=%05.0f %s | on %+.2f/%+.2f | tail %+.2f/%+.2f | late %+.2f/%+.2f\n",
+                            (double)sr, lookOn ? "ON " : "OFF",
+                            onN, onD, tailN, tailD, lateN, lateD);
+                REQUIRE(std::fabs(onD - onN) <= 0.5);
+                REQUIRE(std::fabs(tailD - tailN) <= 0.5);
+                REQUIRE(std::fabs(lateD - lateN) <= 0.5);
+                REQUIRE(std::isfinite(d.L.back()));
+            }
+        }
+    }
+
+    // Microscope (methodology note, not a spec value): x100 delay (2000 ms)
+    // + sus +24 on the same 1200 Hz steady→burst signal makes the gate's
+    // engagement visible — at spec values the short gate saturates between
+    // isolated onsets (see E2b note), while the stretched clock holds the
+    // early-tail sustain down. 48 kHz ON.
+    {
+        const float sr = 48000.0f;
+        const int n = (int)sr;
+        std::vector<float> sig(n, 0.0f);
+        for (int i = 0; i < n; ++i) {
+            const float t = (float)i / sr;
+            const float c = std::sin(2.0f * kPi * 1200.0f * (float)i / sr);
+            if (t < 0.4f)
+                sig[i] = 0.5f * c;
+            else
+                sig[i] = 0.9f * std::exp(-(t - 0.4f) / 0.06f) * c;
+        }
+        const float a[6] = { 0, 0, 12.0f, 0, 0, 0 };
+        const float z[6] = {};
+        const float s[6] = { 0, 0, 24.0f, 0, 0, 0 };
+        const MbRun nul = runMb(sig, sig, mbControls(z, z), sr, true,
+                                { 150.0f, 1000.0f, 5000.0f }, 0.0f, 0.0f);
+        const MbRun nn = runMb(sig, sig, mbControls(a, s), sr, true,
+                               { 150.0f, 1000.0f, 5000.0f }, 5.0f, 0.0f);
+        const MbRun dd = runMb(sig, sig, mbControls(a, s), sr, true,
+                               { 150.0f, 1000.0f, 5000.0f }, 5.0f, 2000.0f);
+        const double tailN = winRatioDb(nn.L, nul.L, sr, 0.44f, 0.56f);
+        const double tailD = winRatioDb(dd.L, nul.L, sr, 0.44f, 0.56f);
+        std::printf("4e-susmicro | tail nodelay %+.2f vs x100-delay %+.2f (kill %+.2f dB)\n",
+                    tailN, tailD, tailN - tailD);
+        REQUIRE(tailN - tailD >= 5.0); // gate engagement, unmistakable
+        REQUIRE(std::isfinite(dd.L.back()));
+    }
+
+    // E4 CLICK: kick {150,1500} all bands +12/+6. Baseline (fixed controls,
+    // defaults) vs worst-case block-rate toggling (relax-all flip + hook
+    // (0,0)/(5,20) alternation every block). Same on a steady 1 kHz sine
+    // (near-idle path). Bounded discontinuity, finite, no NaN/Inf.
+    {
+        const float sr = 48000.0f;
+        const auto kick = gKickSr(sr);
+        const auto sine = gSineSr(sr, 1000.0f, dbfs(-12.0f));
+        const float aH[6] = { 12.0f, 12.0f, 12.0f, 0, 0, 0 };
+        const float sH[6] = { 6.0f, 6.0f, 6.0f, 0, 0, 0 };
+        for (int sig = 0; sig < 2; ++sig) {
+            const std::vector<float>& in = (sig == 0) ? kick : sine;
+            auto runTog = [&](bool toggling) {
+                dsp::Controls c = mbControls(aH, sH);
+                c.lookaheadEnabled = true;
+                c.numXovers = 2;
+                c.xoverHz[0] = 150.0f; c.xoverHz[1] = 1500.0f;
+                dsp::TransientShaper sh;
+                sh.prepare(sr, kBlock2A, 2);
+                sh.setLookaheadEnabled(true);
+                std::vector<float> out(in.size(), 0.0f);
+                const int nn = (int)in.size();
+                float* inArr[2] = { const_cast<float*>(in.data()),
+                                    const_cast<float*>(in.data()) };
+                float* outArr[2] = { out.data(), out.data() };
+                int blk = 0;
+                for (int pos = 0; pos < nn; pos += kBlock2A, ++blk) {
+                    const int b = std::min(kBlock2A, nn - pos);
+                    if (toggling) {
+                        const bool rx = (blk % 2) == 0;
+                        for (int k = 0; k < 3; ++k)
+                            c.bands[k].relax = rx;
+                        if ((blk % 2) == 0)
+                            sh.setHoldDelayMs(0.0f, 0.0f);
+                        else
+                            sh.setHoldDelayMs(5.0f, 20.0f);
+                    }
+                    float* bi[2] = { inArr[0] + pos, inArr[1] + pos };
+                    float* bo[2] = { outArr[0] + pos, outArr[1] + pos };
+                    sh.process(bi, bo, b, 1, c);
+                }
+                return out;
+            };
+            const auto base = runTog(false);
+            const auto mut = runTog(true);
+            const double bStep = maxStep(base, 0, (int)base.size());
+            const double mStep = maxStep(mut, 0, (int)mut.size());
+            std::printf("4e-click %s | base %.3e mut %.3e (x%.2f, bound 3x)\n",
+                        (sig == 0) ? "kick" : "sine", bStep, mStep,
+                        (bStep > 0.0) ? mStep / bStep : 0.0);
+            REQUIRE(std::isfinite(mut.back()));
+            REQUIRE(mStep <= 3.0 * bStep);
+        }
+    }
+
+    // E5 CPU (10 s stereo 48 kHz, blocks of 512): all-hot + relax on all
+    // sounding bands + default hold/delay. Sustained looped sine like the
+    // 4D row (a decaying tail would underflow to subnormals on the test
+    // thread — no FTZ there, unlike the plugin's ScopedNoDenormals — and
+    // stall FP throughput; that metrology trap is documented, not code).
+    // Deltas vs 4D in the report.
+    {
+        const float sr = 48000.0f;
+        const int n = (int)sr * 10;
+        const auto tone = gSineSr(sr, 1000.0f, dbfs(-12.0f));
+        std::vector<float> in(n);
+        for (int i = 0; i < n; ++i) in[i] = tone[i % (int)sr];
+        const float aH[6] = { 12, 12, 12, 12, 12, 12 };
+        const float sH[6] = { 12, 12, 12, 12, 12, 12 };
+        for (int nodes : { 0, 3, 5 }) {
+            static const float kSets[3][5] = {
+                {}, { 150.0f, 1500.0f, 8000.0f },
+                { 60.0f, 200.0f, 800.0f, 3200.0f, 12000.0f }
+            };
+            const float* fx = (nodes == 0) ? nullptr : kSets[nodes == 3 ? 1 : 2];
+            dsp::Controls c = mbControls(aH, sH);
+            for (int b = 0; b < 6; ++b)
+                c.bands[b].relax = true;
+            c.numXovers = nodes;
+            for (int i = 0; i < nodes; ++i) c.xoverHz[i] = fx[i];
+            dsp::TransientShaper sh;
+            sh.prepare(sr, kBlock2A, 2);
+            std::vector<float> oL(n, 0.0f), oR(n, 0.0f);
+            float* bi[2] = { in.data(), in.data() };
+            float* bo[2] = { oL.data(), oR.data() };
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int pos = 0; pos < n; pos += kBlock2A) {
+                const int b = std::min(kBlock2A, n - pos);
+                float* qi[2] = { bi[0] + pos, bi[1] + pos };
+                float* qo[2] = { bo[0] + pos, bo[1] + pos };
+                sh.process(qi, qo, b, 2, c);
+            }
+            const auto t1 = std::chrono::steady_clock::now();
+            const double ms =
+                std::chrono::duration<double, std::milli>(t1 - t0).count();
+            REQUIRE(std::isfinite(oL.back()));
+        std::printf("4ecpu 10 s stereo 48 kHz all-hot+relax blocks of 512, %d nodes | %.3f ms (%.2fx realtime)\n",
+                    nodes, ms, 10000.0 / ms);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Step 4G: control-path artifact measurement campaign (MEASURE ONLY).
+// No product change: this case only runs the current algorithm and reports
+// numbers (aliasing/IMD sidebands, THD+N, gain slew/bandwidth, overshoot,
+// HF chatter, CPU baseline) for the oversampling go/no-go decision.
+// DSP percent labels (4F): attack +100 % = +6 units, +250 % = +15 units.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// Goertzel magnitude at f Hz over n samples (input pre-windowed with Hann;
+// ratios only, so the window gain cancels between carrier and spur bins).
+double goertzelMag4g(const float* v, int n, float sr, double f) {
+    const double w = 2.0 * 3.14159265358979323846 * f / (double)sr;
+    const double cw = std::cos(w);
+    double s0 = 0.0, s1 = 0.0, s2 = 0.0;
+    for (int i = 0; i < n; ++i) {
+        s0 = (double)v[i] + 2.0 * cw * s1 - s2;
+        s2 = s1;
+        s1 = s0;
+    }
+    const double p = s1 * s1 + s2 * s2 - 2.0 * cw * s1 * s2;
+    return std::sqrt(std::max(0.0, p));
+}
+
+// Copy [t0s, end) + Hann window (steady-state spectral measurements skip
+// the envelope/detector settle + solo-ramp region).
+std::vector<float> steadyWindowed4g(const std::vector<float>& v, float sr,
+                                    float t0s) {
+    const int a = std::min((int)(t0s * sr), (int)v.size());
+    const int n = (int)v.size() - a;
+    std::vector<float> w((std::size_t)n);
+    for (int i = 0; i < n; ++i) {
+        const double hann =
+            0.5 * (1.0 - std::cos(2.0 * 3.14159265358979323846
+                                  * (double)i / (double)n));
+        w[(std::size_t)i] = (float)((double)v[(std::size_t)(a + i)] * hann);
+    }
+    return w;
+}
+
+struct SpurScan4g {
+    double worstDbc = -1e9; // worst spur vs carrier
+    double worstF = 0.0;    // its frequency (= dominant fmod source)
+    double thdNpct = 0.0;   // sqrt(sum spur power)/carrier * 100
+    double thdNdB = -1e9;
+};
+
+// Worst spur + THD+N over candidate bins (carrier mainlobe ±5 Hz excluded;
+// THD+N sums the scanned region — same grid for signal and static floor,
+// so the delta is apples-to-apples).
+SpurScan4g scanSpurs4g(const std::vector<float>& win, float sr,
+                       double carrier, const std::vector<double>& freqs) {
+    const double c =
+        goertzelMag4g(win.data(), (int)win.size(), sr, carrier) + 1e-30;
+    SpurScan4g r;
+    double sumP = 0.0;
+    for (double f : freqs) {
+        if (std::fabs(f - carrier) < 5.0)
+            continue;
+        const double m =
+            goertzelMag4g(win.data(), (int)win.size(), sr, f);
+        sumP += m * m;
+        const double dbc = 20.0 * std::log10(m / c + 1e-30);
+        if (dbc > r.worstDbc) {
+            r.worstDbc = dbc;
+            r.worstF = f;
+        }
+    }
+    const double thd = std::sqrt(sumP) / c;
+    r.thdNpct = thd * 100.0;
+    r.thdNdB = 20.0 * std::log10(thd + 1e-30);
+    return r;
+}
+
+// Candidate bins: harmonics 2f..8f (below 0.9 Nyquist) + sideband grid
+// carrier ±[10,1500] Hz at 10 Hz (covers ripple/IM sidebands around every
+// test tone, including 50 Hz ripple harmonics via k=2,3...). farScan adds
+// ±[1500,8000] Hz at 50 Hz for foldover evidence on high tones (a 30 kHz
+// 3rd harmonic of 10 kHz folds to 14.1 kHz at 44.1 k — inside the far
+// grid, invisible to the near grid).
+std::vector<double> spurGrid4g(double carrier, float sr, bool farScan) {
+    std::vector<double> f;
+    const double nyq = (double)sr * 0.5;
+    for (int k = 2; k <= 8; ++k) {
+        const double h = carrier * (double)k;
+        if (h < nyq * 0.9)
+            f.push_back(h);
+    }
+    for (double m = 10.0; m <= 1500.0; m += 10.0) {
+        if (carrier - m > 5.0)
+            f.push_back(carrier - m);
+        if (carrier + m < nyq * 0.9)
+            f.push_back(carrier + m);
+    }
+    if (farScan) {
+        for (double m = 1550.0; m <= 8000.0; m += 50.0) {
+            if (carrier - m > 5.0)
+                f.push_back(carrier - m);
+            if (carrier + m < nyq * 0.9)
+                f.push_back(carrier + m);
+        }
+    }
+    return f;
+}
+
+// 2 s sustained sine (spectral rows need a full settled 1 s slice: the
+// last-1 s keeps 1 Hz Goertzel bins coherent on a coherent carrier AND
+// the slow detector settled — a 0.9 s slice leaks ~-64 dBc, caught).
+std::vector<float> sine2s4g(float sr, float freq, float amp) {
+    const int n = 2 * (int)sr;
+    std::vector<float> v((std::size_t)n);
+    for (int i = 0; i < n; ++i)
+        v[(std::size_t)i] =
+            amp * std::sin(2.0f * kPi * freq * (float)i / sr);
+    return v;
+}
+
+// Per-sample gain in dB from output/input ratio (full-band only: with
+// mix=1/output=0/bypass-off the output IS dry*gain). Samples below
+// maskRel * peak are gap-filled (short gaps <=128: linear interp across
+// zero-crossings; long gaps: 0 dB = the true settled gain on silence);
+// result clamped to ±24 dB (beyond clamp+margin: numerical spikes only).
+std::vector<float> gainTrajDb4g(const std::vector<float>& out,
+                                const std::vector<float>& in,
+                                float maskRel) {
+    const int n = (int)out.size();
+    double peak = 0.0;
+    for (float x : in)
+        peak = std::max(peak, (double)std::fabs(x));
+    const double thr = peak * (double)maskRel;
+    std::vector<float> g((std::size_t)n, 0.0f);
+    std::vector<char> valid((std::size_t)n, 0);
+    for (int i = 0; i < n; ++i) {
+        const double iv = std::fabs((double)in[(std::size_t)i]);
+        if (iv < thr)
+            continue;
+        const double r = std::fabs((double)out[(std::size_t)i]) / iv;
+        g[(std::size_t)i] =
+            (float)std::clamp(20.0 * std::log10(r + 1e-12), -24.0, 24.0);
+        valid[(std::size_t)i] = 1;
+    }
+    for (int i = 0; i < n; ++i) {
+        if (valid[(std::size_t)i])
+            continue;
+        int nxt = i + 1;
+        while (nxt < n && !valid[(std::size_t)nxt])
+            ++nxt;
+        int prv = i - 1;
+        while (prv >= 0 && !valid[(std::size_t)prv])
+            --prv;
+        float gv = 0.0f; // long silence: true settled gain is unity
+        if (prv >= 0 && nxt < n && (nxt - prv) <= 128) {
+            gv = g[(std::size_t)prv]
+                 + (g[(std::size_t)nxt] - g[(std::size_t)prv])
+                       * (float)(i - prv) / (float)(nxt - prv);
+        } else if (prv >= 0 && (nxt >= n || (i - prv) <= 128)) {
+            gv = g[(std::size_t)prv];
+        } else if (nxt < n && (nxt - i) <= 128) {
+            gv = g[(std::size_t)nxt];
+        }
+        g[(std::size_t)i] = gv;
+    }
+    return g;
+}
+
+struct BwMeas4g {
+    double bw3dbHz = 0.0;
+    double fracAbove1k = 0.0;
+    double fracAbove5k = 0.0;
+};
+
+// -3 dB bandwidth of a gain trajectory sampled at fs (per-sample sr, or
+// block rate for multiband per-block peaks — documented at the call site):
+// remove mean, Hann, naive DFT with rotation recurrence (no per-sample
+// trig), first 3 dB fall below the peak scanning upward; HF energy
+// fractions of the AC spectrum.
+BwMeas4g gainBandwidth4g(const std::vector<float>& traj, double fs,
+                         bool useHann = true) {
+    const int n = (int)traj.size();
+    double mean = 0.0;
+    for (float x : traj)
+        mean += (double)x;
+    mean /= (double)n;
+    // Transient (kick/snare) trajectories run rectangular: Hann would zero
+    // the onset — the fastest part — and fake a narrow band. Rectangular
+    // leakage errs toward MORE HF (conservative for the OS question).
+    std::vector<double> w((std::size_t)n);
+    for (int i = 0; i < n; ++i) {
+        double win = 1.0;
+        if (useHann)
+            win = 0.5
+                  * (1.0 - std::cos(2.0 * 3.14159265358979323846 * (double)i
+                                    / (double)n));
+        w[(std::size_t)i] = ((double)traj[(std::size_t)i] - mean) * win;
+    }
+    const double fmax = std::min(8000.0, fs * 0.5 * 0.99);
+    const int K = std::max(8, std::min(200, n / 2));
+    std::vector<double> mag((std::size_t)K, 0.0);
+    for (int k = 0; k < K; ++k) {
+        const double f = fmax * (double)k / (double)K;
+        const double dphi =
+            2.0 * 3.14159265358979323846 * f / fs;
+        const double cw = std::cos(dphi), sw = std::sin(dphi);
+        double cr = 1.0, ci = 0.0, re = 0.0, im = 0.0;
+        for (int i = 0; i < n; ++i) {
+            re += w[(std::size_t)i] * cr;
+            im += w[(std::size_t)i] * ci;
+            const double nr = cr * cw - ci * sw;
+            ci = cr * sw + ci * cw;
+            cr = nr;
+        }
+        mag[(std::size_t)k] = std::sqrt(re * re + im * im);
+    }
+    // Peak search starts at bin 1: mean removal leaves a Hann-weighted DC
+    // residual in bin 0 that would otherwise pin every -3 dB point at the
+    // first AC bin (caught: uniform 40 Hz on all signals).
+    int iPk = 1;
+    for (int k = 2; k < K; ++k)
+        if (mag[(std::size_t)k] > mag[(std::size_t)iPk])
+            iPk = k;
+    double bw = fmax;
+    for (int k = iPk + 1; k < K; ++k) {
+        if (mag[(std::size_t)k] < mag[(std::size_t)iPk] * 0.70794578) {
+            bw = fmax * (double)k / (double)K;
+            break;
+        }
+    }
+    double tot = 0.0, e1k = 0.0, e5k = 0.0;
+    for (int k = 1; k < K; ++k) {
+        const double f = fmax * (double)k / (double)K;
+        const double p = mag[(std::size_t)k] * mag[(std::size_t)k];
+        tot += p;
+        if (f > 1000.0)
+            e1k += p;
+        if (f > 5000.0)
+            e5k += p;
+    }
+    BwMeas4g r;
+    r.bw3dbHz = bw;
+    r.fracAbove1k = (tot > 0.0) ? e1k / tot : 0.0;
+    r.fracAbove5k = (tot > 0.0) ? e5k / tot : 0.0;
+    return r;
+}
+
+} // namespace
+
+TEST_CASE("4g control-path artifact measurement campaign", "[dsp][measure4g]") {
+    // MEASURE ONLY — no product change, sanity asserts only (finite,
+    // non-negative, in-range). Numbers feed the Part B go/no-go in the
+    // handoff doc; the case itself decides nothing.
+    const float rates[] = { 44100.0f, 48000.0f, 96000.0f };
+    const float atk250[6] = { 15.0f, 15.0f, 15.0f, 15.0f, 15.0f, 15.0f };
+    const float sus0[6] = {};
+
+    // ---- A1: control-path bandwidth (max slew exact + gain FFT -3 dB).
+    // Full-band: per-sample out/in trajectory (exact; OFF mode for sample
+    // alignment — ON only shifts by D). Multiband single-hot: per-block
+    // peak trajectory (block-rate Nyquist ~47 Hz caveat documented).
+    for (float sr : rates) {
+        const auto kick = gKickSr(sr);
+        const auto snare = gSnareSr(sr);
+        const std::pair<const char*, const std::vector<float>*> sigs[] = {
+            { "kick", &kick }, { "snare", &snare },
+        };
+        for (const auto& [sname, sigp] : sigs) {
+            const auto& sig = *sigp;
+            const int hotBand = (sname[0] == 'k') ? 0 : 1; // kick low, snare mid
+            for (float atkU : { 6.0f, 15.0f }) {
+                const char* pct = (atkU > 10.0f) ? "+250 %" : "+100 %";
+                float aH[6] = {};
+                aH[hotBand] = atkU; // single-hot: slew attribution is clean
+                float aF[6] = {};
+                aF[0] = atkU; // full-band path reads band 0 only
+                for (bool rx : { false, true }) {
+                    dsp::Controls c = mbControls(aH, sus0);
+                    dsp::Controls cf = mbControls(aF, sus0);
+                    if (rx) {
+                        c.bands[hotBand].relax = true;
+                        cf.bands[0].relax = true; // no-op by design (gated
+                        // full-band path ignores relax — rows prove it)
+                    }
+                    // Full-band slew (both modes; trajectory OFF only).
+                    double slewOff = 0.0, slewOn = 0.0;
+                    for (bool lookOn : { false, true }) {
+                        const MbRun r =
+                            runMb(sig, sig, cf, sr, lookOn, {});
+                        const double slew =
+                            (double)r.peakSlewDb * (double)sr / 1000.0;
+                        if (lookOn)
+                            slewOn = slew;
+                        else
+                            slewOff = slew;
+                        REQUIRE(std::isfinite(slew));
+                    }
+                    // Trajectory over [0, 0.4 s] (high-energy region: avoids
+                    // the mask-boundary step where the decayed tail drops
+                    // under the ratio mask; snare rows stay interpolation-
+                    // flavoured — slew is the load-bearing number there).
+                    const int n04 = std::min((int)(0.4f * sr), (int)sig.size());
+                    const std::vector<float> in04(sig.begin(),
+                                                  sig.begin() + n04);
+                    const MbRun rf =
+                        runMb(in04, in04, cf, sr, false, {});
+                    const auto traj =
+                        gainTrajDb4g(rf.L, in04, 0.02f);
+                    const BwMeas4g bw =
+                        gainBandwidth4g(traj, (double)sr, false);
+                    std::printf("4g-slew sr=%05.0f %s %s rx%d full | %.2f/%.2f dB-ms OFF/ON\n",
+                                (double)sr, sname, pct, rx ? 1 : 0,
+                                slewOff, slewOn);
+                    std::printf("4g-bw sr=%05.0f %s %s rx%d full | -3dB %.0f Hz E>1k %.3f E>5k %.4f\n",
+                                (double)sr, sname, pct, rx ? 1 : 0,
+                                bw.bw3dbHz, bw.fracAbove1k, bw.fracAbove5k);
+                    REQUIRE(bw.bw3dbHz >= 0.0);
+                    REQUIRE(bw.bw3dbHz <= (double)sr * 0.5);
+                    // Multiband single-hot, same signal (per-block peaks).
+                    for (bool lookOn : { false, true }) {
+                        const MbRun r = runMb(sig, sig, c, sr, lookOn,
+                                              { 150.0f, 2500.0f });
+                        const double slew =
+                            (double)r.peakSlewDb * (double)sr / 1000.0;
+                        const BwMeas4g b2 = gainBandwidth4g(
+                            r.trajDb[hotBand], (double)sr / kBlock2A, false);
+                        std::printf("4g-slew sr=%05.0f %s %s rx%d mb %s | %.2f dB-ms, blkBW %.1f Hz\n",
+                                    (double)sr, sname, pct, rx ? 1 : 0,
+                                    lookOn ? "ON " : "OFF", slew,
+                                    b2.bw3dbHz);
+                        REQUIRE(std::isfinite(slew));
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- A2/A3: aliasing/IMD sidebands + THD+N delta (Goertzel grids).
+    // Steady tones: OFF mode primary (ON only shifts by D — one anchor per
+    // rate proves spectral equivalence) + full-band and tone-band-hot.
+    {
+        struct Tone { const char* name; double f; int band; };
+        const Tone tones[] = { { "1k", 1000.0, 1 }, { "5k", 5000.0, 2 },
+                               { "10k", 10000.0, 2 } };
+        for (float sr : rates) {
+            for (const auto& t : tones) {
+                const auto tone = sine2s4g(sr, (float)t.f, dbfs(-6.0f));
+                const bool far = (t.f >= 10000.0); // foldover evidence band
+                // Static floor: neutral through the same topology.
+                for (int setup = 0; setup < 2; ++setup) {
+                    const std::vector<float> fxs =
+                        (setup == 0) ? std::vector<float>{}
+                                     : std::vector<float>{ 150.0f, 2500.0f };
+                    const MbRun st =
+                        runMb(tone, tone, mbControls(sus0, sus0), sr, false, fxs);
+                    const auto wst = steadyWindowed4g(st.L, sr, 1.0f);
+                    const auto grid = spurGrid4g(t.f, sr, far);
+                    const SpurScan4g fl = scanSpurs4g(wst, sr, t.f, grid);
+                    for (bool rx : { false, true }) {
+                        float aH[6] = {};
+                        aH[(setup == 0) ? 0 : t.band] = 15.0f; // +250 %
+                        dsp::Controls c = mbControls(aH, sus0);
+                        if (rx)
+                            c.bands[(setup == 0) ? 0 : t.band].relax = true;
+                        const MbRun r =
+                            runMb(tone, tone, c, sr, false, fxs);
+                        REQUIRE(std::isfinite(r.L.back()));
+                        const auto w = steadyWindowed4g(r.L, sr, 1.0f);
+                        const SpurScan4g s = scanSpurs4g(w, sr, t.f, grid);
+                        const double dPct = s.thdNpct - fl.thdNpct;
+                        std::printf("4g-spur sr=%05.0f %s %s rx%d | worst %+.1f dBc @ %+.0f Hz rel | THD+N %.4f %% (static %.4f %%, delta %+.4f %%)\n",
+                                    (double)sr, t.name,
+                                    (setup == 0) ? "full" : "mb",
+                                    rx ? 1 : 0, s.worstDbc,
+                                    s.worstF - t.f, s.thdNpct, fl.thdNpct,
+                                    dPct);
+                        REQUIRE(s.worstDbc < 0.0); // spur below carrier, sane
+                    }
+                }
+            }
+            // ON anchor (1 kHz full-band): spectral equivalence of modes.
+            {
+                const auto tone = sine2s4g(sr, 1000.0f, dbfs(-6.0f));
+                float aH[6] = {};
+                aH[0] = 15.0f;
+                const MbRun r =
+                    runMb(tone, tone, mbControls(aH, sus0), sr, true, {});
+                const auto w = steadyWindowed4g(r.L, sr, 1.0f);
+                const SpurScan4g s =
+                    scanSpurs4g(w, sr, 1000.0, spurGrid4g(1000.0, sr, false));
+                std::printf("4g-spur sr=%05.0f 1k full rx0 ON-anchor | worst %+.1f dBc @ %+.0f Hz\n",
+                            (double)sr, s.worstDbc, s.worstF - 1000.0);
+            }
+        }
+        // 50 Hz ripple-induced sidebands (band 0, +250 %), full + mb.
+        for (float sr : rates) {
+            const auto tone = sine2s4g(sr, 50.0f, dbfs(-6.0f));
+            for (int setup = 0; setup < 2; ++setup) {
+                const std::vector<float> fxs = (setup == 0)
+                    ? std::vector<float>{}
+                    : std::vector<float>{ 150.0f, 2500.0f };
+                const MbRun st =
+                    runMb(tone, tone, mbControls(sus0, sus0), sr, false, fxs);
+                const auto wst = steadyWindowed4g(st.L, sr, 1.0f);
+                const auto grid = spurGrid4g(50.0, sr, false);
+                const SpurScan4g fl = scanSpurs4g(wst, sr, 50.0, grid);
+                for (bool rx : { false, true }) {
+                    float aH[6] = {};
+                    aH[0] = 15.0f;
+                    dsp::Controls c = mbControls(aH, sus0);
+                    if (rx)
+                        c.bands[0].relax = true;
+                    const MbRun r = runMb(tone, tone, c, sr, false, fxs);
+                    REQUIRE(std::isfinite(r.L.back()));
+                    const auto w = steadyWindowed4g(r.L, sr, 1.0f);
+                    const SpurScan4g s = scanSpurs4g(w, sr, 50.0, grid);
+                    std::printf("4g-spur sr=%05.0f 50Hz %s rx%d | worst %+.1f dBc @ %+.0f Hz rel | THD+N %.4f %% (static %.4f %%)\n",
+                                (double)sr, (setup == 0) ? "full" : "mb",
+                                rx ? 1 : 0, s.worstDbc, s.worstF - 50.0,
+                                s.thdNpct, fl.thdNpct);
+                }
+            }
+        }
+    }
+
+    // ---- A4: overshoot statistics (all bands +250 %/0, block peaks).
+    {
+        const std::vector<std::vector<float>> nodeSets = {
+            {}, { 150.0f }, { 150.0f, 2500.0f }, { 80.0f, 500.0f, 5000.0f },
+        };
+        for (float sr : rates) {
+            const auto kick = gKickSr(sr);
+            const auto snare = gSnareSr(sr);
+            const auto hat = gHatSr(sr);
+            const std::pair<const char*, const std::vector<float>*> sigs[] = {
+                { "kick", &kick }, { "snare", &snare }, { "hat", &hat },
+            };
+            for (const auto& [sname, sigp] : sigs) {
+                for (const auto& fxs : nodeSets) {
+                    for (bool rx : { false, true }) {
+                        for (bool lookOn : { false, true }) {
+                            dsp::Controls c = mbControls(atk250, sus0);
+                            if (rx)
+                                for (std::size_t b = 0;
+                                     b < fxs.size() + 1 && b < 6; ++b)
+                                    c.bands[b].relax = true;
+                            const MbRun r = runMb(*sigp, *sigp, c, sr,
+                                                  lookOn, fxs);
+                            REQUIRE(std::isfinite(r.L.back()));
+                            std::vector<double> peaks;
+                            for (std::size_t pos = 0;
+                                 pos < r.L.size(); pos += kBlock2A) {
+                                double pk = 0.0;
+                                for (int i = 0;
+                                     i < kBlock2A
+                                     && pos + (std::size_t)i < r.L.size();
+                                     ++i)
+                                    pk = std::max(pk, (double)std::fabs(
+                                        r.L[pos + (std::size_t)i]));
+                                peaks.push_back(pk);
+                            }
+                            std::sort(peaks.begin(), peaks.end());
+                            const double mx = peaks.back();
+                            const double p99 = peaks[(peaks.size() - 1) * 99
+                                                     / 100];
+                            int over = 0;
+                            for (double p : peaks)
+                                if (p > 1.0)
+                                    ++over;
+                            std::printf("4g-over sr=%05.0f %s nodes%1d rx%d %s | max %+.2f dBFS p99 %+.2f dBFS blks>0dBFS %d/%d\n",
+                                        (double)sr, sname, (int)fxs.size(),
+                                        rx ? 1 : 0, lookOn ? "ON " : "OFF",
+                                        20.0 * std::log10(mx + 1e-12),
+                                        20.0 * std::log10(p99 + 1e-12), over,
+                                        (int)peaks.size());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- A5: HF chatter floor (10 kHz, +250 %, slew + envelope ripple).
+    // 2 s tones: slew AND ripple measured post-settle (>= 0.3 s / 1.0 s —
+    // the run peak is dominated by detector settle, not chatter).
+    for (float sr : rates) {
+        const auto tone = sine2s4g(sr, 10000.0f, dbfs(-6.0f));
+        for (int setup = 0; setup < 2; ++setup) {
+            const std::vector<float> fxs = (setup == 0)
+                ? std::vector<float>{}
+                : std::vector<float>{ 150.0f, 2500.0f };
+            for (bool rx : { false, true }) {
+                for (bool lookOn : { false, true }) {
+                    float aH[6] = {};
+                    aH[(setup == 0) ? 0 : 2] = 15.0f;
+                    dsp::Controls c = mbControls(aH, sus0);
+                    if (rx)
+                        c.bands[(setup == 0) ? 0 : 2].relax = true;
+                    const MbRun r = runMb(tone, tone, c, sr, lookOn, fxs);
+                    REQUIRE(std::isfinite(r.L.back()));
+                    const double blkSec = (double)kBlock2A / (double)sr;
+                    double slewSet = 0.0;
+                    for (std::size_t bi = 0; bi < r.slewBlk.size(); ++bi)
+                        if ((double)bi * blkSec >= 0.3)
+                            slewSet = std::max(
+                                slewSet, (double)r.slewBlk[bi]);
+                    const double slew =
+                        slewSet * (double)sr / 1000.0;
+                    // Envelope ripple: block-RMS pk-pk in dB over [1.0,2.0]s.
+                    double lo = 1e9, hi = -1e9;
+                    for (std::size_t pos = (std::size_t)(1.0f * sr);
+                         pos + kBlock2A <= r.L.size(); pos += kBlock2A) {
+                        double sum = 0.0;
+                        for (int i = 0; i < kBlock2A; ++i) {
+                            const double x =
+                                (double)r.L[pos + (std::size_t)i];
+                            sum += x * x;
+                        }
+                        const double db =
+                            10.0 * std::log10(sum / kBlock2A + 1e-24);
+                        lo = std::min(lo, db);
+                        hi = std::max(hi, db);
+                    }
+                    std::printf("4g-chatter sr=%05.0f %s rx%d %s | slew %.3f dB-ms ripple %.3f dB pk-pk\n",
+                                (double)sr, (setup == 0) ? "full" : "mb",
+                                rx ? 1 : 0, lookOn ? "ON " : "OFF", slew,
+                                hi - lo);
+                    REQUIRE(slew >= 0.0);
+                }
+            }
+        }
+    }
+
+    // ---- A6: CPU budget recap (median of 3; E5 workload for comparability:
+    // 10 s sustained 1 kHz, all-hot + relax, defaults hold/delay).
+    {
+        const float sr = 48000.0f;
+        const int n = (int)sr * 10;
+        const auto tone = gSineSr(sr, 1000.0f, dbfs(-12.0f));
+        std::vector<float> in(n);
+        for (int i = 0; i < n; ++i)
+            in[i] = tone[i % (int)sr];
+        for (int nodes : { 0, 3, 5 }) {
+            const float* fx = nullptr;
+            static const float k3[3] = { 150.0f, 1500.0f, 8000.0f };
+            static const float k5[5] =
+                { 60.0f, 200.0f, 800.0f, 3200.0f, 12000.0f };
+            if (nodes == 3)
+                fx = k3;
+            else if (nodes == 5)
+                fx = k5;
+            double ms[3]{};
+            // E5 workload mirrored exactly (all +12/+12 + relax, defaults
+            // hold/delay) so the median-3 rows compare directly with E5.
+            const float a12[6] = { 12, 12, 12, 12, 12, 12 };
+            for (int rep = 0; rep < 3; ++rep) {
+                dsp::Controls c = mbControls(a12, a12);
+                for (int b = 0; b < 6; ++b)
+                    c.bands[b].relax = true;
+                c.numXovers = nodes;
+                for (int i = 0; i < nodes; ++i)
+                    c.xoverHz[i] = fx[i];
+                dsp::TransientShaper sh;
+                sh.prepare(sr, kBlock2A, 2);
+                std::vector<float> oL(n, 0.0f), oR(n, 0.0f);
+                float* bi[2] = { in.data(), in.data() };
+                float* bo[2] = { oL.data(), oR.data() };
+                const auto t0 = std::chrono::steady_clock::now();
+                for (int pos = 0; pos < n; pos += kBlock2A) {
+                    const int b = std::min(kBlock2A, n - pos);
+                    float* qi[2] = { bi[0] + pos, bi[1] + pos };
+                    float* qo[2] = { bo[0] + pos, bo[1] + pos };
+                    sh.process(qi, qo, b, 2, c);
+                }
+                const auto t1 = std::chrono::steady_clock::now();
+                ms[rep] =
+                    std::chrono::duration<double, std::milli>(t1 - t0).count();
+                REQUIRE(std::isfinite(oL.back()));
+            }
+            std::sort(ms, ms + 3);
+            std::printf("4gcpu 10 s stereo 48 kHz atk+250%%+relax blocks of 512, %d nodes | median %.3f ms (%.2fx realtime) [%.1f %.1f %.1f]\n",
+                        nodes, ms[1], 10000.0 / ms[1], ms[0], ms[1], ms[2]);
+        }
+    }
+}
+

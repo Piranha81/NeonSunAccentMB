@@ -86,6 +86,10 @@ void AudioProcessor::fillControls(dsp::Controls& c) const noexcept {
         // reads like every other control; the DSP ramps weights ~10 ms.
         b.mute = apvts.getRawParameterValue(params::ids::bandMute(band))->load() >= 0.5f;
         b.solo = apvts.getRawParameterValue(params::ids::bandSolo(band))->load() >= 0.5f;
+        // Step 4E dormant Relax (persisted, UI-invisible). The DSP ramps
+        // the exponent divisor ~10 ms; release times switch state-
+        // continuously (inherently click-free).
+        b.relax = apvts.getRawParameterValue(params::ids::bandRelax(band))->load() >= 0.5f;
     }
     c.mix = apvts.getRawParameterValue(params::ids::mix)->load();
     c.outputDb = apvts.getRawParameterValue(params::ids::output)->load();

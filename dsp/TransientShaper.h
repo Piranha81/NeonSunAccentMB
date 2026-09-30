@@ -101,6 +101,24 @@ struct DetectorConfig {
     // 10 oct/s keeps block-alternating min/max torture under the 3x click
     // bound (measured); new slots still snap (masked by blend-from-0).
     float xoverSlewOctPerSec = 10.0f;
+    // Step 4E base times (multiband ONLY — the gated full-band path ignores
+    // them, so zero-node output stays bit-identical). Per-band actual times
+    // scale by the band's timing scale: holdMs_b = holdMs * scale_b (and
+    // likewise for sustainDelayMs). Relax mode scales NEITHER. The
+    // developer test hook setHoldDelayMs() zeroes them for the 4D-identity
+    // regression; the plugin never calls it.
+    float holdMs = 5.0f;          // attack peak-hold freeze after each new peak
+    float sustainDelayMs = 20.0f; // sustain-term 0->1 ramp after each new peak
+    // Step 4E Relax (per-band, dormant bool): release-only scaling. Release
+    // times (fast/ref/slow release + attack-decay) multiply by
+    // relaxReleaseFactor; attack times, hold and sustain-delay do not. The
+    // contrast exponent divisor moves from normalExponentDiv to
+    // relaxExponentDiv (softer gain per contrast, ~40% less max gain).
+    // 2x release lands at ~100-200 ms (loudness integration zone), reducing
+    // perceived distortion while preserving attack punch.
+    float relaxReleaseFactor = 2.0f;
+    float normalExponentDiv = 6.0f;  // the existing law, named for the 4E branch
+    float relaxExponentDiv = 10.0f;
     // Guards log(0), ratios and denormals.
     float epsilon = 1e-12f;
 };
@@ -117,6 +135,12 @@ struct BandControls {
     // the gated full-band path ignores them (bit-identical by construction).
     bool  mute = false;
     bool  solo = false;
+    // Step 4E: dormant Relax toggle (persisted APVTS, UI-invisible).
+    // Release-only 2x timing + softer exponent (divisor 10 vs 6) for this
+    // band; hold/sustain-delay unaffected. Multiband branch only — the
+    // gated full-band path ignores it (bit-identical by construction).
+    // Toggled click-free via a ~10 ms divisor ramp (relaxAmt_).
+    bool  relax = false;
 };
 
 /// Per-band audibility weights for the multiband sum (Step 4D). Pure
@@ -206,6 +230,12 @@ public:
     /// Mirrors the persisted lookahead toggle (plugin calls in prepare and on
     /// toggle so reported latency and the align crossfade start correctly).
     void setLookaheadEnabled(bool on) noexcept;
+    /// Test/dev hook (Step 4E): override the hold/sustain-delay base times
+    /// in ms. The plugin never calls this (hold/delay are not parameters).
+    /// (0, 0) reproduces the 4D trajectory exactly (regression anchor);
+    /// negative values leave that field at its configured default.
+    /// Takes effect on the next processed block (samples derived per block).
+    void setHoldDelayMs(float holdMs, float susDelayMs) noexcept;
 
 private:
     struct Channel {
@@ -219,6 +249,12 @@ private:
         float slowPower = 0.0f;      // longer-term sustain context (per channel)
         float dynGainDb = 0.0f;      // smoothed dynamic gain (dB, 0 = unity)
         float attackHoldDb = 0.0f;   // peak-held attack target, fixed decay
+        // Step 4E counter binding slots. The full-band path always passes
+        // holdSamples = susDelaySamples = 0, so the shared core never reads
+        // or writes these (zeroed in prepare, otherwise untouched) — they
+        // exist only so the reference parameters have something to bind to.
+        int holdLeft4e = 0;
+        int susSince4e = 0;
         // Path-alignment crossfade (per channel like every other smoother:
         // a shared sample-stepped smoother would advance once per channel
         // per sample, so channels would hear different blends mid-toggle).
@@ -283,6 +319,12 @@ private:
         float holdDb = 0.0f;    // peak-held attack target (per-band decay)
         float dynGainDb = 0.0f; // smoothed dynamic gain (global smoother)
         float gainLin = 1.0f;   // current linear gain (both channels)
+        // Step 4E per-band counters (the only new state this step adds):
+        // holdLeft freezes the peak hold (samples remaining); susSincePeak
+        // counts samples since the last new peak for the sustain-delay ramp.
+        // Both bounded (holdLeft <= holdSamples, susSincePeak <= susDelay).
+        int holdLeft = 0;
+        int susSincePeak = 0;
     };
     std::array<BandDet, kMaxBands> bandDet_{};
     // Frozen per-band gains at the last crossover blend restart: the P bank
@@ -297,6 +339,13 @@ private:
     // Stepped per sample in the band loop; slot-indexed like frozen gains
     // (same weight feeds both blend banks). Untouched at zero nodes.
     std::array<Smoother, kMaxBands> soloW_;
+    // Step 4E Relax divisor ramps (one per slot, ~10 ms): 0 = normal
+    // (divisor exactly 6), 1 = relaxed (divisor exactly 10). Ramps the
+    // exponent step click-free on mid-block toggles; release-time changes
+    // need no ramp (envelope state is continuous, only the rate bends).
+    // Stepped per sample in the band loop like soloW_. Untouched at zero
+    // nodes (settled 0.0 => divisor math is bit-identical to the /6 law).
+    std::array<Smoother, kMaxBands> relaxAmt_;
     // Per-sample scratch (prepare-sized by channel count; reused, never
     // allocated in process): dry, aligned dry, sidechain bands (nch x 6).
     std::vector<float> mbDry_, mbAlign_, mbSide_;
@@ -308,6 +357,14 @@ private:
     // effS / target feed the caller's metering. gainActive=false takes the
     // settled-neutral fast path (envelopes still track for instant
     // re-engagement; gain math is identically unity and skipped).
+    // Step 4E tail parameters (multiband only — the full-band path passes
+    // holdSamples = susDelaySamples = 0, which selects the legacy op order
+    // exactly: immediate decay, sustain gate x1.0): holdSamples freezes
+    // each new attack peak for that many samples (holdLeft counts down);
+    // susDelaySamples ramps the sustain term 0->1 over that many samples
+    // after each new peak (susSincePeak counts up, clamped). The sustain
+    // counter also resets on re-engagement (see the !gainActive branch),
+    // so automation engages swell-free.
     static float detectorCore(const DetectorConfig& dc, float power,
                               float atkExp, float susExp,
                               const BandCoeffs& ke,
@@ -316,7 +373,9 @@ private:
                               float& hold, float& dyn,
                               float& effA, float& effS, float& target,
                               float& maxTargetDb, float& maxSlewDb,
-                              bool gainActive) noexcept;
+                              bool gainActive,
+                              int holdSamples, int& holdLeft,
+                              int susDelaySamples, int& susSincePeak) noexcept;
     void resetBandDets() noexcept; // all linked states to neutral (unity)
     void seedBandsFromFullBand(int chCount) noexcept; // 0->N continuity
     void seedFullBandFromBand0(int chCount) noexcept; // N->0 continuity

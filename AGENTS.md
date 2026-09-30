@@ -21,9 +21,9 @@
 ## 3. Parameters — single source of truth
 
 - All automatable params via `AudioProcessorValueTreeState`.
-- IDs: stable `snake_case`, versioned `kSchemaVersion` (now 3). M1 covers `band_0_attack`,
+- IDs: stable `snake_case`, versioned `kSchemaVersion` (now 4). M1 covers `band_0_attack`,
   `band_0_sustain`, `band_0_enabled`, `mix`, `output`, `bypass`. Dormant multiband slots reuse
-  `band_1..5_*` + `xover_0..4_enabled/hz` + `band_0..5_mute/solo` (4D). Never rename.
+  `band_1..5_*` + `xover_0..4_enabled/hz` + `band_0..5_mute/solo` (4D) + `band_0..5_relax` (4E). Never rename.
 - GUI reflects APVTS; no parallel state. Double-click `Attack/Sustain` → `0 dB` + `band_0_enabled=false` (meter frozen).
 - State save/restore must version-gate; reject unknown/future schemas.
 

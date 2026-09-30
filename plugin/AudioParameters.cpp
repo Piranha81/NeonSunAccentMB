@@ -11,15 +11,26 @@ using namespace juce;
 
 namespace {
 
-// dB range: center (0) + bipolar extent. 0 dB neutral.
-juce::AudioParameterFloat* gainParam(const String& id, const String& name,
-                                     float floor, float ceiling) {
-    return new juce::AudioParameterFloat(
-        id, name, juce::NormalisableRange<float>(floor, ceiling, 0.01f),
-        dsp::dbToLinear(0.0f) /* normalized center peaks at 0 dB */,
-        juce::AudioParameterFloatAttributes{}.withStringFromValueFunction(
-            [](float v, int) { return juce::String(v, 2) + " dB"; }) //
-            .withValueFromStringFunction([](const String& s) { return s.getFloatValue(); }));
+// Step 4F: exponent-percent display for attack/sustain (DISPLAY ONLY —
+// ranges, values, mappings, automation, state chunks all unchanged).
+// The gain law divides the parameter by the standard exponent divisor
+// (target = param/divisor * contrast), so the number is an exponent, not
+// a dB ceiling. Percent restores TC-compatible reading: 100 % = exponent
+// 1.0. Always uses the STANDARD divisor (Relax mode divides by 10
+// internally — a separate DSP mode; labels reflect standard mode, see
+// the handoff doc). Signed integer percent + "%" suffix: 0 -> "0 %",
+// +1.3 -> "+22 %", -6 -> "-100 %". The sign follows the rounded integer
+// (no "-0 %" ever). Single helper shared by all 12 parameters.
+juce::String exponentPercentText(float v, int /*maxLen*/) {
+    constexpr double kDiv = (double)dsp::DetectorConfig{}.normalExponentDiv;
+    const int pct = (int)std::lround((double)v / kDiv * 100.0);
+    return (pct > 0 ? juce::String("+") : juce::String()) + juce::String(pct)
+           + " %";
+}
+float exponentPercentValue(const juce::String& s) {
+    constexpr double kDiv = (double)dsp::DetectorConfig{}.normalExponentDiv;
+    // getFloatValue parses the leading number ("+20 %" -> 20.0).
+    return (float)(s.getFloatValue() / 100.0 * kDiv);
 }
 
 } // namespace
@@ -39,15 +50,17 @@ juce::AudioProcessorValueTreeState::ParameterLayout createLayout() {
         const auto dormFloat = [dormant](juce::AudioParameterFloatAttributes a) {
             return dormant ? a.withAutomatable(false) : a;
         };
+        // Step 4F: percent display (label + text functions only; range,
+        // default, mapping, automation, state all byte-identical).
         layout.add(std::make_unique<juce::AudioParameterFloat>(
             ids::bandAttack(b), "Band " + juce::String(b + 1) + " Attack",
             juce::NormalisableRange<float>(dsp::kAttackDbFloor,
                                            dsp::kAttackDbCeil, 0.01f),
             0.0f,
             dormFloat(juce::AudioParameterFloatAttributes{}
-                .withStringFromValueFunction(
-                    [](float v, int) { return juce::String(v, 2) + " dB"; })
-                .withValueFromStringFunction([](const String& s) { return s.getFloatValue(); }))));
+                .withLabel("%")
+                .withStringFromValueFunction(exponentPercentText)
+                .withValueFromStringFunction(exponentPercentValue))));
 
         layout.add(std::make_unique<juce::AudioParameterFloat>(
             ids::bandSustain(b), "Band " + juce::String(b + 1) + " Sustain",
@@ -55,9 +68,9 @@ juce::AudioProcessorValueTreeState::ParameterLayout createLayout() {
                                            dsp::kSustainDbCeil, 0.01f),
             0.0f,
             dormFloat(juce::AudioParameterFloatAttributes{}
-                .withStringFromValueFunction(
-                    [](float v, int) { return juce::String(v, 2) + " dB"; })
-                .withValueFromStringFunction([](const String& s) { return s.getFloatValue(); }))));
+                .withLabel("%")
+                .withStringFromValueFunction(exponentPercentText)
+                .withValueFromStringFunction(exponentPercentValue))));
 
         // Double-click reset flag: when false the band is neutral & meter frozen.
         if (dormant) {
@@ -82,6 +95,13 @@ juce::AudioProcessorValueTreeState::ParameterLayout createLayout() {
                 false,
                 juce::AudioParameterBoolAttributes{}.withAutomatable(false)));
         }
+        // Step 4E dormant Relax toggle (all six slots, band 0 included):
+        // same dormant convention. Default false keeps the 4D trajectory
+        // (divisor exactly 6, unscaled releases).
+        layout.add(std::make_unique<juce::AudioParameterBool>(
+            ids::bandRelax(b), "Band " + juce::String(b + 1) + " Relax",
+            false,
+            juce::AudioParameterBoolAttributes{}.withAutomatable(false)));
     }
 
     // Crossover nodes (Step 4A, dormant layer): enabled = persisted setting,

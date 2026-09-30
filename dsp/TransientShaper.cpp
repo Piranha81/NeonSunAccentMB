@@ -42,7 +42,10 @@ float TransientShaper::detectorCore(const DetectorConfig& dc, float power,
                                     float& effA, float& effS, float& target,
                                     float& maxTargetDb,
                                     float& maxSlewDb,
-                                    bool gainActive) noexcept {
+                                    bool gainActive,
+                                    int holdSamples, int& holdLeft,
+                                    int susDelaySamples,
+                                    int& susSincePeak) noexcept {
     const float eps = dc.epsilon;
     fast += (power > fast ? ke.fastAtt : ke.fastRel) * (power - fast);
     ref  += (power > ref  ? ke.refAtt  : ke.refRel)  * (power - ref);
@@ -54,6 +57,11 @@ float TransientShaper::detectorCore(const DetectorConfig& dc, float power,
         // Settled-neutral: hold/dyn are exactly 0, exponents are 0, so the
         // block below would compute target 0, gain 1, no meter scoring.
         // Skipped identically (envelopes above still track the signal).
+        // Step 4E: re-arm the sustain-delay counter (gated: the full-band
+        // path passes susDelaySamples = 0 and never touches it), so the
+        // next engagement swells in over the delay instead of thumping.
+        if (susDelaySamples > 0)
+            susSincePeak = 0;
         effA = effS = target = 0.0f;
         return 1.0f;
     }
@@ -76,18 +84,53 @@ float TransientShaper::detectorCore(const DetectorConfig& dc, float power,
     // (valley for cuts) so Attack−6 keeps working; the literal
     // max() alone would pin cuts at 0 dB.
     const float atkRaw = atkExp * effA;
+    // Step 4E hold: each new peak re-triggers the freeze (holdLeft =
+    // holdSamples); while frozen the peak is held flat, then the legacy
+    // exponential close resumes. holdSamples = 0 selects the legacy
+    // max/min line exactly (same operands, same order — bit-identical).
     if (atkRaw >= 0.0f) {
         if (hold < 0.0f)
             hold = 0.0f;
-        hold = std::max(atkRaw, hold * ke.decay);
+        const float decayed = hold * ke.decay;
+        if (holdSamples > 0 && atkRaw > hold) {
+            hold = atkRaw;
+            holdLeft = holdSamples;
+            if (susDelaySamples > 0)
+                susSincePeak = 0; // sustain ramp restarts at each new peak
+        } else if (holdSamples > 0 && holdLeft > 0) {
+            --holdLeft; // frozen at the peak: no decay this sample
+        } else {
+            hold = std::max(atkRaw, decayed);
+        }
     } else {
         if (hold > 0.0f)
             hold = 0.0f;
-        hold = std::min(atkRaw, hold * ke.decay);
+        const float decayed = hold * ke.decay;
+        if (holdSamples > 0 && atkRaw < hold) {
+            hold = atkRaw;
+            holdLeft = holdSamples;
+            if (susDelaySamples > 0)
+                susSincePeak = 0;
+        } else if (holdSamples > 0 && holdLeft > 0) {
+            --holdLeft;
+        } else {
+            hold = std::min(atkRaw, decayed);
+        }
     }
     hold = flushDenormal(hold);
 
-    target = hold + susExp * effS;
+    // Step 4E sustain-onset delay: the sustain term swells 0->1 linearly
+    // over susDelaySamples after each new peak (susSincePeak counts up,
+    // clamped at the delay). susDelaySamples = 0 multiplies by exactly
+    // 1.0f (IEEE identity — bit-identical to the legacy line).
+    float susGate = 1.0f;
+    if (susDelaySamples > 0) {
+        if (susSincePeak < susDelaySamples) {
+            susGate = (float)susSincePeak / (float)susDelaySamples;
+            ++susSincePeak;
+        }
+    }
+    target = hold + susExp * effS * susGate;
 
     // Soft silence suppression (multiplicative only): full target
     // above −70 dBFS envelope power, fading to exactly 0 at −90.
@@ -140,6 +183,7 @@ void TransientShaper::seedBandsFromFullBand(int chCount) noexcept {
     for (auto& b : bandDet_) {
         b.fastPower = f * inv; b.refPower = r * inv; b.slowPower = s * inv;
         b.holdDb = h * inv; b.dynGainDb = g * inv; b.gainLin = gl;
+        b.holdLeft = 0; b.susSincePeak = 0; // fresh tracking (deterministic)
     }
 }
 
@@ -223,6 +267,13 @@ void TransientShaper::prepare(float sampleRate, int maxBlockSize,
         w.prepare(sampleRate, dc.xoverFadeMs);
         w.reset(1.0f);
     }
+    // Step 4E Relax divisor ramps: neutral at 0.0 (divisor exactly 6);
+    // per-block targets steer from here, so preset-loaded relax states
+    // fade in click-free (~10 ms).
+    for (auto& r : relaxAmt_) {
+        r.prepare(sampleRate, dc.xoverFadeMs);
+        r.reset(0.0f);
+    }
 
     channels_.clear();
     channels_.resize(numChannels_);
@@ -246,6 +297,8 @@ void TransientShaper::prepare(float sampleRate, int maxBlockSize,
         ch.slowPower = 0.0f;
         ch.dynGainDb = 0.0f;
         ch.attackHoldDb = 0.0f;
+        ch.holdLeft4e = 0;
+        ch.susSince4e = 0;
         ch.delayBuf_.assign((std::size_t)delayCap, 0.0f);
         ch.delayPos = 0;
     }
@@ -257,6 +310,13 @@ void TransientShaper::setLookaheadEnabled(bool on) noexcept {
         ch.alignMix.reset(on ? 1.0f : 0.0f);
 }
 
+void TransientShaper::setHoldDelayMs(float holdMs, float susDelayMs) noexcept {
+    if (holdMs >= 0.0f)
+        detectorCfg_.holdMs = holdMs;
+    if (susDelayMs >= 0.0f)
+        detectorCfg_.sustainDelayMs = susDelayMs;
+}
+
 void TransientShaper::reset() noexcept {
     xover_.reset();
     scXover_.reset();
@@ -266,6 +326,8 @@ void TransientShaper::reset() noexcept {
     wasXover_ = false;
     for (auto& w : soloW_)
         w.reset(1.0f); // neutral; per-block targets steer from here
+    for (auto& r : relaxAmt_)
+        r.reset(0.0f); // normal divisor; per-block targets steer from here
     for (auto& ch : channels_) {
         ch.attackGain.reset(1.0f);
         ch.sustainGain.reset(1.0f);
@@ -374,8 +436,14 @@ void TransientShaper::process(const float* const* in, float* const* out,
 
     // Step 4C per-band parameters (sounding slots only). Gated behind
     // useXover so the zero-node path pays nothing here.
-    float atkExpB[kMaxBands]{}, susExpB[kMaxBands]{};
+    // Step 4E: raw dB ride per block (the exponent divisor ramps per sample
+    // for click-free relax toggles); hold/sustain-delay sample counts derive
+    // from the band timing scale; relaxed bands copy the table row with 2x
+    // release times (attack times untouched).
+    float atkDbB[kMaxBands]{}, susDbB[kMaxBands]{};
     float atkLinB[kMaxBands]{}, susLinB[kMaxBands]{};
+    int holdSmpsB[kMaxBands]{}, susSmpsB[kMaxBands]{};
+    BandCoeffs keUse[kMaxBands]{};
     bool shapedB[kMaxBands]{};
     bool bandMeter = false;
     const BandCoeffs* const bandKe = bandTable_[mBands];
@@ -388,14 +456,43 @@ void TransientShaper::process(const float* const* in, float* const* out,
             const auto& bc = c.bands[(std::size_t)b];
             const float at = bc.disabled ? 0.0f : bc.attackDb;
             const float su = bc.disabled ? 0.0f : bc.sustainDb;
-            atkExpB[b] = at / 6.0f;
-            susExpB[b] = su / 6.0f;
+            atkDbB[b] = at;
+            susDbB[b] = su;
             atkLinB[b] = dbToLinear(at);
             susLinB[b] = dbToLinear(su);
             shapedB[b] = !fullyBypassed && !bc.disabled
                          && (bc.attackDb != 0.0f || bc.sustainDb != 0.0f);
             if (shapedB[b])
                 bandMeter = true;
+            // Step 4E per-band sample counts (a handful of flops per block;
+            // no pow/div/sqrt near the loop beyond this derivation).
+            const float sc = bandTimeScale(mBands, b);
+            holdSmpsB[b] = (int)std::lround(
+                (double)dc.holdMs * (double)sc * (double)sampleRate_ * 0.001);
+            susSmpsB[b] = (int)std::lround((double)dc.sustainDelayMs
+                * (double)sc * (double)sampleRate_ * 0.001);
+            // Step 4E Relax: release-only 2x (attack rows untouched).
+            keUse[b] = bandKe[b];
+            if (bc.relax && !fullyBypassed && !bc.disabled) {
+                const float rx = dc.relaxReleaseFactor;
+                keUse[b].fastRel = onePoleCoeff(sampleRate_,
+                    dc.fastReleaseMs * rx * sc * 0.001f);
+                keUse[b].refRel = onePoleCoeff(sampleRate_,
+                    dc.referenceReleaseMs * rx * sc * 0.001f);
+                keUse[b].slowRel = onePoleCoeff(sampleRate_,
+                    dc.slowReleaseMs * rx * sc * 0.001f);
+                keUse[b].decay = std::exp(-1.0f
+                    / ((bandDecayMs(dc.attackDecayMs * rx, sc) * 0.001f)
+                       * sampleRate_));
+            }
+        }
+        // Step 4E Relax divisor targets (all six slots, like soloW_: never
+        // read for non-sounding slots; ramping resumes coherently if they
+        // sound again). Bypassed/disabled bands hold the normal divisor.
+        for (int b = 0; b < kMaxBands; ++b) {
+            const bool rx = useXover && b < mBands && c.bands[(std::size_t)b].relax
+                            && !fullyBypassed && !c.bands[(std::size_t)b].disabled;
+            relaxAmt_[(std::size_t)b].setTarget(rx ? 1.0f : 0.0f);
         }
         // Step 4D solo/mute targets (pure routing logic, unit-tested).
         // Gated with everything else multiband: the full-band path never
@@ -460,7 +557,10 @@ void TransientShaper::process(const float* const* in, float* const* out,
                     ch.fastPower, ch.referencePower, ch.slowPower,
                     ch.attackHoldDb, ch.dynGainDb,
                     effA, effS, target, maxTargetDb, maxSlewDb,
-                    true); // full-band always runs the complete core
+                    true, // full-band always runs the complete core
+                    // Step 4E neutral zeros: legacy decay + sustain x1.0
+                    // (identical ops — the zero-node golden hashes prove it).
+                    0, ch.holdLeft4e, 0, ch.susSince4e);
 
                 // Path alignment: the same gain hits the delayed sample and
                 // the direct sample; the align crossfade blends the two
@@ -568,31 +668,41 @@ void TransientShaper::process(const float* const* in, float* const* out,
                 }
                 BandDet& bd = bandDet_[(std::size_t)b];
                 float effA = 0.0f, effS = 0.0f, target = 0.0f;
+                // Step 4E Relax divisor ramp (~10 ms, click-free toggles):
+                // settled 0.0 reproduces exactly 6.0, so unrelaxed bands run
+                // the legacy /6 law bit-identically (same division operands).
+                const float rMix =
+                    flushDenormal(relaxAmt_[(std::size_t)b].next());
+                const float rDiv = dc.normalExponentDiv
+                    + (dc.relaxExponentDiv - dc.normalExponentDiv) * rMix;
+                const float aX = atkDbB[b] / rDiv;
+                const float sX = susDbB[b] / rDiv;
                 // Settled-neutral bands skip the gain math (envelopes still
                 // track, so automation re-engages from live state). Active
                 // while shaped or while hold/dyn are still relaxing.
                 const bool active = shapedB[b] || bd.dynGainDb != 0.0f
                                     || bd.holdDb != 0.0f;
                 bd.gainLin = detectorCore(
-                    dc, pwr, atkExpB[b], susExpB[b], bandKe[b],
+                    dc, pwr, aX, sX, keUse[b],
                     gainAttC_, gainRelC_,
                     bd.fastPower, bd.refPower, bd.slowPower,
                     bd.holdDb, bd.dynGainDb,
-                    effA, effS, target, maxTargetDb, maxSlewDb, active);
+                    effA, effS, target, maxTargetDb, maxSlewDb, active,
+                    holdSmpsB[b], bd.holdLeft, susSmpsB[b], bd.susSincePeak);
                 // Step 4D per-band meter: peak |smoothed applied gain|.
                 bandDb[b] = std::max(bandDb[b], std::fabs(bd.dynGainDb));
                 // Metering: same per-term scoring as full-band; absVal is
                 // the linked peak amplitude (observation only).
                 const float absVal = std::sqrt(pwr);
                 if (bandMeter && absVal >= kMeterSilenceLin) {
-                    const float atkTerm = std::clamp(atkExpB[b] * effA,
+                    const float atkTerm = std::clamp(aX * effA,
                                                      dc.gainMinDb, dc.gainMaxDb);
                     const float atkScore = absVal * std::fabs(atkTerm);
                     if (effA > 0.0f && atkScore > bestAtkScore) {
                         bestAtkScore = atkScore;
                         atkAtBest = atkTerm;
                     }
-                    const float susTerm = std::clamp(susExpB[b] * effS,
+                    const float susTerm = std::clamp(sX * effS,
                                                      dc.gainMinDb, dc.gainMaxDb);
                     const float susScore = absVal * std::fabs(susTerm);
                     if (effS > 0.0f && susScore > bestSusScore) {

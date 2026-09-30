@@ -39,7 +39,7 @@ CI uses `base-ninja` (`Ninja Multi-Config`).
 | `output` | −24…+12 dB | 0 dB |
 | `bypass` | bool | false |
 
-Future bands reuse `band_1..5_*` (+ dormant `xover_0..4_enabled/hz` + `band_0..5_mute/solo`, 4D). State save/restore is version-gated (`schema_version=3`).
+Future bands reuse `band_1..5_*` (+ dormant `xover_0..4_enabled/hz` + `band_0..5_mute/solo`, 4D + `band_0..5_relax`, 4E). State save/restore is version-gated (`schema_version=4`).
 
 ## M1 behaviour
 

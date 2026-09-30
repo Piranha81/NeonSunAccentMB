@@ -475,6 +475,60 @@ TEST_CASE("4d: per-band meters publish through SharedState", "[proc][4d]") {
     }
 }
 
+TEST_CASE("4e: relax toggle shapes its band end-to-end", "[proc][4e]") {
+    // End-to-end: real processor, nodes {150,2500}, band_0 +12 with relax
+    // on/off on a delayed onset (50 ms silence settles the ~10 ms divisor
+    // fade-in first, so the onset sees the steady-state divisor).
+    // Relaxed onset peak ~= 60% of plain (divisor 10 vs 6).
+    for (double sr : { 44100.0, 48000.0, 96000.0 }) {
+        const int n = (int)(sr * 0.25); // 50 ms silence + 200 ms onset
+        const int on = (int)(sr * 0.05);
+        auto runWith = [&](bool relax) {
+            accent::AudioProcessor proc;
+            REQUIRE(accent::params::insertCrossoverNode(proc.apvts, 150.0f));
+            REQUIRE(accent::params::insertCrossoverNode(proc.apvts, 2500.0f));
+            accent::params::detail::setBandTriplet(
+                proc.apvts, 0, 12.0f, 0.0f, true, false, false, relax);
+            proc.prepareToPlay(sr, 512);
+            juce::AudioBuffer<float> buf(2, n);
+            for (int i = 0; i < n; ++i) {
+                float s = 0.0f;
+                if (i >= on) {
+                    const float t = (float)(i - on) / (float)sr;
+                    s = 0.9f * std::exp(-t / 0.08f)
+                        * std::sin(2.0f * 3.14159265f * 110.0f
+                                   * (float)i / (float)sr);
+                }
+                buf.setSample(0, i, s);
+                buf.setSample(1, i, s);
+            }
+            runProc(proc, buf);
+            std::vector<float> out(n);
+            for (int i = 0; i < n; ++i) {
+                REQUIRE(std::isfinite(buf.getSample(0, i)));
+                out[(std::size_t)i] = buf.getSample(0, i);
+            }
+            proc.releaseResources();
+            double peak = 0.0;
+            const int a = on, b = std::min(n, on + (int)(sr * 0.03));
+            for (int i = a; i < b; ++i)
+                peak = std::max(peak, (double)std::fabs(out[(std::size_t)i]));
+            return peak;
+        };
+        const double plain = runWith(false);
+        const double relaxed = runWith(true);
+        const double ratio = (plain > 0.0) ? relaxed / plain : 0.0;
+        std::printf("4e-proc-relax sr=%05.0f | onset peak %.4f -> %.4f (ratio %.3f)\n",
+                    sr, plain, relaxed, ratio);
+        REQUIRE(plain > 0.0);
+        // Output-peak ratio dilutes the exact 0.600 gain ratio (the two
+        // trajectories peak on different carrier samples); direction +
+        // zone is the wiring proof (measured ~0.71 at 44.1 kHz).
+        REQUIRE(ratio >= 0.45);
+        REQUIRE(ratio <= 0.8);
+    }
+}
+
 TEST_CASE("4a: node state survives real save/load", "[proc][4a]") {
     accent::AudioProcessor src;
     REQUIRE(accent::params::insertCrossoverNode(src.apvts, 150.0f));

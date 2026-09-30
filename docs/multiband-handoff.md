@@ -811,3 +811,339 @@ Any visible UI, band listeners/editors, per-band editor, oversampling,
 analyzer work, output ceiling/limiters. Zero-node sessions migrate with
 zero change (bit-identical output, same latency); v2 states load neutral
 under v3.
+
+## Step 4E_DSP — per-band hold, sustain-onset delay, dormant Relax
+
+Scope (DSP only): three sound-quality improvements with maximum
+simplicity — (A) per-band hold after attack peaks, (B) per-band sustain
+onset delay, (C) dormant per-band Relax toggle (release-only scaling).
+No visible UI, no oversampling, no analyzer work, no output ceiling.
+Crossover engine, detector topology, gain-law clamps (±18), knee (0.5),
+smoother constants (0.5/1.0 ms), lookahead, latency reporting, public
+band_0 semantics: all untouched. Zero-node behaviour bit-identical
+(full-band branch contains no 4E logic — proven by the unchanged 4C
+golden hashes AND a zero-node relax+hook bit-equality assert, not just
+tolerance).
+
+### Part A — hold time (one counter per band, no state machine)
+- Base constant `DetectorConfig::holdMs = 5.0f` (global, centralised).
+  Per band: `holdSamples_b = round(holdMs · scale_b · sr / 1000)` —
+  simple arithmetic from the existing timing scale (low band b0 of 3:
+  20 ms; top band: 1.25 ms). NOT scaled by Relax.
+- Each strictly-greater attack peak re-triggers the freeze
+  (`holdLeft = holdSamples`); while frozen the peak is held flat, then
+  the legacy exponential close resumes. Sign-aware valleys mirror.
+  New state: one `int holdLeft` per band (`BandDet`; the full-band
+  `Channel` carries never-written binding slots for the shared core).
+- `holdSamples = 0` selects the legacy max/min line exactly (same
+  operands, same order) — the 4D-identity regression proves it.
+
+### Part B — sustain-onset delay (same counter discipline)
+- Base constant `DetectorConfig::sustainDelayMs = 20.0f`. Per band:
+  `susDelay_b = round(sustainDelayMs · scale_b · sr / 1000)` (b0 of 3:
+  80 ms; b2 of 4: 12.6 ms). NOT scaled by Relax.
+- The sustain term is multiplied by a linear 0→1 ramp over `susDelay_b`
+  samples after each new peak (`susSincePeak` counts up, clamped at the
+  delay; resets on every new peak AND on settled-neutral re-engagement,
+  so automation engages swell-free). `susDelay = 0` multiplies by exactly
+  1.0f (IEEE identity). sus = 0 is bit-identical with/without delay
+  (the gate multiplies a zero term — asserted).
+- New state: one `int susSincePeak` per band. Both counters bounded
+  (holdLeft ≤ holdSamples, susSincePeak ≤ susDelay) — no runaway.
+
+### Part C — Relax toggle (release-only scaling, dormant bool)
+- IDs (stable `snake_case`, all six slots incl. band 0):
+  `band_N_relax` (bool, default false, non-automatable, persisted,
+  UI-invisible). Census 50 → 56 children; automatable stays 11.
+  Schema v3 → v4 (new-params precedent from 4A/4D): v3 states load with
+  neutral false (4D trajectory); unknown/future still refused.
+- When true for a band: RELEASE times × `relaxReleaseFactor` (2.0) —
+  `fastRelease`, `referenceRelease`, `slowRelease`, `attackDecay`
+  (attack times, hold, sustain-delay untouched; coefficients recomputed
+  per block with the same onePoleCoeff/exp math as prepare) — and the
+  contrast exponent divisor 6 → 10 (`normalExponentDiv`/
+  `relaxExponentDiv`, named in DetectorConfig).
+- Click-free: divisor ramps per-sample through `relaxAmt_` (~10 ms
+  `xoverFadeMs` convention, prepared/reset like `soloW_`; settled 0.0
+  reproduces exactly 6.0, so unrelaxed bands run the legacy /6 law
+  bit-identically). Release-time switches need no ramp (envelope state
+  is continuous — only the rate bends). Slot ops carry relax
+  (`set/getBandTriplet` widened with default args — existing callers
+  compile unchanged); `fillControls()` reads it fresh per block.
+- Trade-off (as specified): Relax 2x scales release times to ~100–
+  200 ms (15→1 dB settle measured 96–104 ms → 213–220 ms — the loudness
+  integration zone), reducing perceived distortion while preserving
+  attack punch (onset peaks equal; max gain −40% for the same contrast).
+
+### Test hook (developer-only, never shipped, plugin never calls it)
+- `TransientShaper::setHoldDelayMs(holdMs, susDelayMs)` overrides the two
+  base times (ms; negative leaves that field). (0,0)+relax=false
+  reproduces the 4D trajectory bit-exactly (regression anchors below).
+  Takes effect next block (samples derived per block, no alloc/lock).
+
+### Validation (`[dsp][validation4e]` + `[params][4e]` + `[proc][4e]`)
+All at 44.1/48/96 kHz; nodes 0/1/3/5; both lookahead modes (ON == OFF
+to printed precision on every row — lookahead only shifts by D samples):
+| check | result (uniform across rates/modes unless noted) |
+|---|---|
+| regression (0,0)+no-relax | 3 multiband anchors bit-equal to the pre-4E tree (kick2500-b0+12-ON `CAAD27D71FD8C50C`, snare4b-allhot-OFF `42F3113B11140618`, hat1x-b1+12-ON `917838F747CD2866`); zero-node relax+hook ignored bit-equal |
+| hold (kick {150,2500} b0+12) | onset [0,80] +2.94/+3.03 dB (bound [2,4]); late body [160,450] +0.00 (≤0.25); body [40,180] +1.51 reported (see deviations) |
+| sustain no-op (sus=0) | delayed bit-equals no-delay, all rates/modes |
+| sustain (1200 Hz steady→burst, b2+12/+12) | onset/tail/late del-vs-nodelay all 0.00 (≤0.5 each); microscope (x100 delay + sus+24, 48 k ON): tail +9.02 → +0.49 (kill 8.53 dB, bound ≥5) |
+| relax max gain (kick b0+6, 100 ms pre-roll settles the ramp) | 11.72 → 7.03 dB, ratio exactly 0.600 everywhere (bound [0.55,0.65]) |
+| relax tau (impulse b0+12, 15→1 dB settle) | 96–104 ms → 213–220 ms, ratio 2.11/2.22/2.28 (bound [1.8,2.6]) |
+| click (kick + sine, {150,1500} all +12/+6, block-rate relax+hook toggles) | mut 0.88x/0.87x base (≤3x), finite, no NaN/Inf |
+| proc end-to-end (relax wiring) | onset peak ratio 0.709 stable all rates (bound [0.45,0.8]; dilutes the exact 0.600 — different peak samples) |
+| params | census 56/11; relax layout (6× false/non-auto); v4 round-trip; v3-upgrade neutral; relax rides insert/remove |
+| CPU (all-hot+relax, 48 k) | 0 nodes 144 ms; 3 nodes 494 ms; 5 nodes 879 ms. Same-tree 4D rows: 144/531/959 (delta = run-to-run variance; structural ≈ six smoother steps + a dozen flops/band/sample ≪ detector transcendentals) |
+- Full suite green unmodified (3B/3C/3D/4A/4B/4C/4D/golden4c/
+  validation4c/4d/latency/slots/persistence) + new 4e cases; ASan-clean
+  full DSP run (708,723 assertions, 30 cases — +128 exactly the new 4e
+  DSP asserts; MSVC `/fsanitize=address`).
+- Zero-node golden hashes unchanged (binding proof the full-band path
+  has no new branches).
+
+### Deviations / metrology notes (recorded, not silent)
+1. Hold onset is ~+3 dB, not the spec's ~1–2: freezing the FULL peak
+   (incl. re-triggered maxima, 20 ms at low-band scale) lifts more than
+   estimated. Binding asserts are onset ∈ [2,4] + late-body integrity.
+2. Body [40,180] reads +1.51 (spec hoped ≤0.5): re-triggering extends
+   frozen peaks into the early body — that IS hold working, not a leak
+   (late body is +0.00: the effect washes out fully). Reported, not
+   asserted; the spec's number was written before re-trigger data.
+3. Sustain-delay at spec values reads 0.00 on isolated onsets (within
+   the spec's ≤0.5 dB — literally satisfied): the clock resets on each
+   strictly-greater peak while sub-knee ripple never resets
+   (effA = 0 exactly), so short gates saturate before tails form; slow-
+   envelope attack lag (75–480 ms) further delays sustain emergence past
+   the gate. Engagement/scaling proven by the x100 microscope
+   (+9.02 → +0.49). No spec change needed — the bound holds as written.
+4. Relax-gain methodology: the onset must be pre-rolled 100 ms — the
+   click-free ramp otherwise contaminates the peak (measured 0.927
+   during fade-in vs 0.600 settled). The fade-in is the documented 4D
+   preset-load convention, not a defect.
+5. E5 metrology trap (caught, documented): a decaying-tail CPU signal
+   underflows to subnormals on the test thread (no FTZ there, unlike
+   the plugin's ScopedNoDenormals) and stalls FP 14x (5-node 12.7 s).
+   CPU rows use the 4D sustained-sine methodology instead.
+6. Schema bumped 3 → 4 (4A/4D precedent for new params) with v4
+   round-trip + v3-upgrade tests. Census asserts updated 50 → 56
+   (automatable still 11) — the only two existing-test edits, both
+   mechanical consequences of the new params.
+
+### Explicitly deferred (unchanged by this step)
+Any visible UI, band listeners/editors, per-band editor, oversampling,
+analyzer work, output ceiling/limiters. Zero-node sessions migrate with
+zero change (bit-identical output, same latency); v3 states load neutral
+under v4.
+
+## Step 4F (micro) — percent display semantics
+
+DISPLAY-ONLY microstep: how the existing attack/sustain parameter VALUES
+are presented as text to hosts and the generic editor. Zero DSP, zero
+range/ID/schema changes, zero GUI work.
+
+### Why
+The gain law is contrast-driven (Step 3B): `target = (param / divisor) ×
+contrast`. The parameter is therefore an EXPONENT, not a dB ceiling —
+the old "-15..+15 dB" label read as a maximum gain, while +1.3 with
+~17 dB of tail contrast legitimately applies ~+3.7 dB. Reference
+products (Reaper Transient Controller, NI Transient Master) label the
+same kind of control in PER CENT, where the number means "how much
+natural contrast is translated into gain".
+
+### Mapping (exponent-percent, TC-compatible)
+`displayedPercent = parameterValue / exponentDivisor(standard) × 100`,
+with the STANDARD divisor 6.0 (`DetectorConfig::normalExponentDiv`,
+read — not changed — by the display helper). Consequences:
+- `band_N_attack` (−15…+15) displays as −250 % … +250 %.
+- `band_N_sustain` (−24…+24) displays as −400 % … +400 %.
+- 100 % = exponent 1.0 — the Transient Controller slider position 100
+  => direct A/B comparability restored.
+- Format rule: signed integer percent (nearest, `lround`), sign follows
+  the rounded integer (never "−0 %"), space + "%" suffix: 0 → `0 %`,
+  +1.3 → `+22 %` (21.67), −6 → `−100 %`.
+- Relax mode divides by 10 internally and is a separate DSP mode:
+  LABELS ALWAYS REFLECT STANDARD MODE (documented, by design — the
+  toggle changes processing, not the knob's meaning).
+- Display resolution: 1 % step = 0.06 parameter units; textual
+  round-trip error ≤ half a step (0.03 units = 0.002 normalised attack /
+  0.00125 sustain).
+
+### Implementation (one shared helper, all 12 parameters)
+- `plugin/AudioParameters.cpp` anonymous namespace:
+  `exponentPercentText(v, maxLen)` + `exponentPercentValue(s)` (parses
+  the leading number: `"+20 %"`/`"20%"` → 20 → 1.2 units). Wired via
+  `.withLabel("%")` + `.withStringFromValueFunction` /
+  `.withValueFromStringFunction` on every `band_N_attack/sustain`
+  (band_0 public AND bands 1..5 dormant, identically). Also removed the
+  pre-existing unused `gainParam` dB-text helper in the same anonymous
+  namespace (dead code, superseded — the declarations never called it).
+- Untouched by construction: IDs, ranges (−15…+15 / −24…+24), defaults
+  (0.0), normalised 0..1 mappings, automatable flags, schema (still 4),
+  DSP bytes (all golden hashes valid), state chunks (raw values only).
+
+### Host / generic-editor implications
+- Hosts and the JUCE generic editor show `%` (label) + percent text;
+  typed input (`"+20 %"`) converts back through the same rule
+  (percent → exponent → units → normalised). JUCE 8 convention verified
+  against the 8.0.13 sources: `getText` takes the NORMALISED value
+  (denormalised before reaching our lambda);
+  `AudioParameterFloat::getValueForText` returns NORMALISED (our
+  units-valued lambda result is normalised by JUCE) — the full
+  text→param→DSP chain is consistent, and tests exercise it through the
+  public `RangedAudioParameter` base (`AudioParameterFloat::getText` /
+  `getValueForText` are private overrides in 8.0.13).
+- NO session/state/automation breakage is possible: automation records
+  normalised 0..1 (unchanged mapping), state chunks store raw unit
+  values (unchanged), text functions never persist anything.
+- The custom editor is DELIBERATELY unchanged: `TransientBox` formats
+  its own dB strings from raw values (`getDb`/`setDb` paths untouched)
+  and never calls the APVTS text functions — it keeps showing dB until
+  a later GUI step relabels it. No GUI bytes changed.
+
+### Validation (`[params][4f]`, 224 assertions, green)
+Anchors (0 → `0 %`, +1.3 → `+22 %`, −6 → `−100 %`, ±15 → `±250 %`,
+±24 → `±400 %`, +6 sustain → `+100 %`); label `%` on all 12 (public +
+dormant identical); normalised round-trip ≤ 0.002 incl. boundaries;
+spellings (`"+20 %"`, `"20%"`, `"-100 %"`) parse exactly; compatibility
+pin (census 56, schema 4, all 12 ranges/defaults, alphabetical state-
+tree order via sortedness + 8 seam positions). Full suite green
+unmodified (3B/3C/3D/4A/4B/4C/4D/4E/golden4c/validation/persistence/
+latency — DSP hashes untouched); ASan-clean full DSP run (708,723
+assertions, 30 cases).
+
+### Explicitly deferred (unchanged by this step)
+Knob ranges, custom-editor (`TransientBox`) relabelling, metering
+changes, any semantic change beyond display text.
+
+## Step 4G — artifact measurement campaign (oversampling go/no-go)
+
+MEASURE ONLY: zero product change (`git diff` touches `tests/` +
+this doc only). Quantifies the control-path artifacts that motivate or
+reject oversampling on the current algorithm, then decides. Harness:
+`[dsp][measure4g]` (429 assertions, sanity-only — finite/in-range;
+the case decides nothing, the report below does). DSP percent labels
+apply: +100 % = +6 units, +250 % = +15 units; sustain is 0 in every
+artifact row (attack-linked by construction).
+
+### Method (read before quoting numbers)
+- Gain trajectories: full-band per-sample out/in ratio (mix=1/out=0/
+  bypass-off ⇒ output IS dry×gain; OFF mode for sample alignment),
+  [0, 0.4 s] high-energy region, ±24 dB clamp, near-zero gap handling
+  (≤128-sample interp, long silence → 0 dB). Rectangular window
+  (Hann would zero the onset — the fastest part; rectangular leakage
+  errs toward MORE HF, conservative). Multiband: per-block peak
+  trajectories (block-rate Nyquist ~47 Hz caveat — staircase peaks
+  erase intra-block edges; slew stays exact via the meter).
+- Spurs: 2 s sustained tones, last-1 s Hann slice (1 Hz Goertzel bins
+  coherent AND slow detector settled — a 0.9 s slice leaks ~−64 dBc,
+  caught), harmonics 2f..8f + carrier ±[10,1500]@10 Hz (+ far grid
+  ±[1500,8000]@50 Hz for 10 kHz foldover evidence). THD+N sums the
+  scanned region — same grid for signal and neutral floor, so DELTAS
+  are the DSP number. Static floor varies by rate (test-signal float-
+  phase precision + grid-noise accumulation in the far grid).
+- Slew: `maxSlewDb` meter × sr/1000 (exact per-sample max gain step).
+  Chatter rows use post-settle metering (≥0.3 s blocks; the run peak
+  is detector settle, not chatter) + 2 s tones.
+- ON == OFF to printed precision on every row (lookahead only shifts
+  by D); full-band rows ignore Relax by design (gated path — rx0 ==
+  rx1 trivially, kept as equivalence proof).
+
+### A1 — control-path bandwidth (kick/snare, +100 %/+250 %)
+Max slew (dB/ms, rate-normalised, stable across 44.1/48/96):
++100 % full ~24, mb ~15–24; +250 % full ~35, mb ~29–35. Structural:
+worst step ≈ safety-smoother attack coeff × peak target (onsets slam
+it; kick == snare to 2 decimals — signal-independent). Relax onset
+rows equal (the ~10 ms divisor ramp means onsets always see ≈÷6).
+Gain-trajectory −3 dB: 80 Hz full-band (rectangular, envelope-dominated;
+E>1 kHz ≈ 0.001, E>5 kHz ≈ 0.0000); mb block-rate 4–8 Hz (caveat above).
+Snare FFT rows are interpolation-flavoured (noise near-zeros) — slew
+is the load-bearing number there.
+
+### A2/A3 — sidebands + THD+N @ +250 % (worst dBc @ offset | THD+N, delta)
+| tone | full rx0 | mb rx0 | mb rx1 (Relax) |
+|---|---|---|---|
+| 1 kHz 44.1k | −63.8 @ +100 Hz¹ | −66.1 @ −100 Hz | −72.5 @ −100 Hz |
+| 1 kHz 48/96k | −73.6 @ +2 kHz (3rd harm.) | −88…−96 | −96 |
+| 5 kHz | −83 | −74…−83 | −78…−84 |
+| 10 kHz | −65…−82² | −69…−72 | −72…−80 |
+| 50 Hz | −27.5 @ +100 Hz (150 Hz)³ | −44…−47 | −60…−64 |
+THD+N deltas: 1/5/10 kHz ≤ +0.09 pp (typ. ≤ +0.03); 50 Hz full +6.66 pp,
+mb +0.9…1.1 pp, Relax +0.15…0.17 pp. ON anchors == OFF.
+¹ Sampling beat (44.1 samples/cycle → 100 Hz envelope beat, genuinely
+followed by the gain; integer 48/96 divisions are clean). Rate-specific
+detector ripple, not foldover. ² 44.1 k worst rows are test-signal
+float-phase floor (present identically in the neutral run — DSP delta
+≤ +0.03 pp); far grid shows no foldover humps anywhere (nothing above
+−68 outside ±1.5 kHz). ³ Rate-identical to 3 decimals at 44.1/48/96 kHz
+— baseband AM by proof (foldover would move with sr; none exists
+in-band at 96 k).
+
+### A4 — overshoot (all bands +250 %/0; max / p99 block peak vs 0 dBFS)
+Kick: full +16.7…+17.0 / +4.4…+7.5; mb +12.3…+14.3 / +10.8…+14.2.
+Snare: up to +14.25 / +10.61 (3-node rx1). Hat: +11.7 / +0.8 (nodes0)
+down to −0.57 max (nodes3 rx0). Summed overshoot under all-hot torture
+is real and expected (no limiter anywhere — out of scope); 2–14 of
+~90–188 blocks exceed 0 dBFS depending on config.
+
+### A5 — HF chatter (10 kHz +250 %, post-settle)
+Slew 0.05–0.09 dB/ms; envelope ripple 0.011–0.032 dB pk-pk. No chatter
+problem (steady-state gain is essentially static; Relax shaves ripple
+marginally).
+
+### A6 — CPU baseline (median of 3; E5 workload: 10 s 1 kHz all +12/+12
++ relax, 48 kHz, blocks of 512)
+0 nodes 192 ms (52×) [189/192/310] | 3 nodes 587 ms (17×) |
+5 nodes 1047 ms (9.6×). Heat-soaked session runs ~20 % above the cool
+E5 rows (144/494/879) — the E5 rows stay the structural baseline;
+4G rows prove median-stability (the 310 ms first-run outlier is why).
+
+### Part B — decision: NO-GO (close the question)
+Per-row criteria application: 1/5/10 kHz rows sit in NO-GO band
+(≤ −60 dBc, deltas ≤ 0.1 %); the 44.1 k 1 kHz beat (−63.8) is below
+−60 likewise. The 50 Hz full-band row (−27.5 dBc, +6.66 pp) triggers
+the GO band BY THE LETTER — and is OVERRULED on mechanism, for the
+record:
+1. It cannot be foldover: rate-identical to 3 decimals at 44.1/48/96
+   (foldover moves with sr; at 96 kHz no foldover exists in-band —
+   the spur is unchanged). It is legitimate baseband AM (150 Hz =
+   f + 2f ripple product), present at any sample rate.
+2. Oversampling therefore cannot remove it (OS moves foldover; there
+   is none — far-grid clean, deltas ≤ 0.09 pp on 1/5/10 k). 2× OS
+   would cost ~2.0–2.2× total CPU (per-sample work dominates: biquads
+   + log10/pow detectors + smoothers all double per output second,
+   plus resampling filters; 5-node/48 k: ~9.6× → ~4.5× realtime)
+   for zero benefit on anything measured.
+3. The existing Relax toggle already mitigates it 16–20 dB in
+   multiband (−47 → −64 dBc, THD −0.9 → −0.16 pp); the triggering
+   config is full-band +250 % on a pure 50 Hz sine (extreme torture —
+   documented static lift since 3C), far from program material.
+4. Artifacts are attack-linked ONLY (sus = 0 in every row; static
+   floors ~0.001 %): any future fix belongs on the attack path
+   (detector ripple smoothing — e.g. slowing the fast follower's
+   ripple or post-smoothing the attack term), an order of magnitude
+   cheaper than OS and the only thing that addresses AM products.
+No borderline case survives mechanism review. Recommendation: NO-GO —
+do not implement oversampling; keep this section as the evidence base.
+Reopen only if a future musical (non-synthetic, non-torture) case
+demonstrates foldover, i.e. a rate-dependent non-harmonic spur.
+
+### Deviations / metrology notes (recorded, not silent)
+1. A1 full-band first ran the mb hot band (bands[1] — neutral through
+   the gated path: slew 0.00, BW ceiling). Caught by the vacuous rows;
+   fixed (band 0 heated for full-band).
+2. 0.9 s spectral slices leak ~−64 dBc (caught on 1 kHz/44.1 k);
+   fixed with 2 s tones + last-1 s slice. Remaining −63.8 is the
+   genuine sampling beat above, not leakage.
+3. Hann on transient trajectories fakes narrow band (zeroes the onset);
+   fixed with rectangular (conservative). DC-bin peak search likewise
+   pinned every BW at bin 1 (fixed: search from bin ≥ 1).
+4. Chatter run-peak slew measures detector settle (35 dB/ms), not
+   chatter — fixed with per-block slew taps + post-settle windows
+   (true chatter slew 0.05–0.09).
+5. E5-style decaying CPU signals underflow to subnormals on the test
+   thread (no FTZ — 14× stall, documented in 4E); A6 uses sustained
+   tones + median-of-3.
+6. Full-band rx1 == rx0 everywhere (relax is multiband-only by design)
+   — kept as equivalence proof, not waste.

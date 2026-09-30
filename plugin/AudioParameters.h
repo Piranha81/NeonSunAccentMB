@@ -28,6 +28,12 @@ inline juce::String bandMute(int band) {
 inline juce::String bandSolo(int band) {
     return "band_" + juce::String(band) + "_solo";
 }
+// Step 4E dormant Relax toggle (persisted, non-automatable, UI-invisible).
+// Release-only 2x timing + softer exponent (divisor 10 vs 6) for the band;
+// hold/sustain-delay unaffected. Default false = the 4D trajectory.
+inline juce::String bandRelax(int band) {
+    return "band_" + juce::String(band) + "_relax";
+}
 // Crossover nodes xover_0..xover_4 (Step 4A, dormant layer): enabled is a
 // persisted non-automatable setting (lookahead convention); hz is
 // automatable 25..20000 Hz. Frequency order defines band slots.
@@ -70,11 +76,12 @@ inline juce::StringArray specBottomItems()  { return { "-60", "-70", "-80", "-90
 
 // Identifies the parameter-schema version inside saved state.
 // Step 4A bumps 1 -> 2 (added band_4/5_* + xover_*); Step 4D bumps 2 -> 3
-// (added band_0..5_mute/solo). Older states load with coherent defaults
-// for the missing keys (mute/solo default false = neutral); unknown or
+// (added band_0..5_mute/solo); Step 4E bumps 3 -> 4 (added
+// band_0..5_relax). Older states load with coherent defaults for the
+// missing keys (mute/solo/relax default false = neutral); unknown or
 // future versions are still refused outright (never mis-applied).
 inline constexpr const char* kSchemaVersionLabel = "schema_version";
-inline constexpr int         kSchemaVersion = 3;
+inline constexpr int         kSchemaVersion = 4;
 
 /// Builds the full APVTS parameter layout (band 0 + global controls public;
 /// bands 1..5 and crossover nodes dormant until later milestones).
