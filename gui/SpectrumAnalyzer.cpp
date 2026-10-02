@@ -5,7 +5,9 @@
 // allocation happens here (or on the audio thread).
 #include "SpectrumAnalyzer.h"
 #include "AccentLookAndFeel.h"
+#include "BandAccentPalette.h"
 #include "../plugin/AudioParameters.h"
+#include "../plugin/CrossoverParams.h"
 
 #include <algorithm>
 #include <cmath>
@@ -13,20 +15,6 @@
 namespace accent::gui {
 
 namespace {
-
-// Display-bin center frequencies must match the engine merge tables:
-// fc(b) = 20 * 1000^((b + 0.5) / 512). x positions use the same log mapping
-// as the grid labels below (exactly 20 Hz..20 kHz across the width) so the
-// curve always aligns with the frequency labels and ends at the right edge.
-constexpr float kMapMinHz = 20.0f;
-constexpr float kMapMaxHz = 20000.0f;
-
-float binNorm(int b) noexcept {
-    const double fc = 20.0 * std::pow(1000.0, ((double)b + 0.5) / (double)kDisplayBins);
-    const double n = (std::log10(fc) - std::log10((double)kMapMinHz))
-                   / (std::log10((double)kMapMaxHz) - std::log10((double)kMapMinHz));
-    return (float)n;
-}
 
 // Message thread: APVTS choices -> plain engine settings (engine stays
 // APVTS-free so the headless bench can drive it directly).
@@ -39,9 +27,14 @@ int choiceIdx(juce::AudioProcessorValueTreeState& apvts, const juce::String& id,
 
 AnalyzerSettings readAnalyzerSettings(juce::AudioProcessorValueTreeState& apvts) {
     AnalyzerSettings s;
+    // Step 4H: 1024 joins the size list (default 4096); overlap + window
+    // follow their dormant settings (75 % + Hann = previous behaviour).
     const int fftIdx = choiceIdx(apvts, params::ids::specFftSize, 2);
-    const int fftSizes[] = { 2048, 4096, 8192, 16384 };
-    s.fftSize = fftSizes[juce::jlimit(0, 3, fftIdx)];
+    const int fftSizes[] = { 1024, 2048, 4096, 8192, 16384 };
+    s.fftSize = fftSizes[juce::jlimit(0, 4, fftIdx)];
+    s.windowIdx = juce::jlimit(0, 3, choiceIdx(apvts, params::ids::specWindow, 0));
+    const float overlaps[] = { 0.0f, 0.5f, 0.75f, 0.875f };
+    s.overlapFrac = overlaps[juce::jlimit(0, 3, choiceIdx(apvts, params::ids::specOverlap, 2))];
     if (auto* v = apvts.getRawParameterValue(params::ids::specSpeed))
         s.speedMs = v->load();
     const float smooths[] = { 0.0f, 1.0f / 12.0f, 1.0f / 6.0f, 1.0f / 3.0f, 1.0f };
@@ -70,11 +63,14 @@ void readDisplayWindow(juce::AudioProcessorValueTreeState& apvts, float& topDb,
 SpectrumAnalyzer::SpectrumAnalyzer(juce::AudioProcessorValueTreeState& apvts,
                                    plugin::SharedState& shared)
     : apvts_(apvts), engine_(shared) {
+    // Step 4H centralised mapping: one shared helper drives the curve, the
+    // grid labels and the crossover overlay, so all three always align.
     for (int b = 0; b < kDisplayBins; ++b)
-        binNorm_[(std::size_t)b] = binNorm(b);
+        binNorm_[(std::size_t)b] = (float)dsp::displayBinNorm(b);
     static const juce::StringArray kSpecIds = {
         params::ids::specFftSize, params::ids::specSpeed, params::ids::specSmooth,
         params::ids::specTiltDb, params::ids::specTop, params::ids::specBottom,
+        params::ids::specOverlap, params::ids::specWindow,
     };
     for (const auto& id : kSpecIds)
         apvts_.addParameterListener(id, this);
@@ -88,6 +84,7 @@ SpectrumAnalyzer::~SpectrumAnalyzer() {
     static const juce::StringArray kSpecIds = {
         params::ids::specFftSize, params::ids::specSpeed, params::ids::specSmooth,
         params::ids::specTiltDb, params::ids::specTop, params::ids::specBottom,
+        params::ids::specOverlap, params::ids::specWindow,
     };
     for (const auto& id : kSpecIds)
         apvts_.removeParameterListener(id, this);
@@ -114,6 +111,268 @@ void SpectrumAnalyzer::visibilityChanged() {
     engine_.setRunning(isShowing());
 }
 
+void SpectrumAnalyzer::pollXoverOverlay() {
+    // Step 4H: read-only crossover markers. Fresh atomic reads like every
+    // other control (fillControls convention); cached here so paint only
+    // touches plain floats. Deliberately polled — no listener storms for
+    // five slow-moving display values.
+    bool changed = false;
+    int enabled = 0;
+    for (int n = 0; n < 5; ++n) {
+        const bool en = apvts_.getRawParameterValue(params::ids::xoverEnabled(n))->load() >= 0.5f;
+        const float hz = apvts_.getRawParameterValue(params::ids::xoverHz(n))->load();
+        if (en != xoverEn_[n] || (en && hz != xoverHz_[n])) {
+            xoverEn_[n] = en;
+            xoverHz_[n] = hz;
+            changed = true;
+        }
+        if (en)
+            ++enabled;
+    }
+    // Step 4I: defensive selection clamp for EXTERNAL topology changes
+    // (component-initiated add/remove shift precisely at the gesture site;
+    // host-driven edits land here). Bands = enabled + 1, slots 0..enabled.
+    if (selectedBand_ > enabled) {
+        selectedBand_ = enabled;
+        changed = true;
+    }
+    // Add-refused cue expiry (300 ms flash, timer-driven).
+    if (denyRelX_ >= 0.0f
+        && juce::Time::getMillisecondCounter() > denyUntil_) {
+        denyRelX_ = -1.0f;
+        changed = true;
+    }
+    if (changed)
+        gridDirty_ = true; // markers live in the cached grid image
+}
+
+// ---- Step 4I interaction (message thread only) ----
+namespace {
+constexpr float kNodeHitPx = 8.0f;
+constexpr int kClickSlopPx = 4;
+} // namespace
+
+void SpectrumAnalyzer::orderedMarks(float* freqs, int& count) const {
+    count = 0;
+    for (int n = 0; n < 5; ++n) {
+        if (!xoverEn_[n])
+            continue;
+        const double f = (double)xoverHz_[n];
+        if (f >= 20.0 && f <= 20000.0)
+            freqs[count++] = (float)f;
+    }
+    std::sort(freqs, freqs + count);
+}
+
+int SpectrumAnalyzer::hitNode(float xPos, juce::Rectangle<float> bounds) const {
+    float marks[5]{};
+    int n = 0;
+    orderedMarks(marks, n);
+    const float w = bounds.getWidth();
+    if (!(w > 0.0f))
+        return -1;
+    for (int i = 0; i < n; ++i) {
+        const float mx =
+            bounds.getX() + (float)dsp::freqToNorm((double)marks[i]) * w;
+        if (std::fabs(xPos - mx) <= kNodeHitPx)
+            return i; // frequency-order index (slot-resolved by callers)
+    }
+    return -1;
+}
+
+int SpectrumAnalyzer::bandAtX(float xPos, juce::Rectangle<float> bounds) const {
+    float marks[5]{};
+    int n = 0;
+    orderedMarks(marks, n);
+    const float w = bounds.getWidth();
+    if (!(w > 0.0f))
+        return 0;
+    const float rel = (xPos - bounds.getX()) / w;
+    int slot = 0;
+    while (slot < n && rel >= (float)dsp::freqToNorm((double)marks[slot]))
+        ++slot;
+    return slot; // 0..n (n + 1 sounding bands)
+}
+
+double SpectrumAnalyzer::freqAtX(float xPos, juce::Rectangle<float> bounds) const {
+    const float w = bounds.getWidth();
+    if (!(w > 0.0f))
+        return 20.0;
+    return dsp::normToFreq((double)(xPos - bounds.getX()) / (double)w);
+}
+
+void SpectrumAnalyzer::mouseDown(const juce::MouseEvent& e) {
+    pressLeft_ = e.mods.isLeftButtonDown();
+    pressOnNode_ = false;
+    grabbedSlot_ = -1;
+    dragOrder_ = -1;
+    if (!pressLeft_)
+        return; // left-button gestures only
+    pressX_ = e.x;
+    pressY_ = e.y;
+    const int hit = hitNode((float)e.x, getLocalBounds().toFloat());
+    if (hit >= 0) {
+        // Slot-resolved through the shared helper (never reimplemented):
+        // the slot is stable for the gesture (drag clamp forbids reorder).
+        const int slot = params::xoverSlotForOrderIndex(apvts_, hit);
+        if (slot >= 0) {
+            pressOnNode_ = true;
+            grabbedSlot_ = slot;
+            dragOrder_ = hit;
+        }
+    }
+}
+
+void SpectrumAnalyzer::beginNodeDrag() {
+    auto* p = dynamic_cast<juce::AudioParameterFloat*>(
+        apvts_.getParameter(params::ids::xoverHz(grabbedSlot_)));
+    if (p == nullptr) {
+        grabbedSlot_ = -1;
+        dragOrder_ = -1;
+        pressOnNode_ = false;
+        return;
+    }
+    p->beginChangeGesture(); // host undo records one gesture per drag
+    gestureOpen_ = true;
+}
+
+void SpectrumAnalyzer::dragNodeTo(float xPos, juce::Rectangle<float> bounds) {
+    if (grabbedSlot_ < 0 || dragOrder_ < 0)
+        return;
+    auto* p = dynamic_cast<juce::AudioParameterFloat*>(
+        apvts_.getParameter(params::ids::xoverHz(grabbedSlot_)));
+    if (p == nullptr)
+        return;
+    // Fresh neighbours every move (message-thread atomic reads); the clamp
+    // forbids crossing, so dragOrder_ stays valid for the whole gesture.
+    // A topology change from elsewhere mid-drag bails safely instead.
+    float fxs[5]{};
+    const int m = params::orderedXoverFreqs(apvts_, fxs);
+    if (dragOrder_ >= m)
+        return;
+    const double prev =
+        (dragOrder_ > 0) ? (double)fxs[dragOrder_ - 1] : 0.0;
+    const double next =
+        (dragOrder_ < m - 1) ? (double)fxs[dragOrder_ + 1] : 0.0;
+    const double clamped =
+        dsp::dragClampHz(freqAtX(xPos, bounds), prev, next);
+    const auto& r = p->getNormalisableRange();
+    // Mouse-event rate IS the coalescing (standard JUCE drag pattern):
+    // the DSP slew limiter (10 oct/s) + blend keep audio click-free.
+    p->setValueNotifyingHost(
+        r.convertTo0to1(juce::jlimit(r.start, r.end, (float)clamped)));
+}
+
+void SpectrumAnalyzer::endNodeDrag() {
+    if (gestureOpen_ && grabbedSlot_ >= 0)
+        if (auto* p = dynamic_cast<juce::AudioParameterFloat*>(
+                apvts_.getParameter(params::ids::xoverHz(grabbedSlot_))))
+            p->endChangeGesture();
+    gestureOpen_ = false;
+    grabbedSlot_ = -1;
+    dragOrder_ = -1;
+}
+
+void SpectrumAnalyzer::mouseDrag(const juce::MouseEvent& e) {
+    if (!pressLeft_ || !pressOnNode_ || grabbedSlot_ < 0)
+        return;
+    if (!gestureOpen_) {
+        if (std::abs(e.x - pressX_) <= kClickSlopPx
+            && std::abs(e.y - pressY_) <= kClickSlopPx)
+            return; // still a potential click
+        beginNodeDrag();
+        if (!gestureOpen_)
+            return;
+    }
+    dragNodeTo((float)e.x, getLocalBounds().toFloat());
+}
+
+void SpectrumAnalyzer::mouseUp(const juce::MouseEvent& e) {
+    if (!pressLeft_) {
+        pressOnNode_ = false;
+        return;
+    }
+    pressLeft_ = false;
+    if (gestureOpen_) {
+        endNodeDrag(); // a drag happened: no click interpretation
+    } else if (pressOnNode_) {
+        // Node press without drag: no-op (double-click handles remove).
+    } else if (std::abs(e.x - pressX_) <= kClickSlopPx
+               && std::abs(e.y - pressY_) <= kClickSlopPx) {
+        // Band click: toggle slot selection (editor state only).
+        const int slot = bandAtX((float)e.x, getLocalBounds().toFloat());
+        selectedBand_ = (selectedBand_ == slot) ? -1 : slot;
+        gridDirty_ = true;
+        repaint();
+    }
+    pressOnNode_ = false;
+    grabbedSlot_ = -1;
+    dragOrder_ = -1;
+}
+
+void SpectrumAnalyzer::mouseMove(const juce::MouseEvent& e) {
+    const int hit = hitNode((float)e.x, getLocalBounds().toFloat());
+    setMouseCursor(hit >= 0 ? juce::MouseCursor::LeftRightResizeCursor
+                            : juce::MouseCursor::NormalCursor);
+}
+
+void SpectrumAnalyzer::mouseDoubleClick(const juce::MouseEvent& e) {
+    if (!e.mods.isLeftButtonDown())
+        return; // double-click fires on the second press (button down)
+    const auto bounds = getLocalBounds().toFloat();
+    const int hit = hitNode((float)e.x, bounds);
+    if (hit >= 0) {
+        // Remove ON the node via the existing helper (merge keeps LOWER).
+        if (params::removeCrossoverNode(apvts_, hit)) {
+            // Selection follows slot semantics: bands above the merged
+            // slot shift left (the merged-away upper band joins below).
+            if (selectedBand_ > hit)
+                --selectedBand_;
+            gridDirty_ = true;
+            repaint();
+        }
+        return;
+    }
+    // Add on empty area via the existing insert helper (clamps into the
+    // feasible window; infeasible/full-house returns false).
+    float fxs[5]{};
+    const int m = params::orderedXoverFreqs(apvts_, fxs);
+    const double want = freqAtX((float)e.x, bounds);
+    if (m >= 5) {
+        denyRelX_ =
+            (bounds.getWidth() > 0.0f)
+                ? ((float)e.x - bounds.getX()) / bounds.getWidth()
+                : 0.5f;
+        denyUntil_ = juce::Time::getMillisecondCounter() + 300;
+        gridDirty_ = true;
+        repaint();
+        return;
+    }
+    int pos = m;
+    for (int i = 0; i < m; ++i) {
+        if ((double)fxs[i] > want) {
+            pos = i;
+            break;
+        }
+    }
+    if (params::insertCrossoverNode(apvts_, (float)want)) {
+        // Selection follows slot semantics: bands above the insertion
+        // point shift right (the split band keeps its lower slot).
+        if (selectedBand_ > pos)
+            ++selectedBand_;
+        gridDirty_ = true;
+        repaint();
+    } else {
+        denyRelX_ =
+            (bounds.getWidth() > 0.0f)
+                ? ((float)e.x - bounds.getX()) / bounds.getWidth()
+                : 0.5f;
+        denyUntil_ = juce::Time::getMillisecondCounter() + 300;
+        gridDirty_ = true;
+        repaint();
+    }
+}
+
 void SpectrumAnalyzer::timerCallback() {
     if (!isShowing()) {
         // Hidden: no snapshot, no repaint, worker asleep — zero analysis
@@ -122,12 +381,16 @@ void SpectrumAnalyzer::timerCallback() {
         return;
     }
     engine_.setRunning(true); // idempotent; heals a missed visibilityChanged
+    pollXoverOverlay();
     DisplayFrame f;
     if (engine_.pullSnapshot(f)) {
         frame_ = f;
         hasFrame_ = true;
         rebuildCurve(getLocalBounds().toFloat());
         repaint();
+    } else if (gridDirty_) {
+        repaint(); // overlay moved with no fresh frame (e.g. nodes edited
+                   // while silent): refresh the cached grid promptly
     }
 }
 
@@ -145,35 +408,36 @@ void SpectrumAnalyzer::paintGrid(juce::Graphics& g, juce::Rectangle<float> bound
     g.setColour(Theme::grid());
     g.drawRect(bounds, 0.8f);
 
-    const float minFreq = 20.0f;
-    const float maxFreq = 20000.0f;
-    const float logMin = std::log10(minFreq);
-    const float logMax = std::log10(maxFreq);
-    const float logRange = logMax - logMin;
-
+    // Step 4H centralised mapping: identical helper as the curve bins, so
+    // grid, labels, curve and overlay share one log axis by construction.
     auto freqToX = [&](float freq) {
-        float logF = std::log10(juce::jlimit(minFreq, maxFreq, freq));
-        float norm = (logF - logMin) / logRange;
+        const float norm = (float)dsp::freqToNorm((double)freq);
         return bounds.getX() + norm * bounds.getWidth();
     };
 
-    // vertical grid — meaningful log-spaced frequencies, all same style
+    // vertical grid — meaningful log-spaced frequencies. Step 4H: the
+    // upper member of each labeled octave pair (200, 1000, 2000, 10000 —
+    // each an octave above another labeled tick) draws bold.
     {
-        g.setColour(Theme::grid());
         const float labelH = 12.0f;
         const float gapAbove = 2.0f;
         const float unlabeled[] = {30,40,60,70,80,90, 300,400,600,700,800,900, 3000,4000,6000,7000,8000,9000};
+        g.setColour(Theme::grid());
         for (float f : unlabeled) {
             float x = freqToX(f);
             g.fillRect(juce::Rectangle<float>(x, bounds.getY(), 0.5f, bounds.getHeight()));
         }
         const float labeled[] = {20,50,100,200,500,1000,2000,5000,10000,20000};
         for (float f : labeled) {
+            const bool bold = (f == 200.0f || f == 1000.0f || f == 2000.0f
+                               || f == 10000.0f);
+            g.setColour(bold ? Theme::grid().withAlpha(0.85f) : Theme::grid());
             float x = freqToX(f);
             float h = bounds.getHeight();
             if (f != 20.0f && f != 20000.0f) h -= (labelH + gapAbove);
-            g.fillRect(juce::Rectangle<float>(x, bounds.getY(), 0.5f, h));
+            g.fillRect(juce::Rectangle<float>(x, bounds.getY(), bold ? 1.0f : 0.5f, h));
         }
+        g.setColour(Theme::grid());
     }
     // Horizontal grid + dB labels: exact 10 dB steps from Top to Bottom,
     // inclusive, using the same mapping as the curve (no hardcoded levels).
@@ -232,6 +496,83 @@ void SpectrumAnalyzer::paintGrid(juce::Graphics& g, juce::Rectangle<float> bound
             if (r.getY() < (int)bounds.getY()) r.setY((int)bounds.getY());
             if (r.getBottom() > (int)bounds.getBottom()) r.setY((int)bounds.getBottom() - 12);
             g.drawText(t, r, juce::Justification::centredLeft);
+        }
+    }
+
+    // Step 4H read-only crossover overlay (cached APVTS values, message
+    // thread only; zero nodes => nothing beyond the spectrum). Band
+    // regions get a whisper-quiet alternating shade (alpha 0.035 — chosen
+    // over lines-only after judging the curve/fill/grid stack: the shade
+    // reads as grouping without competing with the trace); markers stand
+    // above with a subtle top label ("150", "2.5k"). Purely observational
+    // — editing gestures are the next step, not this one.
+    {
+        float marks[5]{};
+        int nMarks = 0;
+        for (int n = 0; n < 5; ++n) {
+            if (!xoverEn_[n])
+                continue;
+            const double f = (double)xoverHz_[n];
+            if (f >= 20.0 && f <= 20000.0)
+                marks[nMarks++] = (float)f;
+        }
+        if (nMarks > 0) {
+            std::sort(marks, marks + nMarks);
+            // Band shading first (under everything else in this block).
+            // Step 4I: the selected sounding slot gets a clear-but-quiet
+            // emphasis (alpha 0.10 vs the 0.035 alternating whisper).
+            {
+                float edges[7]{};
+                edges[0] = 20.0f;
+                for (int i = 0; i < nMarks; ++i)
+                    edges[i + 1] = marks[i];
+                edges[nMarks + 1] = 20000.0f;
+                for (int i = 0; i <= nMarks; ++i) {
+                    const bool sel = (i == selectedBand_);
+                    const bool alt = (i % 2 == 0);
+                    if (!sel && !alt)
+                        continue;
+                    // Step 4M2: the selected band region takes the band's
+                    // own accent (node markers below keep the generic
+                    // theme accent — regions only).
+                    g.setColour(sel ? bandAccent(i).withAlpha(0.10f)
+                                    : Theme::textDim().withAlpha(0.035f));
+                    const float x0 = freqToX(edges[i]);
+                    const float x1 = freqToX(edges[i + 1]);
+                    if (x1 > x0)
+                        g.fillRect(juce::Rectangle<float>(
+                            x0, bounds.getY(), x1 - x0, bounds.getHeight()));
+                }
+            }
+            g.setColour(Theme::accent().withAlpha(0.55f));
+            g.setFont(juce::FontOptions(12.0f));
+            for (int i = 0; i < nMarks; ++i) {
+                const float x = freqToX(marks[i]);
+                g.fillRect(juce::Rectangle<float>(x - 0.5f, bounds.getY(),
+                                                  1.0f, bounds.getHeight()));
+                const juce::String t =
+                    juce::String(dsp::formatXoverLabelHz((double)marks[i]));
+                const int tw = juce::jmax(24, (int)juce::GlyphArrangement::getStringWidth(
+                                                       g.getCurrentFont(), t)
+                                                 + 8);
+                int lx = (int)x - tw / 2;
+                if (lx < (int)bounds.getX())
+                    lx = (int)bounds.getX();
+                if (lx + tw > (int)bounds.getRight())
+                    lx = (int)bounds.getRight() - tw;
+                g.drawText(t, juce::Rectangle<int>(lx, (int)bounds.getY() + 2,
+                                                   tw, 14),
+                           juce::Justification::centred);
+            }
+        }
+        // Step 4I add-refused cue: brief hollow tick where the user
+        // double-clicked (full house / infeasible position). Timer-expired.
+        if (denyRelX_ >= 0.0f && bounds.getWidth() > 0.0f) {
+            const float x = bounds.getX() + denyRelX_ * bounds.getWidth();
+            g.setColour(Theme::accent().withAlpha(0.45f));
+            g.drawEllipse(juce::Rectangle<float>(x - 6.0f, bounds.getY() + 18.0f,
+                                                 12.0f, 12.0f),
+                          1.0f);
         }
     }
 }

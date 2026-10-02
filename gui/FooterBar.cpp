@@ -147,7 +147,7 @@ void FooterBar::resized() {
     const int totalW = 4 * knobW; // 144
     const int innerW = footerW - 2 * pad - handleReserve; // 250-> 204 with new pad/handle
     const int startX = pad + (innerW - totalW - 3 * gap) / 2; // ~22 left with new values
-    const int knobY = (footerH - knobH) / 2; // 6 in 64
+    const int knobY = (footerH - knobH) / 2; // 4M4: 3 in 58 (children fit unchanged)
     const int btnY = knobY;
     mixKnob_->setBounds(startX + 0 * (knobW + gap), knobY, knobW, knobH);
     outputKnob_->setBounds(startX + 1 * (knobW + gap), knobY, knobW, knobH);

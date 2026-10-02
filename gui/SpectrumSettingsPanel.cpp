@@ -1,8 +1,9 @@
-// SpectrumSettingsPanel.cpp — modal card with APVTS-attached analyzer controls.
+// SpectrumSettingsPanel.cpp — modal card with APVTS-attached controls.
 //
-// All controls bind directly to the non-automatable spec_* parameters, so
-// values persist through the existing DAW state save/restore with no extra
-// plumbing. No DSP, audio, or analyzer-engine code is touched here.
+// All controls bind directly to persisted non-automatable params (spec_*
+// analyzer settings + the lookahead toggle), so values persist through the
+// existing DAW state save/restore with no extra plumbing. No DSP, audio, or
+// analyzer-engine code is touched here.
 #include "SpectrumSettingsPanel.h"
 #include "AccentLookAndFeel.h"
 #include "../plugin/AudioParameters.h"
@@ -39,9 +40,13 @@ SpectrumSettingsOverlay::SpectrumSettingsOverlay(juce::AudioProcessorValueTreeSt
     setupLabel(rangeLabel_);
     setupLabel(topLabel_);
     setupLabel(bottomLabel_);
+    setupLabel(overlapLabel_);
+    setupLabel(windowLabel_);
+    setupLabel(lookaheadLabel_);
     rangeLabel_.setColour(juce::Label::textColourId, Theme::text());
     for (auto* l : { &fftLabel_, &speedLabel_, &smoothLabel_, &tiltLabel_,
-                      &rangeLabel_, &topLabel_, &bottomLabel_ })
+                       &rangeLabel_, &topLabel_, &bottomLabel_,
+                       &overlapLabel_, &windowLabel_, &lookaheadLabel_ })
         addAndMakeVisible(l);
 
     auto setupCombo = [](juce::ComboBox& c) {
@@ -50,7 +55,8 @@ SpectrumSettingsOverlay::SpectrumSettingsOverlay(juce::AudioProcessorValueTreeSt
         c.setColour(juce::ComboBox::outlineColourId, Theme::hairline());
         c.setColour(juce::ComboBox::arrowColourId, Theme::textDim());
     };
-    for (auto* c : { &fftBox_, &smoothBox_, &tiltBox_, &topBox_, &bottomBox_ }) {
+    for (auto* c : { &fftBox_, &smoothBox_, &tiltBox_, &topBox_, &bottomBox_,
+                       &overlapBox_, &windowBox_ }) {
         setupCombo(*c);
         addAndMakeVisible(c);
     }
@@ -59,6 +65,16 @@ SpectrumSettingsOverlay::SpectrumSettingsOverlay(juce::AudioProcessorValueTreeSt
     tiltBox_.addItemList(params::specTiltDbItems(), 1);
     topBox_.addItemList(params::specTopItems(), 1);
     bottomBox_.addItemList(params::specBottomItems(), 1);
+    overlapBox_.addItemList(params::specOverlapItems(), 1);
+    windowBox_.addItemList(params::specWindowItems(), 1);
+
+    // Lookahead is display-state only here (empty caption: the row label
+    // names it). Hosts re-read the reported latency on playback restart —
+    // expected behaviour, not a bug (see handoff 4K).
+    lookaheadButton_.setWantsKeyboardFocus(false); // never steal DAW keys
+    lookaheadButton_.setTooltip(
+        "2 ms detector lookahead. Hosts apply the new latency on playback restart.");
+    addAndMakeVisible(lookaheadButton_);
 
     // Average Time stays in milliseconds at all values ("1000 ms", never "1 s").
     speedSlider_.setSliderStyle(juce::Slider::LinearHorizontal);
@@ -91,13 +107,22 @@ SpectrumSettingsOverlay::SpectrumSettingsOverlay(juce::AudioProcessorValueTreeSt
         apvts_, params::ids::specTop, topBox_);
     bottomAtt_ = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(
         apvts_, params::ids::specBottom, bottomBox_);
+    overlapAtt_ = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(
+        apvts_, params::ids::specOverlap, overlapBox_);
+    windowAtt_ = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(
+        apvts_, params::ids::specWindow, windowBox_);
+    lookaheadAtt_ = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(
+        apvts_, params::ids::lookaheadEnabled, lookaheadButton_);
 }
 
 void SpectrumSettingsOverlay::resetAnalyzerSettings() {
-    // Analyzer display/analysis settings only — no DSP, mix, or plugin state.
+    // Analyzer display/analysis settings only — no DSP, mix, plugin state,
+    // and deliberately NOT lookahead (a latency/processing setting whose
+    // toggle must never flip as a side effect of an analyzer reset).
     static const juce::String ids[] = {
         params::ids::specFftSize, params::ids::specSpeed, params::ids::specSmooth,
         params::ids::specTiltDb, params::ids::specTop, params::ids::specBottom,
+        params::ids::specOverlap, params::ids::specWindow,
     };
     for (const auto& id : ids)
         if (auto* p = apvts_.getParameter(id))
@@ -130,7 +155,8 @@ void SpectrumSettingsOverlay::resized() {
     const int gap = 8;
     const int pad = 18;
     const int titleH = 30;
-    const int rows = 8; // fft, speed, smooth, tilt, range section, top, bottom, reset
+    const int rows = 11; // fft, speed, smooth, tilt, range section, top,
+                         // bottom, overlap, window, lookahead, reset
     const int cardH = pad * 2 + titleH + 4 + rows * (rowH + gap) - gap;
     cardBounds_ = juce::Rectangle<int>(0, 0, cardW, cardH);
     cardBounds_.setCentre(getLocalBounds().getCentre());
@@ -156,6 +182,9 @@ void SpectrumSettingsOverlay::resized() {
     y += rowH + gap;
     placeRow(topLabel_, topBox_);
     placeRow(bottomLabel_, bottomBox_);
+    placeRow(overlapLabel_, overlapBox_);
+    placeRow(windowLabel_, windowBox_);
+    placeRow(lookaheadLabel_, lookaheadButton_);
     resetButton_.setBounds(ctlX, y, ctlW, rowH);
 }
 

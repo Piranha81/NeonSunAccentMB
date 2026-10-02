@@ -2451,12 +2451,15 @@ TEST_CASE("4c per-band transient shaping", "[dsp][validation4c]") {
             // Deterministic decaying tone (not snare): noise-estimator
             // variance made the snare tail rate-lucky (3.6 dB @48 kHz,
             // 2.0 dB @96 kHz — caught); the tone is rate-invariant.
+            // 4M1: calibrated on the punchy law (aggressive opt-in).
             {
                 const float atk[6] = { 0, 0, 0, 0, 0, 0 };
                 const float sus[6] = { 0, 12.0f, 0, 0, 0, 0 };
                 const auto tone8 = gToneSr(sr, 800.0f);
                 const ModeRun n = runXo(tone8, tone8, neutral, sr, lookOn, fxs);
-                const ModeRun h = runXo(tone8, tone8, mbControls(atk, sus), sr, lookOn, fxs);
+                dsp::Controls hot = mbControls(atk, sus);
+                hot.bands[1].aggressive = true;
+                const ModeRun h = runXo(tone8, tone8, hot, sr, lookOn, fxs);
                 const double onDb = winRatioDb(h.L, n.L, sr, 0.0f, 0.02f);
                 const double tailDb = winRatioDb(h.L, n.L, sr, 0.15f, 0.6f);
                 REQUIRE(tailDb >= 8.0);
@@ -2955,7 +2958,11 @@ TEST_CASE("4d dormant solo/mute + per-band metering", "[dsp][validation4d]") {
         for (bool lookOn : { true, false }) {
             const std::vector<float> fxs = { 150.0f, 2500.0f };
             const float atk[6] = { 12.0f, 0, 0, 0, 0, 0 };
-            const dsp::Controls hotc = mkc(atk, zS, zMu, zMu);
+            // 4M1: meter calibration on the punchy law (aggressive opt-in;
+            // the divisor ramp transient of fresh standard instances would
+            // move the onset asserts — methodology, not DSP).
+            dsp::Controls hotc = mkc(atk, zS, zMu, zMu);
+            hotc.bands[0].aggressive = true;
             const MbRun r = runMb(kick, kick, hotc, sr, lookOn, fxs);
             REQUIRE(std::fabs(r.peakDb[0] - r.mMaxTarget) <= 2.0);
             // Audio scale on a hard-gated burst (band 1 carries 1 kHz):
@@ -2966,7 +2973,9 @@ TEST_CASE("4d dormant solo/mute + per-band metering", "[dsp][validation4d]") {
             // the signal is small — caught: 5–6 dB systematic under-read.)
             const float atk1[6] = { 0, 12.0f, 0, 0, 0, 0 };
             const auto burst = gBurstSr(sr);
-            const MbRun q = runMb(burst, burst, mkc(atk1, zS, zMu, zMu),
+            dsp::Controls burstc = mkc(atk1, zS, zMu, zMu);
+            burstc.bands[1].aggressive = true;
+            const MbRun q = runMb(burst, burst, burstc,
                                   sr, lookOn, fxs);
             auto peakEnv = [&](const std::vector<float>& v) {
                 std::vector<double> e(v.size(), 0.0);
@@ -2997,7 +3006,9 @@ TEST_CASE("4d dormant solo/mute + per-band metering", "[dsp][validation4d]") {
                         (double)sr, lookOn ? "ON " : "OFF",
                         r.peakDb[0], r.mMaxTarget, boostDb);
             // Kick: band peaks alive on sounding slots, zero past M-1.
-            const MbRun k = runMb(kick, kick, mkc(atk, zS, zMu, zMu),
+            dsp::Controls kickc = mkc(atk, zS, zMu, zMu);
+            kickc.bands[0].aggressive = true;
+            const MbRun k = runMb(kick, kick, kickc,
                                   sr, lookOn, fxs);
             REQUIRE(k.peakDb[0] > 5.0f);
             REQUIRE(k.peakDb[1] == 0.0f);
@@ -3159,14 +3170,16 @@ TEST_CASE("4e hold, sustain-delay, relax (DSP only)", "[dsp][validation4e]") {
         REQUIRE(dc.attackDecayMs == 8.0f);
         REQUIRE(dc.holdMs == 5.0f);              // the 4E base hold
         REQUIRE(dc.sustainDelayMs == 20.0f);     // the 4E base sustain delay
-        REQUIRE(dc.relaxReleaseFactor == 2.0f);  // release-only 2x
-        REQUIRE(dc.normalExponentDiv == 6.0f);   // the existing law, named
-        REQUIRE(dc.relaxExponentDiv == 10.0f);   // softer gain per contrast
-        REQUIRE(dsp::Controls{}.bands[0].relax == false);
+        REQUIRE(dc.standardReleaseFactor == 2.0f); // standard release 2x
+        REQUIRE(dc.aggressiveExponentDiv == 6.0f); // the punchy law, opt-in
+        REQUIRE(dc.standardExponentDiv == 10.0f);  // softer gain per contrast
+        REQUIRE(dsp::Controls{}.bands[0].aggressive == false); // std default
     }
 
-    // E0 REGRESSION (binding): zeroed hook (0,0) + relax=false reproduces
-    // the 4D tree bit-exactly. Anchors recorded pre-4E 2026-09-28, Release.
+    // E0 REGRESSION (binding): zeroed hook (0,0) + aggressive=true
+    // reproduces the 4D tree bit-exactly (4M1: the punchy set moved behind
+    // the opt-in flag; anchors recorded pre-4E 2026-09-28, Release).
+    // Sounding bands opt in explicitly — the helper defaults to standard.
     {
         const float sr = 48000.0f;
         const auto kick = gKickSr(sr);
@@ -3177,7 +3190,9 @@ TEST_CASE("4e hold, sustain-delay, relax (DSP only)", "[dsp][validation4e]") {
         };
         {
             const float a[6] = { 12.0f, 0, 0, 0, 0, 0 }, s[6] = {};
-            const MbRun r = runMb(kick, kick, mbControls(a, s), sr, true,
+            dsp::Controls c = mbControls(a, s);
+            c.bands[0].aggressive = true;
+            const MbRun r = runMb(kick, kick, c, sr, true,
                                   { 150.0f, 2500.0f }, 0.0f, 0.0f);
             std::printf("4e-reg kick2500-b0+12-ON | hL=%016llX hR=%016llX\n",
                         (unsigned long long)fnv1a64(r.L),
@@ -3187,7 +3202,10 @@ TEST_CASE("4e hold, sustain-delay, relax (DSP only)", "[dsp][validation4e]") {
         }
         {
             const float a[6] = { 12, 12, 12, 12, 0, 0 }, s[6] = { 12, 0, -12, 6, 0, 0 };
-            const MbRun r = runMb(snare, snare, mbControls(a, s), sr, false,
+            dsp::Controls c = mbControls(a, s);
+            for (int b = 0; b < 4; ++b)
+                c.bands[b].aggressive = true;
+            const MbRun r = runMb(snare, snare, c, sr, false,
                                   { 150.0f, 1000.0f, 5000.0f }, 0.0f, 0.0f);
             std::printf("4e-reg snare4b-allhot-OFF | hL=%016llX hR=%016llX\n",
                         (unsigned long long)fnv1a64(r.L),
@@ -3197,7 +3215,9 @@ TEST_CASE("4e hold, sustain-delay, relax (DSP only)", "[dsp][validation4e]") {
         }
         {
             const float a[6] = { 0, 12.0f, 0, 0, 0, 0 }, s[6] = {};
-            const MbRun r = runMb(hat, hat, mbControls(a, s), sr, true,
+            dsp::Controls c = mbControls(a, s);
+            c.bands[1].aggressive = true;
+            const MbRun r = runMb(hat, hat, c, sr, true,
                                   { 150.0f }, 0.0f, 0.0f);
             std::printf("4e-reg hat1x-b1+12-ON | hL=%016llX hR=%016llX\n",
                         (unsigned long long)fnv1a64(r.L),
@@ -3205,18 +3225,19 @@ TEST_CASE("4e hold, sustain-delay, relax (DSP only)", "[dsp][validation4e]") {
             REQUIRE(fnv1a64(r.L) == kAnchor4e[2]);
             REQUIRE(fnv1a64(r.R) == kAnchor4e[2]);
         }
-        // Zero-node path ignores relax (and the hook): gated full-band
-        // branch contains no 4E logic — bit-identical by construction.
+        // Zero-node path ignores the timing flag (and the hook): gated
+        // full-band branch contains no 4E logic — bit-identical by
+        // construction (proven with the flag opted IN, the stronger case).
         {
             const float a[6] = { 12.0f, 0, 0, 0, 0, 0 }, s[6] = {};
             dsp::Controls cn = mbControls(a, s), cr = mbControls(a, s);
             for (int b = 0; b < 6; ++b)
-                cr.bands[b].relax = true;
+                cr.bands[b].aggressive = true;
             const MbRun n = runMb(kick, kick, cn, sr, true, {}, 0.0f, 0.0f);
             const MbRun r = runMb(kick, kick, cr, sr, true, {}, 5.0f, 20.0f);
             REQUIRE(n.L == r.L);
             REQUIRE(n.R == r.R);
-            std::printf("4e-reg zero-node relax+hook ignored (bit-equal)\n");
+            std::printf("4e-reg zero-node timing-flag+hook ignored (bit-equal)\n");
         }
     }
 
@@ -3228,10 +3249,15 @@ TEST_CASE("4e hold, sustain-delay, relax (DSP only)", "[dsp][validation4e]") {
             // Onset [0,80 ms] gains ~1-2 dB; body [40,180 ms] ~= unchanged.
             {
                 const float a[6] = { 12.0f, 0, 0, 0, 0, 0 }, s[6] = {};
-                const MbRun noHold = runMb(kick, kick, mbControls(a, s), sr,
+                // 4M1: hold calibration on the punchy law (both runs opt
+                // in — the fresh-instance divisor ramp of the standard
+                // default would move the onset ratio; methodology).
+                dsp::Controls holdc = mbControls(a, s);
+                holdc.bands[0].aggressive = true;
+                const MbRun noHold = runMb(kick, kick, holdc, sr,
                                            lookOn, { 150.0f, 2500.0f },
                                            0.0f, 0.0f);
-                const MbRun hold = runMb(kick, kick, mbControls(a, s), sr,
+                const MbRun hold = runMb(kick, kick, holdc, sr,
                                          lookOn, { 150.0f, 2500.0f },
                                          5.0f, 0.0f);
                 const double onDb =
@@ -3252,16 +3278,17 @@ TEST_CASE("4e hold, sustain-delay, relax (DSP only)", "[dsp][validation4e]") {
                 REQUIRE(std::fabs(lateDb) <= 0.25);
                 REQUIRE(std::isfinite(hold.L.back()));
             }
-            // E3a RELAX max gain: kick {150,2500} b0 +6 (below the clamp),
-            // relaxed peak gain ~= 60% of normal (divisor 10 vs 6). 100 ms
-            // leading silence settles the ~10 ms divisor ramp first, so the
-            // onset sees the steady-state divisor (preset-load fade-in is a
-            // transition effect, excluded by methodology).
+            // E3a STANDARD max gain: kick {150,2500} b0 +6 (below the
+            // clamp), standard peak gain ~= 60% of aggressive (divisor 10
+            // vs 6). 100 ms leading silence settles the ~10 ms divisor ramp
+            // first, so the onset sees the steady-state divisor
+            // (preset-load fade-in is a transition effect, excluded by
+            // methodology). 4M1: the punchy reference opts in explicitly.
             {
                 const auto kickPre = withLeadSilence(kick, sr, 0.1f);
                 const float a[6] = { 6.0f, 0, 0, 0, 0, 0 }, s[6] = {};
                 dsp::Controls cn = mbControls(a, s), cr = mbControls(a, s);
-                cr.bands[0].relax = true;
+                cn.bands[0].aggressive = true;
                 const MbRun n = runMb(kickPre, kickPre, cn, sr, lookOn,
                                       { 150.0f, 2500.0f }, 0.0f, 0.0f);
                 const MbRun r = runMb(kickPre, kickPre, cr, sr, lookOn,
@@ -3277,13 +3304,14 @@ TEST_CASE("4e hold, sustain-delay, relax (DSP only)", "[dsp][validation4e]") {
                 REQUIRE(ratio <= 0.65);
                 REQUIRE(std::isfinite(r.L.back()));
             }
-            // E3b RELAX release tau: impulse {150,2500} b0 +12; fit the
-            // falling edge below the clamp — relaxed slope ~= half.
+            // E3b STANDARD release tau: impulse {150,2500} b0 +12; fit the
+            // falling edge below the clamp — standard slope ~= half the
+            // aggressive one. 4M1: the punchy reference opts in explicitly.
             {
                 const auto imp = gImpulseSr(sr);
                 const float a[6] = { 12.0f, 0, 0, 0, 0, 0 }, s[6] = {};
                 dsp::Controls cn = mbControls(a, s), cr = mbControls(a, s);
-                cr.bands[0].relax = true;
+                cn.bands[0].aggressive = true;
                 const MbRun n = runMb(imp, imp, cn, sr, lookOn,
                                       { 150.0f, 2500.0f }, 0.0f, 0.0f);
                 const MbRun r = runMb(imp, imp, cr, sr, lookOn,
@@ -3316,8 +3344,8 @@ TEST_CASE("4e hold, sustain-delay, relax (DSP only)", "[dsp][validation4e]") {
                 REQUIRE(std::isfinite(r.L.back()));
             }
         }
-        // E2a SUSTAIN-DELAY no-op proof: sus=0 => delayed bit-equals
-        // no-delay (the gate multiplies a zero term).
+    // E2a SUSTAIN-DELAY no-op proof: sus=0 => delayed bit-equals
+    // no-delay (the gate multiplies a zero term).
         {
             const auto burst = gBurstSr(sr);
             const float a[6] = { 0, 0, 12.0f, 0, 0, 0 }, s[6] = {};
@@ -3407,9 +3435,14 @@ TEST_CASE("4e hold, sustain-delay, relax (DSP only)", "[dsp][validation4e]") {
         const float s[6] = { 0, 0, 24.0f, 0, 0, 0 };
         const MbRun nul = runMb(sig, sig, mbControls(z, z), sr, true,
                                 { 150.0f, 1000.0f, 5000.0f }, 0.0f, 0.0f);
-        const MbRun nn = runMb(sig, sig, mbControls(a, s), sr, true,
+        // 4M1: engagement proof on the punchy law (the softer standard
+        // exponents would shrink the absolute kill below the microscope
+        // threshold; same gate, scaled effect — E2b covers the default).
+        dsp::Controls microc = mbControls(a, s);
+        microc.bands[2].aggressive = true;
+        const MbRun nn = runMb(sig, sig, microc, sr, true,
                                { 150.0f, 1000.0f, 5000.0f }, 5.0f, 0.0f);
-        const MbRun dd = runMb(sig, sig, mbControls(a, s), sr, true,
+        const MbRun dd = runMb(sig, sig, microc, sr, true,
                                { 150.0f, 1000.0f, 5000.0f }, 5.0f, 2000.0f);
         const double tailN = winRatioDb(nn.L, nul.L, sr, 0.44f, 0.56f);
         const double tailD = winRatioDb(dd.L, nul.L, sr, 0.44f, 0.56f);
@@ -3448,9 +3481,11 @@ TEST_CASE("4e hold, sustain-delay, relax (DSP only)", "[dsp][validation4e]") {
                 for (int pos = 0; pos < nn; pos += kBlock2A, ++blk) {
                     const int b = std::min(kBlock2A, nn - pos);
                     if (toggling) {
+                        // 4M1: alternates the same two timing states (flag
+                        // names the aggressive opt-in now).
                         const bool rx = (blk % 2) == 0;
                         for (int k = 0; k < 3; ++k)
-                            c.bands[k].relax = rx;
+                            c.bands[k].aggressive = !rx;
                         if ((blk % 2) == 0)
                             sh.setHoldDelayMs(0.0f, 0.0f);
                         else
@@ -3496,7 +3531,8 @@ TEST_CASE("4e hold, sustain-delay, relax (DSP only)", "[dsp][validation4e]") {
             const float* fx = (nodes == 0) ? nullptr : kSets[nodes == 3 ? 1 : 2];
             dsp::Controls c = mbControls(aH, sH);
             for (int b = 0; b < 6; ++b)
-                c.bands[b].relax = true;
+                c.bands[b].aggressive = false; // E5 workload = relaxed
+                                              // (now the default; explicit)
             c.numXovers = nodes;
             for (int i = 0; i < nodes; ++i) c.xoverHz[i] = fx[i];
             dsp::TransientShaper sh;
@@ -3518,6 +3554,45 @@ TEST_CASE("4e hold, sustain-delay, relax (DSP only)", "[dsp][validation4e]") {
         std::printf("4ecpu 10 s stereo 48 kHz all-hot+relax blocks of 512, %d nodes | %.3f ms (%.2fx realtime)\n",
                     nodes, ms, 10000.0 / ms);
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Step 4M1: timing-mode bit-identities. Rename + role swap, values verbatim:
+// default (flag OFF) == pre-4M1 relax=ON; flag ON == pre-4M1 default.
+// Reference hashes recorded from the pre-4M1 tree (scratch run, canonical
+// E0 kick case {150,2500} b0+12 lookahead ON; the 48 kHz punchy hash
+// reproduces the E0 anchor CAAD27D71FD8C50C, validating the method).
+// No lead silence: the ramp encoding mirrors pre-4M1 bit-exactly (same init
+// 0, same tau, complementary targets), so matched states agree from block
+// 0 — this test proves that construction.
+// ---------------------------------------------------------------------------
+
+TEST_CASE("4m1 timing-mode bit-identities", "[dsp][4m1]") {
+    struct RateRef { float sr; std::uint64_t punchy; std::uint64_t relaxed; };
+    const RateRef refs[] = {
+        { 44100.0f, 0x6313D2D9A21DD1D3ULL, 0x20862C30E00A3BD7ULL },
+        { 48000.0f, 0xCAAD27D71FD8C50CULL, 0x8330BFEE581DDDACULL },
+        { 96000.0f, 0x68B9BD03EEB8E64AULL, 0xB3521FE848687B0DULL },
+    };
+    for (const auto& rr : refs) {
+        const auto kick = gKickSr(rr.sr);
+        const float a[6] = { 12.0f, 0, 0, 0, 0, 0 }, s[6] = {};
+        dsp::Controls cStd = mbControls(a, s); // default OFF = standard
+        dsp::Controls cAgg = mbControls(a, s);
+        cAgg.bands[0].aggressive = true;       // ON = punchy opt-in
+        const MbRun rStd = runMb(kick, kick, cStd, rr.sr, true,
+                                 { 150.0f, 2500.0f }, 0.0f, 0.0f);
+        const MbRun rAgg = runMb(kick, kick, cAgg, rr.sr, true,
+                                 { 150.0f, 2500.0f }, 0.0f, 0.0f);
+        std::printf("4m1-identity sr=%05.0f | std %016llX (want relaxed), aggr %016llX (want punchy)\n",
+                    (double)rr.sr,
+                    (unsigned long long)fnv1a64(rStd.L),
+                    (unsigned long long)fnv1a64(rAgg.L));
+        REQUIRE(fnv1a64(rStd.L) == rr.relaxed); // OFF == pre-4M1 relax=ON
+        REQUIRE(fnv1a64(rStd.R) == rr.relaxed);
+        REQUIRE(fnv1a64(rAgg.L) == rr.punchy);  // ON == pre-4M1 default
+        REQUIRE(fnv1a64(rAgg.R) == rr.punchy);
     }
 }
 
@@ -3798,10 +3873,13 @@ TEST_CASE("4g control-path artifact measurement campaign", "[dsp][measure4g]") {
                 for (bool rx : { false, true }) {
                     dsp::Controls c = mbControls(aH, sus0);
                     dsp::Controls cf = mbControls(aF, sus0);
-                    if (rx) {
-                        c.bands[hotBand].relax = true;
-                        cf.bands[0].relax = true; // no-op by design (gated
-                        // full-band path ignores relax — rows prove it)
+                    // 4M1: rx1 rows stay relaxed (now the default); rx0 rows
+                    // opt in to aggressive — same measured conditions.
+                    if (!rx) {
+                        c.bands[hotBand].aggressive = true;
+                        cf.bands[0].aggressive = true; // no-op by design
+                        // (gated full-band path ignores the flag — rows
+                        // prove it)
                     }
                     // Full-band slew (both modes; trajectory OFF only).
                     double slewOff = 0.0, slewOn = 0.0;
@@ -3881,8 +3959,8 @@ TEST_CASE("4g control-path artifact measurement campaign", "[dsp][measure4g]") {
                         float aH[6] = {};
                         aH[(setup == 0) ? 0 : t.band] = 15.0f; // +250 %
                         dsp::Controls c = mbControls(aH, sus0);
-                        if (rx)
-                            c.bands[(setup == 0) ? 0 : t.band].relax = true;
+                        if (!rx)
+                            c.bands[(setup == 0) ? 0 : t.band].aggressive = true;
                         const MbRun r =
                             runMb(tone, tone, c, sr, false, fxs);
                         REQUIRE(std::isfinite(r.L.back()));
@@ -3929,8 +4007,8 @@ TEST_CASE("4g control-path artifact measurement campaign", "[dsp][measure4g]") {
                     float aH[6] = {};
                     aH[0] = 15.0f;
                     dsp::Controls c = mbControls(aH, sus0);
-                    if (rx)
-                        c.bands[0].relax = true;
+                    if (!rx)
+                        c.bands[0].aggressive = true;
                     const MbRun r = runMb(tone, tone, c, sr, false, fxs);
                     REQUIRE(std::isfinite(r.L.back()));
                     const auto w = steadyWindowed4g(r.L, sr, 1.0f);
@@ -3961,10 +4039,10 @@ TEST_CASE("4g control-path artifact measurement campaign", "[dsp][measure4g]") {
                     for (bool rx : { false, true }) {
                         for (bool lookOn : { false, true }) {
                             dsp::Controls c = mbControls(atk250, sus0);
-                            if (rx)
+                            if (!rx)
                                 for (std::size_t b = 0;
                                      b < fxs.size() + 1 && b < 6; ++b)
-                                    c.bands[b].relax = true;
+                                    c.bands[b].aggressive = true;
                             const MbRun r = runMb(*sigp, *sigp, c, sr,
                                                   lookOn, fxs);
                             REQUIRE(std::isfinite(r.L.back()));
@@ -4015,8 +4093,8 @@ TEST_CASE("4g control-path artifact measurement campaign", "[dsp][measure4g]") {
                     float aH[6] = {};
                     aH[(setup == 0) ? 0 : 2] = 15.0f;
                     dsp::Controls c = mbControls(aH, sus0);
-                    if (rx)
-                        c.bands[(setup == 0) ? 0 : 2].relax = true;
+                    if (!rx)
+                        c.bands[(setup == 0) ? 0 : 2].aggressive = true;
                     const MbRun r = runMb(tone, tone, c, sr, lookOn, fxs);
                     REQUIRE(std::isfinite(r.L.back()));
                     const double blkSec = (double)kBlock2A / (double)sr;
@@ -4077,7 +4155,8 @@ TEST_CASE("4g control-path artifact measurement campaign", "[dsp][measure4g]") {
             for (int rep = 0; rep < 3; ++rep) {
                 dsp::Controls c = mbControls(a12, a12);
                 for (int b = 0; b < 6; ++b)
-                    c.bands[b].relax = true;
+                    c.bands[b].aggressive = false; // A6 workload = relaxed
+                                                  // (now the default)
                 c.numXovers = nodes;
                 for (int i = 0; i < nodes; ++i)
                     c.xoverHz[i] = fx[i];

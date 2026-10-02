@@ -104,21 +104,24 @@ struct DetectorConfig {
     // Step 4E base times (multiband ONLY — the gated full-band path ignores
     // them, so zero-node output stays bit-identical). Per-band actual times
     // scale by the band's timing scale: holdMs_b = holdMs * scale_b (and
-    // likewise for sustainDelayMs). Relax mode scales NEITHER. The
+    // likewise for sustainDelayMs). Standard timing scales NEITHER. The
     // developer test hook setHoldDelayMs() zeroes them for the 4D-identity
     // regression; the plugin never calls it.
     float holdMs = 5.0f;          // attack peak-hold freeze after each new peak
     float sustainDelayMs = 20.0f; // sustain-term 0->1 ramp after each new peak
-    // Step 4E Relax (per-band, dormant bool): release-only scaling. Release
-    // times (fast/ref/slow release + attack-decay) multiply by
-    // relaxReleaseFactor; attack times, hold and sustain-delay do not. The
-    // contrast exponent divisor moves from normalExponentDiv to
-    // relaxExponentDiv (softer gain per contrast, ~40% less max gain).
-    // 2x release lands at ~100-200 ms (loudness integration zone), reducing
-    // perceived distortion while preserving attack punch.
-    float relaxReleaseFactor = 2.0f;
-    float normalExponentDiv = 6.0f;  // the existing law, named for the 4E branch
-    float relaxExponentDiv = 10.0f;
+    // Step 4M1 timing modes (rename + role swap, values verbatim from 4E):
+    // the relaxed set is the STANDARD (default); the former standard set is
+    // the opt-in AGGRESSIVE mode. Release times (fast/ref/slow release +
+    // attack-decay) multiply by standardReleaseFactor when NOT aggressive;
+    // attack times, hold and sustain-delay do not scale either way. The
+    // contrast exponent divisor is aggressiveExponentDiv at the aggressive
+    // end, standardExponentDiv at the standard end (softer gain per
+    // contrast, ~40% less max gain). 2x release lands at ~100-200 ms
+    // (loudness integration zone), reducing perceived distortion; Aggressive
+    // preserves the former default attack punch.
+    float standardReleaseFactor = 2.0f;
+    float aggressiveExponentDiv = 6.0f;  // the punchy law, opt-in since 4M1
+    float standardExponentDiv = 10.0f;
     // Guards log(0), ratios and denormals.
     float epsilon = 1e-12f;
 };
@@ -135,12 +138,13 @@ struct BandControls {
     // the gated full-band path ignores them (bit-identical by construction).
     bool  mute = false;
     bool  solo = false;
-    // Step 4E: dormant Relax toggle (persisted APVTS, UI-invisible).
-    // Release-only 2x timing + softer exponent (divisor 10 vs 6) for this
-    // band; hold/sustain-delay unaffected. Multiband branch only — the
-    // gated full-band path ignores it (bit-identical by construction).
-    // Toggled click-free via a ~10 ms divisor ramp (relaxAmt_).
-    bool  relax = false;
+    // Step 4M1: Aggressive toggle (persisted APVTS band_N_relax — the ID is
+    // frozen, ON = aggressive). Default OFF = the relaxed standard timing:
+    // release-only 2x + softer exponent (divisor 10 vs 6) for this band;
+    // hold/sustain-delay unaffected. Multiband branch only — the gated
+    // full-band path ignores it (bit-identical by construction).
+    // Toggled click-free via a ~10 ms divisor ramp (stdAmt_).
+    bool  aggressive = false;
 };
 
 /// Per-band audibility weights for the multiband sum (Step 4D). Pure
@@ -339,13 +343,15 @@ private:
     // Stepped per sample in the band loop; slot-indexed like frozen gains
     // (same weight feeds both blend banks). Untouched at zero nodes.
     std::array<Smoother, kMaxBands> soloW_;
-    // Step 4E Relax divisor ramps (one per slot, ~10 ms): 0 = normal
-    // (divisor exactly 6), 1 = relaxed (divisor exactly 10). Ramps the
+    // Step 4M1 timing-mode ramps (one per slot, ~10 ms): 0 = aggressive
+    // (divisor exactly 6), 1 = standard (divisor exactly 10). Ramps the
     // exponent step click-free on mid-block toggles; release-time changes
     // need no ramp (envelope state is continuous, only the rate bends).
     // Stepped per sample in the band loop like soloW_. Untouched at zero
-    // nodes (settled 0.0 => divisor math is bit-identical to the /6 law).
-    std::array<Smoother, kMaxBands> relaxAmt_;
+    // nodes. Encoding mirrors the pre-4M1 relax ramp bit-exactly (same
+    // init 0, same tau, complementary targets), so matched logical states
+    // reproduce identical trajectories from block 0 — see the 4M1 test.
+    std::array<Smoother, kMaxBands> stdAmt_;
     // Per-sample scratch (prepare-sized by channel count; reused, never
     // allocated in process): dry, aligned dry, sidechain bands (nch x 6).
     std::vector<float> mbDry_, mbAlign_, mbSide_;

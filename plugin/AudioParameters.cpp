@@ -16,19 +16,19 @@ namespace {
 // The gain law divides the parameter by the standard exponent divisor
 // (target = param/divisor * contrast), so the number is an exponent, not
 // a dB ceiling. Percent restores TC-compatible reading: 100 % = exponent
-// 1.0. Always uses the STANDARD divisor (Relax mode divides by 10
-// internally — a separate DSP mode; labels reflect standard mode, see
+// 1.0. Always uses the AGGRESSIVE divisor (Standard mode divides by 10
+// internally — a separate DSP mode; labels reflect aggressive mode, see
 // the handoff doc). Signed integer percent + "%" suffix: 0 -> "0 %",
 // +1.3 -> "+22 %", -6 -> "-100 %". The sign follows the rounded integer
 // (no "-0 %" ever). Single helper shared by all 12 parameters.
 juce::String exponentPercentText(float v, int /*maxLen*/) {
-    constexpr double kDiv = (double)dsp::DetectorConfig{}.normalExponentDiv;
+    constexpr double kDiv = (double)dsp::DetectorConfig{}.aggressiveExponentDiv;
     const int pct = (int)std::lround((double)v / kDiv * 100.0);
     return (pct > 0 ? juce::String("+") : juce::String()) + juce::String(pct)
            + " %";
 }
 float exponentPercentValue(const juce::String& s) {
-    constexpr double kDiv = (double)dsp::DetectorConfig{}.normalExponentDiv;
+    constexpr double kDiv = (double)dsp::DetectorConfig{}.aggressiveExponentDiv;
     // getFloatValue parses the leading number ("+20 %" -> 20.0).
     return (float)(s.getFloatValue() / 100.0 * kDiv);
 }
@@ -95,11 +95,12 @@ juce::AudioProcessorValueTreeState::ParameterLayout createLayout() {
                 false,
                 juce::AudioParameterBoolAttributes{}.withAutomatable(false)));
         }
-        // Step 4E dormant Relax toggle (all six slots, band 0 included):
-        // same dormant convention. Default false keeps the 4D trajectory
-        // (divisor exactly 6, unscaled releases).
+        // Step 4M1 Aggressive toggle (all six slots, band 0 included):
+        // same dormant convention; ID and default false unchanged. Default
+        // OFF is now the relaxed standard (divisor 10, 2x releases); ON
+        // selects the punchy set (divisor exactly 6, unscaled releases).
         layout.add(std::make_unique<juce::AudioParameterBool>(
-            ids::bandRelax(b), "Band " + juce::String(b + 1) + " Relax",
+            ids::bandRelax(b), "Band " + juce::String(b + 1) + " Aggressive",
             false,
             juce::AudioParameterBoolAttributes{}.withAutomatable(false)));
     }
@@ -169,7 +170,13 @@ juce::AudioProcessorValueTreeState::ParameterLayout createLayout() {
             juce::AudioParameterFloatAttributes{}.withAutomatable(false));
     };
 
+    // Step 4H: 1024 joins the size list; default 4096 (index 2). Overlap
+    // and window are new dormant settings (persisted, never automated,
+    // UI-invisible until the settings-panel step): 75 % overlap + Hann
+    // reproduce the previous fixed behaviour exactly.
     layout.add(nonAutoChoice(ids::specFftSize, "Spectrum FFT Size", specFftSizeItems(), 2));
+    layout.add(nonAutoChoice(ids::specOverlap, "Spectrum Overlap", specOverlapItems(), 2));
+    layout.add(nonAutoChoice(ids::specWindow, "Spectrum Window", specWindowItems(), 0));
     layout.add(nonAutoFloat(ids::specSpeed, "Spectrum Average Time", 50.0f, 3000.0f,
                             1.0f, 300.0f, 300.0f));
     layout.add(nonAutoChoice(ids::specSmooth, "Spectrum Smoothing", specSmoothItems(), 1));

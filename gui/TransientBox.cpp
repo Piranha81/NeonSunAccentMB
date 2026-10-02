@@ -1,9 +1,13 @@
-// TransientBox.cpp
+// TransientBox.cpp — fixed-band drag lane (4M2: no rebind machinery).
 #include "TransientBox.h"
 #include "AccentLookAndFeel.h"
 #include "AccentEditor.h"
+#include "BandAccentPalette.h"
 #include "HoverTooltip.h"
 #include "../dsp/TransientShaper.h"
+#include "../dsp/SpectrumMath.h"
+#include "../plugin/AudioParameters.h"
+#include "../plugin/CrossoverParams.h"
 #include <cmath>
 
 namespace accent::gui {
@@ -15,7 +19,7 @@ namespace {
 // contour so the two can never drift apart. Segments are kept straight
 // where the reference is straight (chord-aligned control points); curvature
 // lives only in the peak rounding, the decay ease, and the sustain knee.
-constexpr float kEnvH = 28.0f;
+constexpr float kEnvH = 25.2f; // 4M4: 28.0->25.2 (direct -10%)
 
 struct EnvelopeGeom {
     float left = 0.0f;
@@ -36,7 +40,7 @@ EnvelopeGeom envelopeGeom(float left, float w, float zeroY, float topLimit) {
     e.right = left + w;
     e.startY = zeroY + kEnvH * 0.84f;
     e.peakX = left + w * 0.57f;
-    e.peakY = juce::jmax(topLimit, zeroY - 34.2f);
+    e.peakY = juce::jmax(topLimit, zeroY - 30.8f); // 4M4: 34.2->30.8
     e.plateauY = zeroY;
     e.kneeX = left + w * 0.47f;
     e.tailEndY = zeroY + kEnvH * 0.84f;
@@ -115,14 +119,20 @@ void buildSustainContour(juce::Path& p, const EnvelopeGeom& e) {
 
 TransientBox::TransientBox(juce::AudioProcessorValueTreeState& apvts,
                            plugin::SharedState& shared,
-                           Kind kind)
-    : apvts_(apvts), shared_(shared), kind_(kind) {
-    const juce::String id = kind == Kind::Attack ? "band_0_attack" : "band_0_sustain";
-    paramId_ = id;
-    param_ = apvts.getParameter(id);
-    enabledParam_ = apvts.getParameter("band_0_enabled");
-    setRepaintsOnMouseActivity(true);
+                           Kind kind,
+                           int band)
+    : apvts_(apvts), shared_(shared), kind_(kind),
+      bandIndex_(juce::jlimit(0, 5, band)) {
+    // Step 4M2: fixed-band lane. The kind param + enabled flag bind once
+    // here and never move (the strip owns the S/M/A toggles now — no
+    // ButtonAttachments in the lane at all, so the 4J teardown race class
+    // cannot occur). Writes nothing, opens no gestures.
+    paramId_ = (kind_ == Kind::Attack) ? params::ids::bandAttack(bandIndex_)
+                                       : params::ids::bandSustain(bandIndex_);
+    param_ = apvts_.getParameter(paramId_);
+    enabledParam_ = apvts_.getParameter(params::ids::bandEnabled(bandIndex_));
     apvts_.addParameterListener(paramId_, this);
+    setRepaintsOnMouseActivity(true);
 
     startTimerHz(30); // glow-meter smoothing cadence only
 }
@@ -130,6 +140,21 @@ TransientBox::TransientBox(juce::AudioProcessorValueTreeState& apvts,
 TransientBox::~TransientBox() {
     stopTimer();
     apvts_.removeParameterListener(paramId_, this);
+}
+
+void TransientBox::cancelDrag() {
+    // Owner-side drag abort (topology rebuild destroys the lane): close an
+    // open knob gesture here so the host never sees a begin without its
+    // end. The lane forgets the drag; a later mouseUp is a harmless no-op.
+    if (dragging_) {
+        if (param_ != nullptr)
+            param_->endChangeGesture();
+        dragging_ = false;
+    }
+}
+
+juce::Colour TransientBox::accent() const {
+    return bandAccent(bandIndex_);
 }
 
 void TransientBox::updateMeterSmoothing() {
@@ -143,6 +168,31 @@ void TransientBox::updateMeterSmoothing() {
     smoothedProcDb_ += (target - smoothedProcDb_) * coeff;
     if (std::fabs(smoothedProcDb_ - target) < 0.01f)
         smoothedProcDb_ = target;
+}
+
+float TransientBox::bandGrDb() const {
+    // Band GR source: measured applied-gain magnitude of the lane's fixed
+    // band (SharedState, lock-free acquire like every other meter read).
+    // 0 when the band is disabled or idle. Unsigned by construction — the
+    // text readout shows magnitude (direction needs a sign, magnitudes
+    // have none; the halo keeps the global signed path — see handoff).
+    if (!isEnabled())
+        return 0.0f;
+    if (bandIndex_ < 0 || bandIndex_ >= dsp::kMaxBands)
+        return 0.0f;
+    return shared_.bandGainDb[(std::size_t)bandIndex_].load(std::memory_order_acquire);
+}
+
+void TransientBox::updateBandSmoothing() {
+    // Same taus/shape as the glow smoother: calm stepping, never geometry.
+    const float target = bandGrDb();
+    constexpr float dtMs = 33.333f;
+    const bool rising = target > bandSmDb_;
+    const float tauMs = rising ? 300.0f : 600.0f;
+    const float coeff = 1.0f - std::exp(-dtMs / tauMs);
+    bandSmDb_ += (target - bandSmDb_) * coeff;
+    if (std::fabs(bandSmDb_ - target) < 0.01f)
+        bandSmDb_ = target;
 }
 
 void TransientBox::setNeutralBounds(juce::Rectangle<int> r) {
@@ -209,7 +259,10 @@ float TransientBox::dbRangeCeil() const {
 }
 
 float TransientBox::getDb() const {
-    if (auto* v = apvts_.getRawParameterValue(kind_ == Kind::Attack ? "band_0_attack" : "band_0_sustain"))
+    const juce::String id = (kind_ == Kind::Attack)
+        ? params::ids::bandAttack(bandIndex_)
+        : params::ids::bandSustain(bandIndex_);
+    if (auto* v = apvts_.getRawParameterValue(id))
         return v->load();
     return 0.0f;
 }
@@ -226,20 +279,25 @@ void TransientBox::setDb(float db) {
 }
 
 juce::String TransientBox::getDisplayValue() const {
-    if (!isEnabled())
+    // Step 4J (4F pending): delegate to the APVTS text function (percent
+    // world, e.g. "+22 %") instead of local dB formatting.
+    if (!isEnabled() || param_ == nullptr)
         return "--";
-    const float db = getDb();
-    if (db > -0.05f && db < 0.05f) return "0.0 dB";
-    if (db > 0.0f) return "+" + juce::String(db, 1) + " dB";
-    return juce::String(db, 1) + " dB";
+    return param_->getText(param_->getValue(), 32);
 }
 
-void TransientBox::setDisplayValue(float db) {
-    setDb(db); // single source of truth: jlimit + APVTS + updateGeometry
+void TransientBox::setDisplayText(const juce::String& text) {
+    // Typed commit parses through the same APVTS text function (percent
+    // -> exponent -> units); single source of truth downstream (setDb).
+    if (param_ == nullptr)
+        return;
+    const float norm = param_->getValueForText(text); // normalised (JUCE 8)
+    const auto& r = param_->getNormalisableRange();
+    setDb(r.convertFrom0to1(juce::jlimit(0.0f, 1.0f, norm)));
     showHoverTip(); // refresh tooltip second line after typed commit
 }
 bool TransientBox::isEnabled() const {
-    if (auto* v = apvts_.getRawParameterValue("band_0_enabled"))
+    if (auto* v = apvts_.getRawParameterValue(params::ids::bandEnabled(bandIndex_)))
         return v->load() >= 0.5f;
     return true;
 }
@@ -300,14 +358,18 @@ void TransientBox::paint(juce::Graphics& g) {
     // and drag behavior unchanged.
     {
         const EnvelopeGeom eg = envelopeGeom(curveLeft, curveW, curveBaseY,
-                                             bounds.getY() + 4.0f);
+                                             bounds.getY() + 3.6f); // 4M4: 4.0->3.6
         juce::Path env;
         if (kind_ == Kind::Attack)
             buildAttackContour(env, eg);
         else
             buildSustainContour(env, eg);
-        g.setColour(juce::Colour(0xFF35363B));
-        g.strokePath(env, juce::PathStrokeType(4.9f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+        g.setColour(accent()); // the lane's control indicator (was neutral grey)
+        // Step 4M3: stroke scales with lane width (6-band lanes are ~30 px;
+        // full-size lanes keep the 4.9 px reference stroke).
+        g.strokePath(env, juce::PathStrokeType(juce::jlimit(2.0f, 4.9f, curveW * 0.045f),
+                                              juce::PathStrokeType::curved,
+                                              juce::PathStrokeType::rounded));
     }
     // One-sided directional halo — driven exclusively by smoothed DSP dB.
     // Strictly above the curve for gain increase, strictly below for reduction.
@@ -326,7 +388,7 @@ void TransientBox::paint(juce::Graphics& g) {
                 if (norm > 0.0f) {
                     // Same per-kind contour as the painted curve (never drifts).
                     const EnvelopeGeom eg = envelopeGeom(curveLeft, curveW, curveBaseY,
-                                                         bounds.getY() + 4.0f);
+                                                         bounds.getY() + 3.6f); // 4M4
                     juce::Path contour;
                     float extremeY = curveBaseY;
                     if (kind_ == Kind::Attack) {
@@ -355,7 +417,7 @@ void TransientBox::paint(juce::Graphics& g) {
                             juce::Path shifted = contour;
                             shifted.applyTransform(juce::AffineTransform::translation(
                                 0.0f, isIncrease ? -offset : offset));
-                            g.setColour(juce::Colour(0xFFB4B6BE).withAlpha(
+                            g.setColour(accent().withAlpha(
                                 juce::jlimit(0.0f, 0.50f, alpha)));
                             g.strokePath(shifted, juce::PathStrokeType(
                                 3.4f - 2.0f * t, juce::PathStrokeType::curved,
@@ -366,21 +428,24 @@ void TransientBox::paint(juce::Graphics& g) {
             }
         }
     }
-    // Dynamic processing readout: actual applied DSP gain (smoothed proc dB,
-    // same source as the glow meter — never the user-set param). Anchored to
-    // the neutral center, just below it and clear of both curves' strokes;
-    // sustain sits slightly left where its curve is still flat. Drawn last so
-    // it stays legible over the glow trail.
-    if (readoutAlpha_ > 0.01f && std::fabs(shownProcDb_) >= 0.05f) {
-        juce::String rt = (shownProcDb_ > 0.0f ? juce::String("+") : juce::String())
-                        + juce::String(shownProcDb_, 1) + " dB";
-        const float readoutCY = curveBaseY + 20.0f;
-        constexpr float readoutW = 76.0f;
+    // Dynamic processing readout: measured applied-gain magnitude of the
+    // active band (SharedState peak, NOT the user param, NOT the global
+    // meter). Unsigned by construction — magnitudes carry no direction;
+    // the halo above keeps the global signed path. Anchored to the neutral
+    // center, just below it and clear of both curves' strokes; sustain sits
+    // slightly left where its curve is still flat. Drawn last so it stays
+    // legible over the glow trail.
+    if (bandReadoutAlpha_ > 0.01f && bandShownDb_ >= 0.05f) {
+        juce::String rt = juce::String(bandShownDb_, 1) + " dB";
+        const float readoutCY = curveBaseY + 18.0f; // 4M4: 20.0->18.0
+        // Step 4M3: readout scales with lane width (narrow 6-band lanes get
+        // a smaller face; values are unaffected — tests assert the number).
+        const float readoutW = juce::jmin(76.0f, (float)getWidth() * 0.92f);
         const float readoutCX = curveLeft + curveW * 0.5f
-                              + (kind_ == Kind::Sustain ? -18.0f : 0.0f);
-        juce::Rectangle<float> rr(readoutCX - readoutW * 0.5f, readoutCY - 8.0f,
-                                  readoutW, 16.0f);
-        g.setFont(juce::FontOptions(15.0f));
+                               + (kind_ == Kind::Sustain ? -18.0f : 0.0f);
+        juce::Rectangle<float> rr(readoutCX - readoutW * 0.5f, readoutCY - 7.0f,
+                                  readoutW, 14.0f); // 4M4: 8.0/16.0->7.0/14.0
+        g.setFont(juce::FontOptions(getWidth() >= 100 ? 15.0f : 11.0f));
         // Heavy black padding around every glyph so the value reads over
         // glow: solid 2px border plus a soft 3px halo ring.
         for (int ox = -3; ox <= 3; ++ox)
@@ -388,21 +453,22 @@ void TransientBox::paint(juce::Graphics& g) {
                 if (ox == 0 && oy == 0) continue;
                 const int m = juce::jmax(std::abs(ox), std::abs(oy));
                 if (m == 3)
-                    g.setColour(juce::Colours::black.withAlpha(0.30f * readoutAlpha_));
+                    g.setColour(juce::Colours::black.withAlpha(0.30f * bandReadoutAlpha_));
                 else
-                    g.setColour(juce::Colours::black.withAlpha(readoutAlpha_));
+                    g.setColour(juce::Colours::black.withAlpha(bandReadoutAlpha_));
                 g.drawText(rt, rr.translated((float)ox, (float)oy),
                            juce::Justification::centred, false);
             }
-        g.setColour(Theme::textDim().withAlpha(readoutAlpha_));
+        // GR readout in the band accent (meter shading); the strip owns
+        // identity now — no per-lane header (mockup reference).
+        g.setColour(accent().withAlpha(bandReadoutAlpha_));
         g.drawText(rt, rr, juce::Justification::centred, false);
     }
 }
 
-void TransientBox::resized() {}
 void TransientBox::showHoverTip() {
     // Same shared tooltip, font, style, and hover behavior as all controls;
-    // content only: name + current user-set value (signed dB, never DSP data).
+    // content only: name + current user-set value (APVTS text, never DSP data).
     if (auto* ed = findParentComponentOfClass<AccentEditor>()) {
         if (auto* tip = ed->getHoverTooltip()) {
             tip->showForLines(this,
@@ -439,6 +505,11 @@ void TransientBox::scheduleTooltipHide() {
 
 void TransientBox::mouseDown(const juce::MouseEvent& e) {
     dragging_ = true;
+    // One APVTS gesture per knob drag (host undo = one entry). Closed on
+    // mouseUp, or on cancelDrag when the owner rebuilds mid-drag (the
+    // param is fixed — no reopen dance anymore).
+    if (param_ != nullptr)
+        param_->beginChangeGesture();
     // Capture in stable screen space so updateGeometry() resizing the box
     // does not shift the drag origin mid-drag.
     dragStartScreen_ = e.getScreenPosition();
@@ -456,7 +527,14 @@ void TransientBox::mouseDrag(const juce::MouseEvent& e) {
     setDb(dbAtDragStart_ + delta);
     if (hovering_) showHoverTip(); // keep second hover line current while dragging
 }
-void TransientBox::mouseUp(const juce::MouseEvent&) { dragging_ = false; repaint(); }
+void TransientBox::mouseUp(const juce::MouseEvent&) {
+    // Balances the mouseDown begin (a no-op after cancelDrag, which
+    // already closed the gesture and cleared the flag).
+    if (dragging_ && param_ != nullptr)
+        param_->endChangeGesture();
+    dragging_ = false;
+    repaint();
+}
 
 void TransientBox::mouseWheelMove(const juce::MouseEvent& e,
                                   const juce::MouseWheelDetails& wheel) {
@@ -491,39 +569,37 @@ void TransientBox::mouseDoubleClick(const juce::MouseEvent&) {
 }
 
 void TransientBox::timerCallback() {
-    updateMeterSmoothing();
-    // Readout peak-picks the same smoothed DSP proc dB as the glow meter:
-    // extremes accumulate over each 1 s window, then publish once — max when
-    // gaining, min when cutting — so the value steps calmly. A quiet window
-    // falls through to the hold (~1 s) then fade (never a static 0.0 dB).
-    intervalMaxDb_ = juce::jmax(intervalMaxDb_, smoothedProcDb_);
-    intervalMinDb_ = juce::jmin(intervalMinDb_, smoothedProcDb_);
+    updateMeterSmoothing(); // halo source (global signed path, untouched)
+    // Band GR readout: same peak-pick/hold/fade shape as before, fed by
+    // the lane's fixed-band magnitude (unsigned by construction). A quiet
+    // window falls through to the hold (~1 s) then fade (never static).
+    updateBandSmoothing();
+    bandIntervalMax_ = juce::jmax(bandIntervalMax_, bandSmDb_);
     if (--intervalTicks_ <= 0) {
         intervalTicks_ = kReadoutIntervalTicks;
-        const float candidate = smoothedProcDb_ >= 0.0f ? intervalMaxDb_ : intervalMinDb_;
-        intervalMaxDb_ = -1.0e9f;
-        intervalMinDb_ = 1.0e9f;
-        if (std::fabs(candidate) >= 0.05f) {
-            shownProcDb_ = candidate;
-            holdTicks_ = kReadoutHoldTicks;
-            fadeTicks_ = kReadoutFadeTicks;
-            readoutAlpha_ = 1.0f;
+        const float candidate = bandIntervalMax_;
+        bandIntervalMax_ = -1.0e9f;
+        if (candidate >= 0.05f) {
+            bandShownDb_ = candidate;
+            bandHoldTicks_ = kReadoutHoldTicks;
+            bandFadeTicks_ = kReadoutFadeTicks;
+            bandReadoutAlpha_ = 1.0f;
         }
     }
-    if (readoutAlpha_ > 0.01f && std::fabs(shownProcDb_) >= 0.05f
-        && std::fabs(smoothedProcDb_) >= 0.05f) {
+    if (bandReadoutAlpha_ > 0.01f && bandShownDb_ >= 0.05f
+        && bandSmDb_ >= 0.05f) {
         // Fresh activity inside the current window: keep the hold alive so a
         // lone quiet window can't start the fade mid-processing.
-        holdTicks_ = kReadoutHoldTicks;
-        fadeTicks_ = kReadoutFadeTicks;
-        readoutAlpha_ = 1.0f;
-    } else if (holdTicks_ > 0) {
-        --holdTicks_;
-    } else if (fadeTicks_ > 0) {
-        --fadeTicks_;
-        readoutAlpha_ = (float)fadeTicks_ / (float)kReadoutFadeTicks;
+        bandHoldTicks_ = kReadoutHoldTicks;
+        bandFadeTicks_ = kReadoutFadeTicks;
+        bandReadoutAlpha_ = 1.0f;
+    } else if (bandHoldTicks_ > 0) {
+        --bandHoldTicks_;
+    } else if (bandFadeTicks_ > 0) {
+        --bandFadeTicks_;
+        bandReadoutAlpha_ = (float)bandFadeTicks_ / (float)kReadoutFadeTicks;
     } else {
-        readoutAlpha_ = 0.0f;
+        bandReadoutAlpha_ = 0.0f;
     }
     repaint();
     // Keep tooltip visible briefly (~1 s) after mouseExit so user can

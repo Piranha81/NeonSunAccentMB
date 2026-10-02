@@ -45,20 +45,27 @@ float SpectrumEngine::dbToPower(float db) const noexcept {
 }
 
 SpectrumEngine::SpectrumEngine(plugin::SharedState& shared) : shared_(shared) {
-    // Precompute the Hann tables once (all supported sizes). Coherent gain
-    // is the measured mean — no magic constants downstream.
+    // Precompute the window tables once (all windows x all supported
+    // sizes; Step 4H). Coherent gain is the measured mean — no magic
+    // constants downstream. ~0.5 MB total, message-thread one-off.
     const int sizes[] = { 1024, 2048, 4096, 8192, 16384 };
-    for (int s : sizes) {
-        auto table = std::make_shared<std::vector<float>>((std::size_t)s);
-        double sum = 0.0;
-        for (int n = 0; n < s; ++n) {
-            const double c = dsp::windowCoeff(dsp::SpecWindow::Hann, (std::size_t)n,
-                                              (std::size_t)s);
-            (*table)[(std::size_t)n] = (float)c;
-            sum += c;
+    const dsp::SpecWindow wins[] = {
+        dsp::SpecWindow::Hann, dsp::SpecWindow::BlackmanHarris,
+        dsp::SpecWindow::Kaiser86, dsp::SpecWindow::FlatTop,
+    };
+    for (int wi = 0; wi < 4; ++wi) {
+        for (int s : sizes) {
+            auto table = std::make_shared<std::vector<float>>((std::size_t)s);
+            double sum = 0.0;
+            for (int n = 0; n < s; ++n) {
+                const double c = dsp::windowCoeff(wins[wi], (std::size_t)n,
+                                                  (std::size_t)s);
+                (*table)[(std::size_t)n] = (float)c;
+                sum += c;
+            }
+            windowTables_[{ wi, s }] = table;
+            windowGains_[{ wi, s }] = sum / (double)s;
         }
-        windowTables_[{ 0, s }] = table;
-        windowGains_[{ 0, s }] = sum / (double)s;
     }
 
     lfRt_.staging.assign((std::size_t)(2 * kMaxFftSize), 0.0f);
@@ -141,13 +148,17 @@ SpectrumEngine::buildConfig(const AnalyzerSettings& s, double sampleRate) {
     cfg->sampleRate = sampleRate > 0.0 ? sampleRate : 48000.0;
     cfg->settings = s;
 
-    const int lfN = sanitiseSize(s.fftSize, kLfSizes, 4, 8192);
-    const int wIdx = 0; // Hann (internal constant)
+    const int lfN = sanitiseSize(s.fftSize, kLfSizes, 5, 4096);
+    // Window follows the setting on both paths (Step 4H; was hard Hann).
+    int wIdx = s.windowIdx;
+    if (wIdx < 0) wIdx = 0;
+    if (wIdx > 3) wIdx = 3;
+    // Overlap follows the setting on both paths (Step 4H; was fixed 75 %).
+    const float ov = dsp::sanitiseOverlapFrac(s.overlapFrac);
 
     auto buildPath = [&](PathConfig& pc, int n, double minHopSec) {
         pc.n = n;
-        int hop = (int)std::lround((double)n * (1.0 - (double)kOverlapFrac));
-        if (hop < 1) hop = 1;
+        int hop = dsp::hopSamples(n, ov);
         const int minHop = (int)std::ceil(cfg->sampleRate * minHopSec);
         if (hop < minHop) hop = minHop; // hard CPU guard
         pc.hop = hop;
@@ -259,6 +270,7 @@ void SpectrumEngine::checkConfig() {
             std::lock_guard<std::mutex> lock(configMutex_);
             active_ = cfg;
         }
+        configBuilds_.fetch_add(1, std::memory_order_relaxed);
         lfRt_.staged = 0;
         hfRt_.staged = 0;
         lfRt_.fresh = false;
@@ -337,7 +349,9 @@ void SpectrumEngine::mergePublish(double dtSec) {
 
     const AnalyzerSettings& s = cfg->settings;
     const float release = juce::jlimit(10.0f, 3000.0f, s.speedMs);
-    const float aAtt = dsp::ballisticAlpha((float)dtSec, kAttackMs);
+    // Step 4H: fast display attack ~= speed / 20 (was a fixed 10 ms).
+    const float aAtt = dsp::ballisticAlpha((float)dtSec,
+                                           dsp::ballisticAttackMs(release));
     const float aRel = dsp::ballisticAlpha((float)dtSec, release);
 
     // Pass 1: per-path power-DENSITY estimates in dBFS/Hz (mean over covered

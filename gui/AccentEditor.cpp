@@ -33,9 +33,11 @@ AccentEditor::AccentEditor(AudioProcessor& proc,
     addChildComponent(*hoverTooltip_); // on top, initially hidden
     addChildComponent(*settingsOverlay_); // modal, on top of everything
 
+    // Step 4M4: direct -10% heights (widths untouched): default 680->612,
+    // min 600->540, max 1080->972.
     setResizable(true, true);
-    setResizeLimits(800, 600, 1920, 1080);
-    setSize(1000, 680);
+    setResizeLimits(800, 540, 1920, 972);
+    setSize(1000, 612);
 }
 
 void AccentEditor::paint(juce::Graphics& g) {
@@ -52,12 +54,12 @@ void AccentEditor::resized() {
 
     // Title box flush top+left — restored previous width (compaction not needed)
     const int headerW = 242; // restored from 220
-    const int headerH = 54;
+    const int headerH = 49; // 4M4: 54->49 (content fits: 37 px logo + subtitle)
     header_->setBounds(0, 0, headerW, headerH);
 
     // Controls box flush bottom+right — hard-coded literals (no scaling expr)
     const int footerW = 213; // was 250 -> 213 for 30 pct less right empty (36 -> 25)
-    const int footerH = 64; // was 72 -> 64 with 40 pct margin reduction (10 -> 6)
+    const int footerH = 58; // 4M4: 64->58 (children 52/36 fit; knobY recentres)
     const int fx = getWidth() - footerW;
     const int fy = getHeight() - footerH;
     footer_->setBounds(fx, fy, footerW, footerH);

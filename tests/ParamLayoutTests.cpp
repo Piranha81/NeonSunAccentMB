@@ -91,12 +91,12 @@ TEST_CASE("lookahead toggle layout", "[params]") {
     REQUIRE(p->get() == true); // default ON
     REQUIRE(p->isAutomatable() == false); // persisted setting, not automated
 
-    // Layout census via the state tree (Step 4E): 6 bands x (attack +
+    // Layout census via the state tree (Step 4H): 6 bands x (attack +
     // sustain + enabled + mute + solo + relax) + mix + output + bypass +
-    // lookahead + 6 spec_* + 5 xover (enabled + hz) = 56. Automatable:
+    // lookahead + 8 spec_* + 5 xover (enabled + hz) = 58. Automatable:
     // band_0 x3 + mix/output/bypass + 5 xover_hz = 11 (bands 1..5 +
-    // xover_enabled + mute/solo/relax dormant).
-    REQUIRE(proc.apvts.state.getNumChildren() == 56);
+    // xover_enabled + mute/solo/relax/spec_* dormant).
+    REQUIRE(proc.apvts.state.getNumChildren() == 58);
     int automatable = 0;
     for (int i = 0; i < proc.apvts.state.getNumChildren(); ++i) {
         const auto id = proc.apvts.state.getChild(i).getProperty("id").toString();
@@ -324,7 +324,7 @@ void setBandMuteSolo(juce::AudioProcessorValueTreeState& apvts, int b,
 
 TEST_CASE("4d solo/mute dormant layout", "[params][4d]") {
     StubProcessor proc;
-    REQUIRE(params::kSchemaVersion == 4); // bumped 3 -> 4 by 4E (band relax)
+    REQUIRE(params::kSchemaVersion == 5); // bumped 4 -> 5 by 4H (spec overlap/window)
     for (int b = 0; b <= 5; ++b) {
         auto* m = dynamic_cast<juce::AudioParameterBool*>(
             proc.apvts.getParameter(params::ids::bandMute(b)));
@@ -403,8 +403,31 @@ TEST_CASE("4d mute/solo ride with insert/remove slots", "[params][4d]") {
 }
 
 // ---------------------------------------------------------------------------
-// Step 4E: dormant Relax toggle per slot (all six bands, band 0 included).
-// Persisted, non-automatable, UI-invisible; default false = 4D trajectory.
+// Step 4I: order->slot helper for gesture code (CrossoverParams, shared
+// with removeCrossoverNode — single first-match rule, no reimplementation).
+// ---------------------------------------------------------------------------
+
+TEST_CASE("4i order-to-slot mapping follows frequency order", "[params][4i]") {
+    StubProcessor proc;
+    // Nodes on storage slots 0 and 2 (slot 1 disabled): order is by freq.
+    setXover(proc.apvts, 0, true, 200.0f);
+    setXover(proc.apvts, 1, false, 999.0f);
+    setXover(proc.apvts, 2, true, 1000.0f);
+    REQUIRE(params::xoverSlotForOrderIndex(proc.apvts, 0) == 0);
+    REQUIRE(params::xoverSlotForOrderIndex(proc.apvts, 1) == 2);
+    REQUIRE(params::xoverSlotForOrderIndex(proc.apvts, 2) == -1);
+    REQUIRE(params::xoverSlotForOrderIndex(proc.apvts, -1) == -1);
+    // Empty set: every index misses.
+    StubProcessor empty;
+    REQUIRE(params::xoverSlotForOrderIndex(empty.apvts, 0) == -1);
+    std::printf("4i-slots | order->slot first-match ok, out-of-range -1\n");
+}
+
+// ---------------------------------------------------------------------------
+// Step 4E: dormant timing-flag toggle per slot (all six bands, band 0
+// included). Persisted, non-automatable, UI-invisible; the frozen
+// band_N_relax ID now means Aggressive when true (4M1: default false =
+// the relaxed standard, no longer the 4D trajectory).
 // Schema v3 -> v4 (new params, same convention as 4A/4D).
 // ---------------------------------------------------------------------------
 
@@ -425,12 +448,12 @@ void setBandRelax(juce::AudioProcessorValueTreeState& apvts, int b,
 
 TEST_CASE("4e relax dormant layout", "[params][4e]") {
     StubProcessor proc;
-    REQUIRE(params::kSchemaVersion == 4);
+    REQUIRE(params::kSchemaVersion == 5); // bumped 4 -> 5 by 4H (spec overlap/window)
     for (int b = 0; b <= 5; ++b) {
         auto* r = dynamic_cast<juce::AudioParameterBool*>(
             proc.apvts.getParameter(params::ids::bandRelax(b)));
         REQUIRE(r != nullptr);
-        REQUIRE(r->get() == false); // neutral default: 4D trajectory
+        REQUIRE(r->get() == false); // 4M1: default OFF = relaxed standard
         REQUIRE(!r->isAutomatable());
     }
 }
@@ -442,7 +465,8 @@ TEST_CASE("4e relax persistence and upgrade", "[params][4e]") {
     setBandMuteSolo(src.apvts, 2, true, true);
     setBandAtkSus(src.apvts, 2, 6.0f, -6.0f);
 
-    // v4 round-trip preserves relax alongside everything else.
+    // v4 round-trip preserves the flag alongside everything else (values
+    // ride the frozen ID verbatim — 4M1 changed the meaning, not the bits).
     juce::ValueTree tree = src.apvts.copyState();
     StubProcessor dst;
     dst.apvts.replaceState(tree);
@@ -453,7 +477,7 @@ TEST_CASE("4e relax persistence and upgrade", "[params][4e]") {
 
     // v3-session upgrade: strip every 4E key (band_*_relax) to mimic a
     // version-3 session, then load into a FRESH instance — missing keys
-    // fall back to neutral (false = 4D trajectory) while the rest
+    // fall back to the 4M1 relaxed standard (false) while the rest
     // survives. Same JUCE replaceState semantics the 4A/4D upgrades rely on.
     juce::ValueTree oldTree = src.apvts.copyState();
     for (int i = oldTree.getNumChildren() - 1; i >= 0; --i) {
@@ -472,19 +496,53 @@ TEST_CASE("4e relax rides with insert/remove slots", "[params][4e]") {
     StubProcessor proc;
     setXover(proc.apvts, 0, true, 200.0f);
     setXover(proc.apvts, 1, true, 1000.0f);
-    setBandRelax(proc.apvts, 1, true);   // band 1 relaxed
+    setBandRelax(proc.apvts, 1, true);   // band 1 aggressive (4M1 meaning)
     setBandRelax(proc.apvts, 2, false);
     // Insert 450 Hz between bands 1 and 2: the new upper band inherits the
-    // split band's relax; higher bands shift right with theirs.
+    // split band's flag; higher bands shift right with theirs.
     REQUIRE(params::insertCrossoverNode(proc.apvts, 450.0f));
-    REQUIRE(getBandRelax(proc.apvts, 1) == true);  // split band keeps relax
+    REQUIRE(getBandRelax(proc.apvts, 1) == true);  // split band keeps flag
     REQUIRE(getBandRelax(proc.apvts, 2) == true);  // inherited from band 1
     REQUIRE(getBandRelax(proc.apvts, 3) == false); // shifted right
     // Remove the 450 Hz node (order index 1): merge keeps the LOWER
-    // neighbour's relax; higher bands shift left.
+    // neighbour's flag; higher bands shift left.
     REQUIRE(params::removeCrossoverNode(proc.apvts, 1));
     REQUIRE(getBandRelax(proc.apvts, 1) == true);  // lower neighbour kept
     REQUIRE(getBandRelax(proc.apvts, 2) == false); // shifted left
+}
+
+// ---------------------------------------------------------------------------
+// Step 4M1: timing-flag semantics. The ID is frozen (band_N_relax) but ON =
+// Aggressive, OFF (default) = the relaxed standard. Pins the new contract:
+// ID string unchanged, display name "Aggressive", OFF default, round-trip,
+// census/schema untouched (no param added, none renamed).
+// ---------------------------------------------------------------------------
+
+TEST_CASE("4m1 aggressive flag layout and defaults", "[params][4m1]") {
+    StubProcessor proc;
+    REQUIRE(params::kSchemaVersion == 5);
+    REQUIRE(proc.apvts.state.getNumChildren() == 58); // no ID added/renamed
+    for (int b = 0; b <= 5; ++b) {
+        REQUIRE(params::ids::bandRelax(b)
+                == "band_" + juce::String(b) + "_relax"); // ID frozen
+        auto* p = dynamic_cast<juce::AudioParameterBool*>(
+            proc.apvts.getParameter(params::ids::bandRelax(b)));
+        REQUIRE(p != nullptr);
+        REQUIRE(p->get() == false); // OFF = relaxed standard
+        REQUIRE(!p->isAutomatable());
+        REQUIRE(p->getName(128) == "Band " + juce::String(b + 1) + " Aggressive");
+    }
+    // Round-trip both states through the frozen ID.
+    setBandRelax(proc.apvts, 2, true);
+    REQUIRE(getBandRelax(proc.apvts, 2) == true);
+    setBandRelax(proc.apvts, 2, false);
+    REQUIRE(getBandRelax(proc.apvts, 2) == false);
+    juce::ValueTree tree = proc.apvts.copyState();
+    setBandRelax(proc.apvts, 2, true);
+    StubProcessor dst;
+    dst.apvts.replaceState(tree); // saved OFF stays OFF (standard)
+    REQUIRE(getBandRelax(dst.apvts, 2) == false);
+    std::printf("4m1-params | ID frozen, display Aggressive, OFF default, census 58, schema 5\n");
 }
 
 // ---------------------------------------------------------------------------
@@ -571,11 +629,12 @@ TEST_CASE("4f attack/sustain percent display", "[params][4f]") {
     REQUIRE(std::fabs(valueOf(atk0id, "20%") - normOf(atk0id, 1.2f)) <= 1e-6f);
     REQUIRE(std::fabs(valueOf(sus0id, "-100 %") - normOf(sus0id, -6.0f)) <= 1e-6f);
 
-    // Compatibility pin (byte-identical to pre-change): census 56,
-    // schema 4, ranges/defaults/order untouched. Order pinned at the
-    // layout seams (per-band sextets, xover block, globals, spec block).
-    REQUIRE(proc.apvts.state.getNumChildren() == 56);
-    REQUIRE(params::kSchemaVersion == 4);
+    // Compatibility pin (Step 4H: census 58, schema 5 — the only two
+    // intentional moves; ranges/defaults/order otherwise untouched).
+    // Order pinned at the layout seams (per-band sextets, xover block,
+    // globals, spec block).
+    REQUIRE(proc.apvts.state.getNumChildren() == 58);
+    REQUIRE(params::kSchemaVersion == 5);
     for (int b = 0; b <= 5; ++b) {
         auto* a = dynamic_cast<juce::AudioParameterFloat*>(
             proc.apvts.getParameter(params::ids::bandAttack(b)));
@@ -595,8 +654,10 @@ TEST_CASE("4f attack/sustain percent display", "[params][4f]") {
     };
     // Order pin: the APVTS state tree sorts children alphabetically by ID
     // (JUCE invariant — verified by dump 2026-09-29). Sortedness plus the
-    // seam positions below pin the full 56-ID sequence without hardcoding
+    // seam positions below pin the full 58-ID sequence without hardcoding
     // it; any ID/range/count change breaks census, seams, or sortedness.
+    // (Step 4H: spec_overlap/spec_window sort into the spec block, pushing
+    // the xover seams 46 -> 48 and the tail 55 -> 57.)
     for (int i = 1; i < proc.apvts.state.getNumChildren(); ++i)
         REQUIRE(childId(i - 1).compare(childId(i)) < 0);
     REQUIRE(childId(0) == params::ids::bandAttack(0));
@@ -605,7 +666,218 @@ TEST_CASE("4f attack/sustain percent display", "[params][4f]") {
     REQUIRE(childId(35) == params::ids::bandSustain(5));
     REQUIRE(childId(36) == params::ids::bypass);
     REQUIRE(childId(38) == params::ids::mix);
-    REQUIRE(childId(46) == params::ids::xoverEnabled(0));
-    REQUIRE(childId(55) == params::ids::xoverHz(4));
-    std::printf("4f-pct | anchors ok, label %%, round-trip <=0.002 norm, census 56, schema 4, ranges/order pinned\n");
+    REQUIRE(childId(42) == params::ids::specOverlap);
+    REQUIRE(childId(47) == params::ids::specWindow);
+    REQUIRE(childId(48) == params::ids::xoverEnabled(0));
+    REQUIRE(childId(57) == params::ids::xoverHz(4));
+    std::printf("4f-pct | anchors ok, label %%, round-trip <=0.002 norm, census 58, schema 5, ranges/order pinned\n");
+}
+
+// ---------------------------------------------------------------------------
+// Step 4H: dormant analyzer quality params (spec_overlap, spec_window) +
+// FFT size list gains 1024 with default 4096. Persisted, non-automatable,
+// UI-invisible until the settings-panel step. Schema v4 -> v5.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+int specChoiceIndex(juce::AudioProcessorValueTreeState& apvts,
+                    const juce::String& id) {
+    auto* p = dynamic_cast<juce::AudioParameterChoice*>(
+        apvts.getParameter(id));
+    REQUIRE(p != nullptr);
+    return p->getIndex();
+}
+
+} // namespace
+
+TEST_CASE("4h analyzer dormant layout", "[params][4h]") {
+    StubProcessor proc;
+    REQUIRE(params::kSchemaVersion == 5);
+    // FFT sizes: 1024 joins; default 4096 (index 2).
+    REQUIRE(params::specFftSizeItems().size() == 5);
+    REQUIRE(params::specFftSizeItems()[0] == "1024");
+    REQUIRE(params::specFftSizeItems()[2] == "4096");
+    REQUIRE(specChoiceIndex(proc.apvts, params::ids::specFftSize) == 2);
+    // Overlap: 0/50/75/87.5 %, default 75 % (= previous fixed behaviour).
+    REQUIRE(params::specOverlapItems().size() == 4);
+    REQUIRE(specChoiceIndex(proc.apvts, params::ids::specOverlap) == 2);
+    // Window: Hann/BH/Kaiser/Flat-top, default Hann (= previous behaviour).
+    // Order matches dsp::SpecWindow by construction (pinned in DspCore).
+    REQUIRE(params::specWindowItems().size() == 4);
+    REQUIRE(specChoiceIndex(proc.apvts, params::ids::specWindow) == 0);
+    for (const auto& id : { params::ids::specOverlap, params::ids::specWindow }) {
+        auto* p = proc.apvts.getParameter(id);
+        REQUIRE(p != nullptr);
+        REQUIRE(!p->isAutomatable());
+    }
+    std::printf("4h-layout | fft 5 items def 4096, overlap def 75 %%, window def Hann, all dormant\n");
+}
+
+TEST_CASE("4h analyzer persistence and upgrade", "[params][4h]") {
+    StubProcessor src;
+    auto setChoice = [&](const juce::String& id, int idx) {
+        auto* p = dynamic_cast<juce::AudioParameterChoice*>(
+            src.apvts.getParameter(id));
+        REQUIRE(p != nullptr);
+        p->setValueNotifyingHost(
+            (float)idx / (float)(p->choices.size() - 1));
+    };
+    setChoice(params::ids::specOverlap, 3); // 87.5 %
+    setChoice(params::ids::specWindow, 3);  // Flat-top
+    setChoice(params::ids::specFftSize, 0); // 1024
+
+    // v5 round-trip preserves the new settings alongside everything else.
+    juce::ValueTree tree = src.apvts.copyState();
+    StubProcessor dst;
+    dst.apvts.replaceState(tree);
+    REQUIRE(specChoiceIndex(dst.apvts, params::ids::specOverlap) == 3);
+    REQUIRE(specChoiceIndex(dst.apvts, params::ids::specWindow) == 3);
+    REQUIRE(specChoiceIndex(dst.apvts, params::ids::specFftSize) == 0);
+
+    // v4-session upgrade: strip the 4H keys to mimic a version-4 session,
+    // load into a FRESH instance — missing keys fall back to previous
+    // behaviour (75 % overlap, Hann window) while the rest survives.
+    juce::ValueTree oldTree = src.apvts.copyState();
+    for (int i = oldTree.getNumChildren() - 1; i >= 0; --i) {
+        const auto id = oldTree.getChild(i).getProperty("id").toString();
+        if (id == params::ids::specOverlap || id == params::ids::specWindow)
+            oldTree.removeChild(i, nullptr);
+    }
+    StubProcessor upgraded;
+    upgraded.apvts.replaceState(oldTree);
+    REQUIRE(specChoiceIndex(upgraded.apvts, params::ids::specOverlap) == 2);
+    REQUIRE(specChoiceIndex(upgraded.apvts, params::ids::specWindow) == 0);
+    std::printf("4h-persist | v5 round-trip ok, v4 upgrade falls back to 75 %%/Hann\n");
+}
+
+// ---------------------------------------------------------------------------
+// Step 4K: settings panel owns all eight spec_* + the lookahead toggle.
+// Params already exist (4H + lookahead convention) — this pins the full
+// panel contract: every valid choice round-trips, out-of-range inputs clamp
+// (JUCE clamps both setValueNotifyingHost and state-load paths — verified by
+// probe, no schema or code change needed), item lists match the shared
+// helpers the panel binds, and a full panel configuration (all eight spec_*
+// + lookahead OFF) survives save/load in one tree copy. 4H tests untouched.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+void setSpecChoice(juce::AudioProcessorValueTreeState& apvts,
+                   const juce::String& id, int idx) {
+    auto* p = dynamic_cast<juce::AudioParameterChoice*>(
+        apvts.getParameter(id));
+    REQUIRE(p != nullptr);
+    REQUIRE(idx >= 0);
+    REQUIRE(idx < p->choices.size());
+    p->setValueNotifyingHost(
+        (float)idx / (float)(p->choices.size() - 1));
+    REQUIRE(p->getIndex() == idx);
+}
+
+} // namespace
+
+TEST_CASE("4k panel round-trip and clamp of all eight spec params", "[params][4k]") {
+    StubProcessor proc;
+    REQUIRE(params::kSchemaVersion == 5);
+    REQUIRE(proc.apvts.state.getNumChildren() == 58); // 4K touches nothing
+
+    // Every valid choice index round-trips on all seven choice params.
+    const juce::String choiceIds[] = {
+        params::ids::specFftSize, params::ids::specOverlap,
+        params::ids::specWindow, params::ids::specSmooth,
+        params::ids::specTiltDb, params::ids::specTop,
+        params::ids::specBottom,
+    };
+    for (const auto& id : choiceIds) {
+        auto* p = dynamic_cast<juce::AudioParameterChoice*>(
+            proc.apvts.getParameter(id));
+        REQUIRE(p != nullptr);
+        REQUIRE(!p->isAutomatable()); // panel settings never automate
+        for (int i = 0; i < p->choices.size(); ++i)
+            setSpecChoice(proc.apvts, id, i);
+        // Out-of-range normalised values clamp to the ends (JUCE contract).
+        p->setValueNotifyingHost(-0.5f);
+        REQUIRE(p->getIndex() == 0);
+        p->setValueNotifyingHost(1.5f);
+        REQUIRE(p->getIndex() == p->choices.size() - 1);
+    }
+
+    // Speed float: extremes land, out-of-range clamps to the range ends.
+    auto* speed = dynamic_cast<juce::AudioParameterFloat*>(
+        proc.apvts.getParameter(params::ids::specSpeed));
+    REQUIRE(speed != nullptr);
+    REQUIRE(!speed->isAutomatable());
+    REQUIRE(speed->getNormalisableRange().start == 50.0f);
+    REQUIRE(speed->getNormalisableRange().end == 3000.0f);
+    speed->setValueNotifyingHost(0.0f);
+    REQUIRE(speed->get() == 50.0f);
+    speed->setValueNotifyingHost(1.0f);
+    REQUIRE(speed->get() == 3000.0f);
+    speed->setValueNotifyingHost(-0.5f);
+    REQUIRE(speed->get() == 50.0f);
+    speed->setValueNotifyingHost(1.5f);
+    REQUIRE(speed->get() == 3000.0f);
+
+    // State-load path clamps too (corrupt/future DAW values can't escape).
+    juce::ValueTree tree = proc.apvts.copyState();
+    for (int i = 0; i < tree.getNumChildren(); ++i) {
+        auto c = tree.getChild(i);
+        if (c.getProperty("id").toString() == params::ids::specSpeed)
+            c.setProperty("value", -100.0f, nullptr);
+        if (c.getProperty("id").toString() == params::ids::specWindow)
+            c.setProperty("value", 5.0f, nullptr);
+    }
+    StubProcessor dst;
+    dst.apvts.replaceState(tree);
+    REQUIRE(dynamic_cast<juce::AudioParameterFloat*>(
+        dst.apvts.getParameter(params::ids::specSpeed))->get() == 50.0f);
+    REQUIRE(specChoiceIndex(dst.apvts, params::ids::specWindow) == 3);
+    std::printf("4k-roundtrip | 8 spec_* round-trip ok, both paths clamp\n");
+}
+
+TEST_CASE("4k panel choice lists and defaults", "[params][4k]") {
+    // The panel binds these same shared helpers — lists can't drift.
+    REQUIRE(params::specFftSizeItems() == juce::StringArray({ "1024", "2048", "4096", "8192", "16384" }));
+    REQUIRE(params::specOverlapItems() == juce::StringArray({ "0 %", "50 %", "75 %", "87.5 %" }));
+    REQUIRE(params::specWindowItems() == juce::StringArray({ "Hann", "Blackman-Harris", "Kaiser", "Flat-top" }));
+
+    StubProcessor proc;
+    REQUIRE(specChoiceIndex(proc.apvts, params::ids::specFftSize) == 2); // 4096
+    REQUIRE(specChoiceIndex(proc.apvts, params::ids::specOverlap) == 2); // 75 %
+    REQUIRE(specChoiceIndex(proc.apvts, params::ids::specWindow) == 0);  // Hann
+    REQUIRE(dynamic_cast<juce::AudioParameterFloat*>(
+        proc.apvts.getParameter(params::ids::specSpeed))->get() == 300.0f);
+    REQUIRE(findLookahead(proc.apvts)->get() == true); // lookahead ON
+    std::printf("4k-lists | fft/overlap/window lists pinned, defaults 4096/75 %/Hann/300 ms/ON\n");
+}
+
+TEST_CASE("4k full panel configuration survives save/load", "[params][4k]") {
+    StubProcessor src;
+    setSpecChoice(src.apvts, params::ids::specFftSize, 0); // 1024
+    setSpecChoice(src.apvts, params::ids::specOverlap, 3); // 87.5 %
+    setSpecChoice(src.apvts, params::ids::specWindow, 1);   // BH
+    setSpecChoice(src.apvts, params::ids::specSmooth, 0);   // Off
+    setSpecChoice(src.apvts, params::ids::specTiltDb, 0);   // 0
+    setSpecChoice(src.apvts, params::ids::specTop, 0);      // 0
+    setSpecChoice(src.apvts, params::ids::specBottom, 0);    // -60
+    auto* speed = dynamic_cast<juce::AudioParameterFloat*>(
+        src.apvts.getParameter(params::ids::specSpeed));
+    speed->setValueNotifyingHost(1.0f); // 3000 ms
+    findLookahead(src.apvts)->setValueNotifyingHost(0.0f); // OFF
+
+    juce::ValueTree tree = src.apvts.copyState();
+    StubProcessor dst;
+    dst.apvts.replaceState(tree);
+    REQUIRE(specChoiceIndex(dst.apvts, params::ids::specFftSize) == 0);
+    REQUIRE(specChoiceIndex(dst.apvts, params::ids::specOverlap) == 3);
+    REQUIRE(specChoiceIndex(dst.apvts, params::ids::specWindow) == 1);
+    REQUIRE(specChoiceIndex(dst.apvts, params::ids::specSmooth) == 0);
+    REQUIRE(specChoiceIndex(dst.apvts, params::ids::specTiltDb) == 0);
+    REQUIRE(specChoiceIndex(dst.apvts, params::ids::specTop) == 0);
+    REQUIRE(specChoiceIndex(dst.apvts, params::ids::specBottom) == 0);
+    REQUIRE(dynamic_cast<juce::AudioParameterFloat*>(
+        dst.apvts.getParameter(params::ids::specSpeed))->get() == 3000.0f);
+    REQUIRE(findLookahead(dst.apvts)->get() == false);
+    std::printf("4k-persist | full panel config + lookahead OFF round-trips\n");
 }

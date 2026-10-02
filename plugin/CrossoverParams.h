@@ -45,16 +45,54 @@ inline int orderedXoverFreqs(juce::AudioProcessorValueTreeState& apvts,
     return t.count;
 }
 
+// Step 4I: storing-slot index of the orderIndex-th enabled node in
+// frequency order (first match; order stable for distinct frequencies,
+// first-slot-wins for ties) — the rule removeCrossoverNode uses for its
+// victim, now shared so gesture code addresses slots through the helper
+// instead of reimplementing the order->slot map. -1 when out of range.
+inline int xoverSlotForOrderIndex(juce::AudioProcessorValueTreeState& apvts,
+                                  int orderIndex) {
+    bool en[dsp::kMaxXovers]{};
+    float hz[dsp::kMaxXovers]{};
+    for (int i = 0; i < dsp::kMaxXovers; ++i) {
+        if (auto* p = dynamic_cast<juce::AudioParameterBool*>(
+                apvts.getParameter(ids::xoverEnabled(i))))
+            en[i] = p->get();
+        if (auto* q = dynamic_cast<juce::AudioParameterFloat*>(
+                apvts.getParameter(ids::xoverHz(i))))
+            hz[i] = q->get();
+    }
+    const dsp::XoverTarget t = dsp::normalizeXoverNodes(en, hz);
+    if (orderIndex < 0 || orderIndex >= t.count)
+        return -1;
+    // Map the ordered position back to the storing slot (first match; order
+    // is stable for distinct frequencies, first-slot-wins for ties).
+    bool used[dsp::kMaxXovers]{};
+    for (int o = 0; o < t.count; ++o) {
+        for (int i = 0; i < dsp::kMaxXovers; ++i) {
+            if (en[i] && !used[i]
+                && juce::approximatelyEqual(hz[i], t.hz[o])) {
+                used[i] = true;
+                if (o == orderIndex)
+                    return i;
+                break;
+            }
+        }
+    }
+    return -1;
+}
+
 namespace detail {
 
 // Step 4D: mute/solo ride with the slot on insert/remove (a muted band
-// stays muted through slot ops). Step 4E: relax rides along too. Default
-// args keep existing callers (harness + 4c/4d proc tests) compiling
-// unchanged.
+// stays muted through slot ops). Step 4E: the timing flag rides along too
+// (4M1: renamed aggressive — pure value plumbing through the frozen ID).
+// Default args keep existing callers (harness + 4c/4d proc tests)
+// compiling unchanged.
 inline void setBandTriplet(juce::AudioProcessorValueTreeState& apvts, int slot,
                            float atk, float sus, bool enabled,
                            bool mute = false, bool solo = false,
-                           bool relax = false) {
+                           bool aggressive = false) {
     if (auto* p = dynamic_cast<juce::AudioParameterFloat*>(
             apvts.getParameter(ids::bandAttack(slot)))) {
         const auto& r = p->getNormalisableRange();
@@ -78,17 +116,17 @@ inline void setBandTriplet(juce::AudioProcessorValueTreeState& apvts, int slot,
         p->setValueNotifyingHost(solo ? 1.0f : 0.0f);
     if (auto* p = dynamic_cast<juce::AudioParameterBool*>(
             apvts.getParameter(ids::bandRelax(slot))))
-        p->setValueNotifyingHost(relax ? 1.0f : 0.0f);
+        p->setValueNotifyingHost(aggressive ? 1.0f : 0.0f);
 }
 
 inline void getBandTriplet(juce::AudioProcessorValueTreeState& apvts, int slot,
                            float& atk, float& sus, bool& enabled,
                            bool* mute = nullptr, bool* solo = nullptr,
-                           bool* relax = nullptr) {
+                           bool* aggressive = nullptr) {
     atk = 0.0f; sus = 0.0f; enabled = true;
     if (mute != nullptr) *mute = false;
     if (solo != nullptr) *solo = false;
-    if (relax != nullptr) *relax = false;
+    if (aggressive != nullptr) *aggressive = false;
     if (auto* p = dynamic_cast<juce::AudioParameterFloat*>(
             apvts.getParameter(ids::bandAttack(slot))))
         atk = p->get();
@@ -106,10 +144,10 @@ inline void getBandTriplet(juce::AudioProcessorValueTreeState& apvts, int slot,
         if (auto* p = dynamic_cast<juce::AudioParameterBool*>(
                 apvts.getParameter(ids::bandSolo(slot))))
             *solo = p->get();
-    if (relax != nullptr)
+    if (aggressive != nullptr)
         if (auto* p = dynamic_cast<juce::AudioParameterBool*>(
                 apvts.getParameter(ids::bandRelax(slot))))
-            *relax = p->get();
+            *aggressive = p->get();
 }
 
 } // namespace detail
@@ -151,21 +189,21 @@ inline bool insertCrossoverNode(juce::AudioProcessorValueTreeState& apvts,
               ? std::sqrt(t.hz[pos - 1] * t.hz[pos])
               : juce::jlimit(dsp::kXoverMinHz, dsp::kXoverMaxHz, freqHz);
     // Shift bands above pos right (top slot count grows by one); the new
-    // upper band inherits the split band's parameters (mute/solo/relax
-    // ride along, Steps 4D/4E).
+    // upper band inherits the split band's parameters (mute/solo/timing
+    // flag ride along, Steps 4D/4E/4M1).
     float atk[dsp::kMaxBands]{}, sus[dsp::kMaxBands]{};
     bool ben[dsp::kMaxBands]{}, mut[dsp::kMaxBands]{}, sol[dsp::kMaxBands]{};
-    bool rel[dsp::kMaxBands]{};
+    bool agg[dsp::kMaxBands]{};
     for (int b = 0; b <= t.count; ++b) {
-        bool mu = false, so = false, rx = false;
-        detail::getBandTriplet(apvts, b, atk[b], sus[b], ben[b], &mu, &so, &rx);
-        mut[b] = mu; sol[b] = so; rel[b] = rx;
+        bool mu = false, so = false, ag = false;
+        detail::getBandTriplet(apvts, b, atk[b], sus[b], ben[b], &mu, &so, &ag);
+        mut[b] = mu; sol[b] = so; agg[b] = ag;
     }
     for (int b = t.count; b > pos; --b)
         detail::setBandTriplet(apvts, b + 1, atk[b], sus[b], ben[b],
-                               mut[b], sol[b], rel[b]);
+                               mut[b], sol[b], agg[b]);
     detail::setBandTriplet(apvts, pos + 1, atk[pos], sus[pos], ben[pos],
-                           mut[pos], sol[pos], rel[pos]);
+                           mut[pos], sol[pos], agg[pos]);
     // Occupy the first disabled xover slot with the new node.
     for (int i = 0; i < dsp::kMaxXovers; ++i) {
         if (auto* p = dynamic_cast<juce::AudioParameterBool*>(
@@ -205,36 +243,24 @@ inline bool removeCrossoverNode(juce::AudioProcessorValueTreeState& apvts,
     const dsp::XoverTarget t = dsp::normalizeXoverNodes(en, hz);
     if (orderIndex < 0 || orderIndex >= t.count)
         return false;
-    // Map the ordered position back to the storing slot (first match; order
-    // is stable for distinct frequencies, first-slot-wins for ties).
-    bool used[dsp::kMaxXovers]{};
-    int victim = -1;
-    for (int o = 0; o < t.count; ++o) {
-        for (int i = 0; i < dsp::kMaxXovers; ++i) {
-            if (en[i] && !used[i]
-                && juce::approximatelyEqual(hz[i], t.hz[o])) {
-                used[i] = true;
-                if (o == orderIndex)
-                    victim = i;
-                break;
-            }
-        }
-    }
+    // Victim via the shared order->slot helper (Step 4I: identical
+    // first-match rule, now in one place).
+    const int victim = xoverSlotForOrderIndex(apvts, orderIndex);
     if (victim < 0)
         return false;
     // Merge: band[orderIndex] (lower) survives; bands above shift left
-    // (mute/solo/relax ride along, Steps 4D/4E).
+    // (mute/solo/timing flag ride along, Steps 4D/4E/4M1).
     float atk[dsp::kMaxBands]{}, sus[dsp::kMaxBands]{};
     bool ben[dsp::kMaxBands]{}, mut[dsp::kMaxBands]{}, sol[dsp::kMaxBands]{};
-    bool rel[dsp::kMaxBands]{};
+    bool agg[dsp::kMaxBands]{};
     for (int b = 0; b <= t.count; ++b) {
-        bool mu = false, so = false, rx = false;
-        detail::getBandTriplet(apvts, b, atk[b], sus[b], ben[b], &mu, &so, &rx);
-        mut[b] = mu; sol[b] = so; rel[b] = rx;
+        bool mu = false, so = false, ag = false;
+        detail::getBandTriplet(apvts, b, atk[b], sus[b], ben[b], &mu, &so, &ag);
+        mut[b] = mu; sol[b] = so; agg[b] = ag;
     }
     for (int b = orderIndex + 1; b <= t.count - 1; ++b)
         detail::setBandTriplet(apvts, b, atk[b + 1], sus[b + 1], ben[b + 1],
-                               mut[b + 1], sol[b + 1], rel[b + 1]);
+                               mut[b + 1], sol[b + 1], agg[b + 1]);
     // The top band slot keeps the previous top's values (harmless residue;
     // only slots 0..count-1 sound). Disable the vacated node slot.
     if (auto* p = dynamic_cast<juce::AudioParameterBool*>(

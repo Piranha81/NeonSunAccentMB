@@ -19,6 +19,15 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+# Step 4N1: UTF-8 source/execution charset on MSVC. Non-ASCII literals
+# (tooltip em-dashes, button glyphs) otherwise compile locale-dependently:
+# different TUs can read the same bytes differently, silently breaking
+# string equality (caught by the 4N1 tooltip asserts) and mojibaking
+# displayed text. One flag, every target, ASCII unaffected.
+if(MSVC)
+    add_compile_options(/utf-8)
+endif()
+
 if(CMAKE_SIZEOF_VOID_P EQUAL 4)
     message(FATAL_ERROR "Accent requires a 64-bit build. Use a 64-bit CMake"
                         " generator (e.g. \"Visual Studio 18 2026\" with -A x64).")
@@ -111,6 +120,11 @@ target_sources(Accent PRIVATE
     gui/FooterBar.h
     gui/TransientBox.cpp
     gui/TransientBox.h
+    gui/BandStrip.cpp
+    gui/BandStrip.h
+    gui/BandAccentPalette.h
+    gui/IconButtons.cpp
+    gui/IconButtons.h
     gui/BandArea.cpp
     gui/BandArea.h
     gui/CustomKnob.cpp

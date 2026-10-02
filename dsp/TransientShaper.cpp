@@ -267,10 +267,10 @@ void TransientShaper::prepare(float sampleRate, int maxBlockSize,
         w.prepare(sampleRate, dc.xoverFadeMs);
         w.reset(1.0f);
     }
-    // Step 4E Relax divisor ramps: neutral at 0.0 (divisor exactly 6);
-    // per-block targets steer from here, so preset-loaded relax states
-    // fade in click-free (~10 ms).
-    for (auto& r : relaxAmt_) {
+    // Step 4M1 timing-mode ramps: neutral at 0.0 (aggressive end, divisor
+    // exactly 6); per-block targets steer from here, so preset-loaded
+    // standard states fade in click-free (~10 ms, like pre-4M1 relax loads).
+    for (auto& r : stdAmt_) {
         r.prepare(sampleRate, dc.xoverFadeMs);
         r.reset(0.0f);
     }
@@ -326,8 +326,8 @@ void TransientShaper::reset() noexcept {
     wasXover_ = false;
     for (auto& w : soloW_)
         w.reset(1.0f); // neutral; per-block targets steer from here
-    for (auto& r : relaxAmt_)
-        r.reset(0.0f); // normal divisor; per-block targets steer from here
+    for (auto& r : stdAmt_)
+        r.reset(0.0f); // aggressive end; per-block targets steer from here
     for (auto& ch : channels_) {
         ch.attackGain.reset(1.0f);
         ch.sustainGain.reset(1.0f);
@@ -437,9 +437,9 @@ void TransientShaper::process(const float* const* in, float* const* out,
     // Step 4C per-band parameters (sounding slots only). Gated behind
     // useXover so the zero-node path pays nothing here.
     // Step 4E: raw dB ride per block (the exponent divisor ramps per sample
-    // for click-free relax toggles); hold/sustain-delay sample counts derive
-    // from the band timing scale; relaxed bands copy the table row with 2x
-    // release times (attack times untouched).
+    // for click-free timing-mode toggles); hold/sustain-delay sample counts
+    // derive from the band timing scale; standard (non-aggressive) bands
+    // copy the table row with 2x release times (attack times untouched).
     float atkDbB[kMaxBands]{}, susDbB[kMaxBands]{};
     float atkLinB[kMaxBands]{}, susLinB[kMaxBands]{};
     int holdSmpsB[kMaxBands]{}, susSmpsB[kMaxBands]{};
@@ -471,28 +471,32 @@ void TransientShaper::process(const float* const* in, float* const* out,
                 (double)dc.holdMs * (double)sc * (double)sampleRate_ * 0.001);
             susSmpsB[b] = (int)std::lround((double)dc.sustainDelayMs
                 * (double)sc * (double)sampleRate_ * 0.001);
-            // Step 4E Relax: release-only 2x (attack rows untouched).
+            // Step 4M1 standard timing: release-only 2x (attack rows
+            // untouched). Operands verbatim from 4E — only the condition
+            // negated (flag now names the aggressive opt-in).
             keUse[b] = bandKe[b];
-            if (bc.relax && !fullyBypassed && !bc.disabled) {
-                const float rx = dc.relaxReleaseFactor;
+            if (!bc.aggressive && !fullyBypassed && !bc.disabled) {
+                const float sx = dc.standardReleaseFactor;
                 keUse[b].fastRel = onePoleCoeff(sampleRate_,
-                    dc.fastReleaseMs * rx * sc * 0.001f);
+                    dc.fastReleaseMs * sx * sc * 0.001f);
                 keUse[b].refRel = onePoleCoeff(sampleRate_,
-                    dc.referenceReleaseMs * rx * sc * 0.001f);
+                    dc.referenceReleaseMs * sx * sc * 0.001f);
                 keUse[b].slowRel = onePoleCoeff(sampleRate_,
-                    dc.slowReleaseMs * rx * sc * 0.001f);
+                    dc.slowReleaseMs * sx * sc * 0.001f);
                 keUse[b].decay = std::exp(-1.0f
-                    / ((bandDecayMs(dc.attackDecayMs * rx, sc) * 0.001f)
+                    / ((bandDecayMs(dc.attackDecayMs * sx, sc) * 0.001f)
                        * sampleRate_));
             }
         }
-        // Step 4E Relax divisor targets (all six slots, like soloW_: never
+        // Step 4M1 timing-mode targets (all six slots, like soloW_: never
         // read for non-sounding slots; ramping resumes coherently if they
-        // sound again). Bypassed/disabled bands hold the normal divisor.
+        // sound again). Bypassed/disabled bands hold the aggressive divisor.
         for (int b = 0; b < kMaxBands; ++b) {
-            const bool rx = useXover && b < mBands && c.bands[(std::size_t)b].relax
-                            && !fullyBypassed && !c.bands[(std::size_t)b].disabled;
-            relaxAmt_[(std::size_t)b].setTarget(rx ? 1.0f : 0.0f);
+            const bool useStd = useXover && b < mBands
+                                && !c.bands[(std::size_t)b].aggressive
+                                && !fullyBypassed
+                                && !c.bands[(std::size_t)b].disabled;
+            stdAmt_[(std::size_t)b].setTarget(useStd ? 1.0f : 0.0f);
         }
         // Step 4D solo/mute targets (pure routing logic, unit-tested).
         // Gated with everything else multiband: the full-band path never
@@ -668,15 +672,17 @@ void TransientShaper::process(const float* const* in, float* const* out,
                 }
                 BandDet& bd = bandDet_[(std::size_t)b];
                 float effA = 0.0f, effS = 0.0f, target = 0.0f;
-                // Step 4E Relax divisor ramp (~10 ms, click-free toggles):
-                // settled 0.0 reproduces exactly 6.0, so unrelaxed bands run
-                // the legacy /6 law bit-identically (same division operands).
-                const float rMix =
-                    flushDenormal(relaxAmt_[(std::size_t)b].next());
-                const float rDiv = dc.normalExponentDiv
-                    + (dc.relaxExponentDiv - dc.normalExponentDiv) * rMix;
-                const float aX = atkDbB[b] / rDiv;
-                const float sX = susDbB[b] / rDiv;
+                // Step 4M1 timing-mode ramp (~10 ms, click-free toggles):
+                // settled 0.0 reproduces exactly 6.0 (aggressive end) and
+                // settled 1.0 exactly 10.0 (standard end) — same division
+                // operands as pre-4M1, so matched states are bit-identical.
+                const float sMix =
+                    flushDenormal(stdAmt_[(std::size_t)b].next());
+                const float sDiv = dc.aggressiveExponentDiv
+                    + (dc.standardExponentDiv - dc.aggressiveExponentDiv)
+                      * sMix;
+                const float aX = atkDbB[b] / sDiv;
+                const float sX = susDbB[b] / sDiv;
                 // Settled-neutral bands skip the gain math (envelopes still
                 // track, so automation re-engages from live state). Active
                 // while shaped or while hold/dyn are still relaxing.
