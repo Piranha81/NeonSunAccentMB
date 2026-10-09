@@ -2252,6 +2252,874 @@ compare), rebuild (count change), and resize — no stale positions
 existing 110/440 clamp kept (narrow bands documented); no crossover/
 mapping/order/palette/param/attachment/icon/DSP changes (suite green).
 
+## Step 4N4 — zero-initialize controls for newly created bands
+
+Scope: atomic correction — a newly inserted band starts at schema
+defaults instead of inheriting the split band. Removal semantics
+untouched (lower-survives/shift-left, no resets). No ID/range/default/
+schema/crossover/layout/palette/icon/DSP changes.
+
+### Topology/value mapping (before -> after)
+- Insert at order position `pos` (bands above shift right, values
+  preserved byte-for-byte — unchanged): the new slot `pos+1` held a
+  full copy of the split band; now it is written with schema defaults:
+  Attack 0, Sustain 0, Enabled true, Solo/Mute/Aggressive OFF.
+- `Enabled=true` is the schema default (not inheritance): a fresh band
+  is live-neutral (0/0 passes through), never frozen. Mute/solo/aggr
+  OFF match their schema defaults. 0.0 sits on-grid for both dB
+  ranges — writes are exact, no rounding.
+- Writes use plain `setValueNotifyingHost` (the `setBandTriplet` path —
+  no gestures opened, consistent with all existing slot plumbing).
+  Strips rebuild AFTER the APVTS writes (existing poll); fresh
+  attachments sync button<-param only, never the reverse (4J/4M2
+  detach discipline holds — nothing to detach, nothing recreated).
+- Removal (unchanged, documented): merged band keeps the LOWER
+  neighbour's triplet (`band[orderIndex]` survives); higher bands
+  shift left with values intact; the vacated node slot is disabled
+  (hz preserved); top-slot residue stays untouched (dormant).
+  No slot is ever zeroed or reset on remove.
+
+### Exact parameter writes (insert only)
+- Slots `pos+2 .. count+1`: shifted triplets (values preserved).
+- Slot `pos+1`: `bandAttack=0`, `bandSustain=0`, `bandEnabled=true`,
+  `bandMute/Solo/Aggressive=false`. Nothing else is written.
+
+### Validation (deterministic topology tests)
+- New `[params][4n4]` (119 assertions, 2 cases, green first run):
+  base 2 nodes {200,1000} with distinct atk/sus AND flags on all
+  bands (band 1 disabled+muted+aggressive, so inheritance vs zeroing
+  is distinguishable on every field) — LOW insert (50 Hz, new slot 1),
+  MID (450 Hz, new slot 2), HIGH (5000 Hz, new slot 3): new slot
+  equals schema defaults, every old slot byte-identical; add/remove
+  round-trip restores pre-existing values exactly; removal alone
+  never zeroes (lower-survives + shift-left pinned); insert AND
+  remove open zero gestures (listener-probed); census still 58.
+- New `[proc][4n4]` (26 assertions, green first run): real processor +
+  `BandArea` — insert then rebuild adds the strip with zero param
+  writes (full 6-field snapshot of all bands before/after), zero
+  gestures, new lanes reading zero.
+- Deliberately updated inheritance asserts (old contract retired):
+  4A insert/remove (`slot 2 == 2.0` -> `0.0`, incl. the remove half
+  where the zeroed band survives as the lower neighbour), 4D rides
+  (`mute inherited true` -> `false`), 4E rides (`relax inherited`
+  -> OFF). Removal halves of all three unchanged.
+- Full suite green twice; ASan-clean all binaries (DSP 709,752 / 40;
+  param 904 / 21; proc 4,659,481 / 33).
+- Regression anchors green unchanged: `[proc][4m2-*]`, `[proc][4m3]`,
+  `[palette]`, `[proc][4n1]`/`[4n2]`/`[4n3]`, `[params][4m1]`/`[4k]`,
+  `[dsp][4m1]`, `[proc][4e]`, `[proc][4i]`, census 58, schema 5.
+- Final Release artifact build: `cmake --build --preset release`,
+  exit 0 — `Standalone/Accent.exe` (7,397,888 B),
+  `VST3/.../Accent.vst3` (8,023,040 B) + `moduleinfo.json`.
+
+### Manual check (Reaper/Windows — USER-RUN, 3E precedent)
+Insert at low/mid/high frequencies: the new card's Attack/Sustain read
+0 with toggles off while existing cards keep their values; remove
+nodes and confirm survivors follow lower-survives/shift-left
+(slot ownership as documented above).
+
+### Deviations
+1. `Enabled=true` for the new band (schema default) rather than
+   inheriting a possibly-disabled split band — inspected, documented
+   above; a fresh frozen band would look broken.
+2. No strip/GUI code touched (zeroing is APVTS-level, ahead of the
+   rebuild — no attachment involvement possible).
+3. History sections (4A/4D/4E) left as-written (they describe the past);
+   only their tests moved to the new contract, listed above.
+
+### Stop conditions (checked point by point)
+New band zeroed from the schema (asserted atk/sus/flags/enabled at
+low/mid/high); old slots byte-identical (asserted all fields, all
+positions); removal preserves shift semantics with no resets
+(asserted, code untouched); no attachment-construction writes
+(asserted zero writes + zero gestures across rebuild); no ID/range/
+default/schema/crossover/layout/palette/icon/DSP changes (suite
+green, census 58, schema 5).
+
+## Step 4N5 — restore NeonSun title and subtitle
+
+Scope: atomic correction — the 4M4 height compaction (header box
+54 -> 49 px) silently deleted the subtitle; strings, fonts, colours,
+logo, and layout code are byte-identical pre/post 4M and needed no
+restoration. One clamp restores visibility with pixel-equal placement.
+No geometry, test, or any other changes.
+
+### Root cause (verified in code + JUCE source)
+- `HeaderBar.cpp` is byte-identical between the pre-4M parent and HEAD
+  (no diff) — nothing was rewritten or reworded. The subtitle vanished
+  geometrically: `row2.removeFromTop(logoSize + 2)` leaves height 3 at
+  54 px but **-2 at 49 px**, and JUCE `Graphics::drawText` early-outs
+  on rects whose integer container misses the clip region (empty rect
+  -> silent skip). Title/logo rects stay positive, so they kept
+  rendering — only the subtitle row went empty.
+- Restored source (exact, from the untouched tree): subtitle literal
+  `"multi-band transient shaper"` (`HeaderBar.cpp`, 12.6 px plain,
+  `0xFFAAAAAA`); title `NEON` 21.6 px bold white + `SUN` 21.6 px plain
+  white + `Accent` 21.6 px bold; NS logo SVG from `BinaryData`; row
+  gaps, pull-ups, and paddings unchanged.
+
+### Fix (one clamp, `HeaderBar.cpp` only)
+- After `removeFromTop`, clamp the subtitle row height to a minimum of
+  3 px (the pre-4M value). At 49 px this reproduces the exact pre-4M
+  rect (x, y=40, h=3 — centred glyphs land identically); at 54 px it
+  is a no-op. The `drawText` rect positions the text (glyphs draw into
+  the component clip as before) — identical strings, fonts, colours,
+  logo, gaps, and relative placement.
+- Inherent consequence of the kept 49 px box (layout geometry NOT
+  altered per the brief): all rows sit a uniform ~2.5 px higher than at
+  54 px (vertical centering in a shorter box). Relative layout is
+  identical; absolute y differs by construction.
+
+### Validation
+- Full suite green twice, unchanged (no test touched, per the brief);
+  ASan-clean all binaries (DSP 709,752 / 40; param 904 / 21; proc
+  4,659,481 / 33 — identical counts).
+- All 4M + regression anchors green unchanged (nothing in the step can
+  move them — paint-only change in one component).
+- Final Release artifact build: `cmake --build --preset release`,
+  exit 0 — `Standalone/Accent.exe` (7,397,888 B),
+  `VST3/.../Accent.vst3` (8,023,040 B) + `moduleinfo.json`.
+
+### Manual check (Reaper/Windows — USER-RUN, 3E precedent)
+Minimum (800×540) and large sizes: title `NEON SUN Accent` + subtitle
+`multi-band transient shaper` match the pre-4M appearance (modulo the
+uniform ~2.5 px shift inside the shorter box); no clipping of either
+line; control layout untouched.
+
+### Deviations
+1. Header box stays 49 px (layout geometry per the brief wins over
+   restoring the 54 px box) — visibility restored by the row clamp
+   instead, with pixel-equal subtitle placement.
+2. A headless render probe was started (paint is private) and removed
+   unused — the rect arithmetic + JUCE early-out source check are the
+   evidence, both cited above. No test changes (mandated).
+
+### Stop conditions (checked point by point)
+Title/subtitle text, capitalization, typography, placement (relative),
+spacing, colours, and visibility restored (subtitle rect identical to
+pre-4M; strings/fonts/colours were never altered); implementation and
+strings from the pre-4M tree (no invented wording — the literal was
+already there); no analyzer/strip/control/geometry/palette/param/
+attachment/DSP/settings changes (one clamp in `HeaderBar.cpp` only;
+header box size untouched).
+
+## Step 4N6 — make icon tooltips actually visible on hover
+
+Scope: the Solo/Mute + Aggressive strings existed but nothing presented
+them (verified: zero `TooltipWindow` in the tree — the knob-only
+`HoverTooltip` is a separate value editor, not a presenter). One
+editor-owned presenter + state/action rewording. No artwork, geometry,
+param, or DSP changes.
+
+### Root cause (traced, not guessed)
+- Ownership/event delivery: JUCE presents `setTooltip()` text through a
+  `TooltipWindow` (global mouse listener + 123 ms poll of
+  `getComponentUnderMouse()`, default 700 ms delay, hides on departure/
+  dismissal — verified in JUCE source). The app had none, so hover
+  showed nothing despite correct strings. Child hit-testing was never
+  the issue (icons are ordinary buttons).
+- Fix: `AccentEditor` owns one `juce::TooltipWindow` (member,
+  `getTooltipWindow()` accessor parallel to `getHoverTooltip()`). One
+  instance per editor, never per strip; destroyed with the editor
+  (hides any live tip). Desktop-parented (`nullptr`, not an editor
+  child — avoids child-teardown interplay, lets tips overflow edges).
+  Editor-global by construction: any present or future control with
+  tooltip text is served (strip icons now, Bypass later — no extra
+  hookup needed for it).
+
+### Strings (hover informs, click acts — exact)
+- `Solo/Mute: off — click for Solo` (was `hover/click for Solo`)
+- `Solo/Mute: Solo — click for Mute`
+- `Solo/Mute: Mute — click to clear` (also the both-ON display)
+- Aggressive pair unchanged (`off — click to enable` /
+  `on — click to disable` — already correct).
+- UTF-8 handling per 4N1 (`\x` escapes + explicit `CharPointer_UTF8`
+  both sides — the asserts compare real U+2014).
+
+### Real bug #2 found by this step (test-infra teardown order)
+- Symptom: ASan proc binary aborted at process EXIT (all tests green)
+  with `double-free` in `juce::DeletedAtShutdown::deleteAll` <-
+  `~ScopedJuceInitialiser_GUI`, zero product frames. Bisects proved it
+  is not the TooltipWindow, not the editor, not any test logic: even
+  untouched `[proc][4m3]`/`[proc][4n1]`-alone runs aborted, while
+  `[proc][latency]`-alone and a 33-case run passed.
+- Mechanism (symbolized trace, `/DEBUG` link): the `DeletedAtShutdown`
+  registry is a function-static built lazily on first Timer/APVTS use —
+  AFTER the test's function-static `JuceInit` holder — so at exit the
+  registry is destroyed FIRST and shutdown's `deleteAll()` runs on dead
+  storage. Whether ASan reports it depends on heap/quarantine history,
+  i.e. Catch2's random test order (first JUCE use determines order) —
+  hence green some runs, abort others, independent of product code.
+- Fix (one place, test infra only): `JuceInit` now constructs a dummy
+  `juce::Timer` (`ShutdownPinner`) in its own constructor, forcing
+  TimerThread/ShutdownDetector/registry construction INSIDE its
+  lifetime — registry outlives the holder deterministically, shutdown
+  runs on live storage in every order. No product, param, or DSP
+  binary touched by this change.
+- Verified: previously-aborting filters (`[4m3]`, `[4n1]`, `[4n6]`,
+  full binary) now exit 0 under ASan, repeatedly.
+
+### Validation
+- New `[proc][4n6]` (34 assertions, 2 cases): presenter owned (single,
+  non-null, correct type); synthetic enter+move+exit on both icons
+  writes nothing (all bands × all params byte-identical, tooltips
+  still served). `[proc][4n1]` expectations updated to the reworded
+  strings (aggressive pair was already exact); `[proc][4m3]` untouched
+  and green. Headless limits stated honestly: popup rendering needs a
+  live peer (user-run matrix below) — tests assert the production
+  access path (presenter + strings + side-effect freedom), never
+  pixels.
+- Full suite green twice; ASan-clean all binaries (DSP 709,752 / 40;
+  param 904 / 21; proc 4,659,515 / 35).
+- Regression anchors green unchanged: `[dsp][4m1]`, `[proc][4e]`,
+  `[proc][4i]`, 4m2-*, `[proc][4m3]`, `[palette]`, `[proc][4n1]`/
+  `[4n2]`/`[4n3]`/`[4n4]`, `[params][4m1]`/`[4k]`, census 58, schema 5.
+- Final Release artifact build: `cmake --build --preset release`,
+  exit 0 — `Standalone/Accent.exe` (7,398,912 B),
+  `VST3/.../Accent.vst3` (8,023,552 B) + `moduleinfo.json`.
+
+### Manual matrix (Reaper/Windows — USER-RUN, not executed here)
+Hover each icon in Off/Solo/Mute + Aggressive off/on (all six bands):
+correct popup appears after the normal delay; leaving hides it;
+clicking acts then hides (no sticky text); open/close editor (no
+stranded tips); six-band repeat; Bypass-region sanity (no presenter
+conflicts — future control reuses this presenter).
+
+### Deviations
+1. `TooltipWindow(nullptr)` (desktop-parented) instead of `(this)`:
+   child-of-editor crashed headless teardown (SIGSEGV, bisected with
+   a bare-window scratch — clean — vs editor-hosted); nullptr is also
+   the better production choice (edge overflow). Member-owned either
+   way; hide-on-close preserved via member destruction.
+2. Probe scratch tests added and removed (button-path sync proof,
+   bare-window bisect) — none shipped.
+3. `/DEBUG` added to the throwaway ASan link flags only (command line,
+   uncommitted) to symbolize the trace; release/profile flags
+   untouched.
+4. `Button::mouseEnter` etc. are protected — hover test drives through
+   `Component&` (static access, real override dispatched), documented
+   in-test.
+
+### Stop conditions (checked point by point)
+Presenter exists and is editor-owned/singleton-per-editor (asserted
+non-null + typed); hover-only display with normal delay (default
+700 ms; hide on departure/closure handled by JUCE, member destruction
+verified); state-aware strings exact (asserted, both-ON documented);
+UTF-8 consistent with 4N1 (wrappers both sides); artwork/dimensions/
+positions/params untouched (suite green); Bypass reuse by design
+(editor-global, noted); zero DSP/param/geometry/palette changes
+(census 58, schema 5).
+
+## Step 4N7 — present Lookahead as a switch
+
+Scope: atomic correction — the settings-panel Lookahead rendered with
+the generic toggle look (reads as a push button). It now renders as a
+compact on/off switch. Paint-only change on the existing control; same
+bool param, polarity, default, static attachment, label, tooltip,
+latency logic.
+
+### Implementation (local, no global restyle)
+- New `LookaheadSwitch : juce::ToggleButton` in
+  `gui/SpectrumSettingsPanel.{h,cpp}` (panel-local — the shared LAF
+  `drawToggleButton` is untouched, so no other ToggleButton changes).
+  Same `paintButton` override pattern as the 4M3 `BoltButton`.
+- Still a plain toggle underneath: mouse/keyboard activation toggles
+  once (stock behaviour), the static `ButtonAttachment` binds
+  `lookahead_enabled` exactly as before (initial sync, host
+  automation, state recall update the switch with no reverse write —
+  attachment-owned, unchanged).
+- Switch visual, fixed 48×24 left-aligned in the row (row layout,
+  label `Lookahead`, tooltip, and Reset-excludes-lookahead all
+  untouched): ON = accent track (theme toggle-ON convention — never
+  listen-red) with near-white thumb right; OFF = neutral track with
+  hairline border and dim thumb left; hover/pressed lightness tweaks.
+  Theme colours only, no new palette.
+
+### Validation (production path, not pixels)
+- `[proc][4k]` extended (9 assertions, green): now drives the real
+  `LookaheadSwitch` — ON initial sync asserted on the switch,
+  OFF → latency 0, ON → 96 samples at 48 kHz (existing check kept),
+  plus switch-state mirroring the param both directions.
+- Full suite green twice; ASan-clean all binaries (DSP 709,752 / 40;
+  param 904 / 21; proc 4,659,517 / 35).
+- Regression anchors green unchanged: `[dsp][4m1]`, `[proc][4e]`,
+  `[proc][4i]`, 4m2-*, `[proc][4m3]`, `[palette]`, `[proc][4n1]`–
+  `[4n4]`, `[proc][4n6]`, `[params][4m1]`/`[4k]`, census 58, schema 5.
+  No click-metric, poll, or latency-logic change (untouched paths).
+- Final Release artifact build: `cmake --build --preset release`,
+  exit 0 — `Standalone/Accent.exe` (7,401,472 B, 2026-10-06 10:33:23),
+  `VST3/.../Accent.vst3` (8,025,600 B, 2026-10-06 10:30:11) +
+  `moduleinfo.json` (1,022 B).
+
+### Manual matrix (Reaper/Windows — USER-RUN, not executed here)
+Inspect ON vs OFF (track/thumb positions unmistakable); generic-UI
+toggle syncs the switch both ways; preset save/recall keeps the
+state; panel Reset leaves Lookahead alone; no latency-policy change
+(hosts still apply on playback restart, 4K note stands).
+
+### Deviations
+1. Fixed 48×24 switch (not full-row width): a full-width track would
+   read as a slider/progress bar — compact left-aligned reads as a
+   switch. Row geometry otherwise untouched.
+2. ON = theme accent gold (not red, not a new colour): red stays
+   reserved for listen; gold is the established toggle-ON across the
+   theme (LAF `getLitFill`).
+
+### Stop conditions (checked point by point)
+Visibly a switch (track + thumb, distinct ON/OFF positions —
+geometry fixed in code); same param/polarity/default/attachment
+(suite green); label + latency tooltip kept; local customization
+only (LAF untouched, no second panel); single activation per
+click/key (stock toggle, attachment-tested); host/state sync without
+reverse write (asserted both directions); Reset excludes Lookahead
+(untouched, still asserted by existing reset coverage); no
+latency/PDC changes; no other icon/strip/geometry/DSP/schema changes.
+
+## Step 4N8 — keep the speaker artwork identical in Normal and Solo
+
+Scope: atomic correction — Solo added wave arcs to the speaker shape.
+Normal and Solo now share exactly one base path (strokes, transform,
+position, scale); only the colour differs (neutral vs reserved red).
+Mute = same base in red plus the diagonal strike-through. No cycle,
+binding, tooltip, geometry, param, or DSP changes.
+
+### Root cause (traced in `gui/IconButtons.cpp`)
+- `paintButton` built `speakerBase()` always, then appended a second
+  mark per state: `soloWaves()` arcs for Solo, `muteCross()` for Mute.
+  The Solo branch changed the silhouette (extra shape, wider ink).
+- Fix: delete `soloWaves()` outright; the mark branch now fires for
+  Mute only. Solo falls through to the base path with the red colour.
+  Backgrounds untouched (transparent, as before); hover/pressed
+  lightness kept (colour-only, geometry-neutral).
+
+### Validation (production render path, no goldens)
+- New `[proc][4n8]` (78 assertions, green): renders the real
+  `Button::paint -> paintButton` path headless at production size
+  (26×22) via `Component&` (proven 4N6 pattern) on software images.
+  Off/Solo painted-pixel SETS are exactly equal (same geometry —
+  compared renders to each other, not to goldens); reserved red
+  present in Solo/Mute, absent in Off; Mute is a strict superset of
+  the base set (strike adds without moving the base); both icons
+  non-empty.
+- Headless raster finding (documented, test-relevant): the default
+  `juce::Image(ARGB,…)` type silently drops raster ops without a
+  display peer (fillRect leaves zero pixels while BitmapData writes
+  land — proven by scratch). Test images use explicit
+  `SoftwareImageType` (`makeSwImage4n8`); four probe scratch cases
+  added and removed.
+- Full suite green twice; ASan-clean all binaries (DSP 709,752 / 40;
+  param 904 / 21; proc 4,659,595 / 36).
+- Regression anchors green unchanged: `[proc][4m3]` tri-state/aggr/
+  edge (same cycle, precedence, bindings, tooltips),
+  `[params][4m1]`/`[4k]`, `[dsp][4m1]`, `[proc][4e]`, `[proc][4i]`,
+  4m2-*, `[palette]`, `[proc][4n1]`–`[4n4]`, `[proc][4n6]`, census 58,
+  schema 5.
+- Final Release artifact build: `cmake --build --preset release`,
+  exit 0 — `Standalone/Accent.exe` (7,400,960 B, 2026-10-06 13:32:07),
+  `VST3/.../Accent.vst3` (8,025,088 B, 2026-10-06 13:29:07) +
+  `moduleinfo.json` (1,022 B).
+
+### Manual matrix (Reaper/Windows — USER-RUN, not executed here)
+Cycle Off/Solo/Mute per band and compare Normal vs Solo artwork
+pixel-wise by eye (same silhouette, grey vs red); Mute differs only
+by colour plus the explicit strike-through; six-band repeat.
+
+### Deviations
+1. `soloWaves()` deleted (not kept dormant) + comment updates — the
+   brief orders removal of the alternate shape.
+2. Render test compares software-image renders to each other (no
+   golden pixels); red asserted by channel rule (r>200, g<100 —
+   greys excluded by construction).
+3. `<set>` include added to the test TU (ordered-set comparison).
+
+### Stop conditions (checked point by point)
+One shared base artwork for Normal/Solo (asserted identical pixel
+sets from the production path); Solo red = existing reserved red
+(asserted present only in listen states); Mute = same speaker + clear
+diagonal strike (asserted strict superset); backgrounds consistent
+(transparent, untouched); hover/press kept geometry-neutral; cycle/
+precedence/bindings/tooltips untouched (`[4m3]` green); no icon
+enlargement (26×22 test size = production); zero DSP/param/layout/
+palette changes (suite green, census 58, schema 5).
+
+## Step 4N9 — band-processing Bypass + enlarged icon column
+
+Scope: every band gets three stacked icons (Bypass top, Solo/Mute
+middle, Aggressive bottom); speaker + bolt artwork +~20%; Bypass maps
+inverted onto the existing per-band Enabled flag. No new params, no
+DSP, no geometry framework changes.
+
+### Enabled verification (no STOP — reuse approved)
+- `b.disabled = !bandEnabled` (`PluginProcessor.cpp:84`); DSP forces
+  atk/sus targets to 0 for disabled bands while the band keeps its
+  full weight in the crossover sum (`soloMuteWeights` + `soloW_` know
+  only mute/solo) — neutral pass-through, stays audible, crossover
+  network untouched, values stored, meters frozen at 0 (existing
+  disabled-band behaviour). Exactly the requested processing bypass:
+  not mute, not solo, not global bypass.
+- Kept interactions (unchanged): knob commit re-enables
+  (`setDb` writes Enabled ON); double-click touches only the knob
+  value (tree wins over the stale AGENTS.md note).
+
+### UI and binding
+- New `BypassButton` (`gui/IconButtons.{h,cpp}`): power ring (top gap)
+  + stub + single diagonal slash (distinct from Mute's X), one artwork
+  both states (4N8 discipline) — dim grey inactive, inverted neutral
+  chip + dark glyph when active. Never red, never band-tinted.
+- `BandStrip`: bypass icon first; `clickBypass()` writes Enabled OFF
+  on bypass (and back), only on change, this band only (no attachment
+  can express inverted polarity — same pattern as `clickListen`);
+  APVTS listener extended with `bandEnabled` mirrors host/automation/
+  state edits into icon + tooltip (visuals only, marshalled).
+- Tooltips (hover-only, UTF-8-safe): `Bypass: off — click to bypass` /
+  `Bypass: on — click to restore`.
+- Layout (`BandStrip::resized` only): buttons 26×22 → 30×26, column
+  30→34, mid-gap 4→3 (content 3×26+2×3 = 84 px in lane height 86);
+  lanes (128−8−34−6)/2 = 40 px at min size. Bolt glyph padding kept
+  at 3 px (speaker/bypass use 2 px).
+- Before/after artwork bounds (measured, integer rounding): speaker
+  24u×0.75 = 18 px → 24u×0.9167 = 22 px (**+22.2%**); bolt
+  24u×0.6667 = 16 px → 24u×0.8333 = 20 px (**+25.0%**); bypass drawn
+  natively at speaker scale. Both ≈ +20% target; buttons grew with
+  the art (no invisible-hit inflation).
+
+### Validation (production paths)
+- `[proc][4n9]` cycle (6 bands): bypass flips only its Enabled, all
+  other fields/bands byte-identical, full restore on second click;
+  initial/host/state-recall sync (fresh strip, param writes,
+  save/load into a fresh strip); zero gestures across construction +
+  clicks; `setDb` re-enable kept (separate case).
+- `[proc][4n9]` shaping (44.1/48/96 kHz): bypassed-hot output is
+  **bit-exactly** the neutral path (`maxDiff 0.000e+00` — both run
+  unity gains); bypassed peak audible (≈0.83 vs dry, far above
+  silence); hot ≈ 3.75 (shaping truly active); bypass→unbypass with
+  100 ms settle restores hot to 4 decimals. (First attempt measured
+  the divisor-ramp fade-in instead of steady state — restructured
+  with settle silence before the onset, documented in-test.)
+- `[proc][4n9]` routing: solo+bypass vs solo+mute `maxDiff 3.7e-05`
+  (bound 1e-3): identical exclusion up to asymptotic `soloW_` tails
+  (no snap — bit-exact is the wrong bar; inaudible at −90 dB).
+- Full suite green twice; ASan-clean all binaries (DSP 709,752 / 40;
+  param 904 / 21; proc 5,481,236 / 40).
+- Regression anchors green unchanged: `[dsp][4m1]`, `[proc][4e]`,
+  `[proc][4i]`, 4m2-*, `[proc][4m3]`, `[palette]`, `[proc][4n1]`–
+  `[4n8]`, `[params][4m1]`/`[4k]`, census 58, schema 5. `[proc][4n8]`
+  render size updated to production 30×26.
+- Final Release artifact build: `cmake --build --preset release`,
+  exit 0 — `Standalone/Accent.exe` (7,406,080 B, 2026-10-06 16:14:46),
+  `VST3/.../Accent.vst3` (8,030,208 B, 2026-10-06 16:11:49) +
+  `moduleinfo.json` (1,022 B).
+
+### Manual matrix (Reaper/Windows — USER-RUN, not executed here)
+Icon order Bypass/Solo-Mute/Aggressive per band; enlarged artwork
+without clipping; tooltips; band bypass audibly distinct from mute
+(dry vs silent); stored values + recovery on unbypass; six-band and
+resize pass.
+
+### Deviations
+1. Shared `FullBandVals` snapshot helpers relocated ahead of the 4N9
+   tests (were defined after them — same helpers, no duplication).
+2. Routing assert is tolerance (`≤1e-3`), not bit-exact (asymptotic
+   ramps, proven by measurement; documented in-test).
+3. dst processor `prepareToPlay` added in the recall check (mirrors
+   the 4a pattern).
+4. `4n8` test size 26×22 → 30×26 (production size after enlarge).
+
+### Stop conditions (checked point by point)
+Three icons in exact order Bypass/Solo-Mute/Aggressive; artwork
++22%/+25% with enlarged 30×26 bounds (measured, no invisible-hit
+trick); Bypass semantics verified (dry-through, values stored,
+restores exactly); inverted mapping with same ID/default/schema;
+tooltips hover-only with state+action; static binding,
+no init writes, host/recall sync (asserted, zero gestures);
+Aggressive inversion, speaker contract, and red preserved; three
+icons fit at min size (84 px content in 86 px lanes, no captions,
+no width/height change); zero DSP/param/geometry-framework changes.
+
+## Step 4N10 — stop clipping expanded controls and halo metering
+
+Scope: atomic correction — expanded lanes + halo tips were cut at the
+strip card (4M2 regression: pre-4M boxes were direct fullscreen
+children). Unclipped strips + lanes; lane bounds stay the single
+geometry source (no recalibration). No DSP/param/topology/palette/
+icon/geometry-framework changes.
+
+### Root cause (traced in code + JUCE source)
+- Lanes expand via `updateGeometry` (`setBounds`, value-driven —
+  correct) and the 4N2 frame follows the live bounds (correct). But
+  JUCE clips every child to each ancestor's bounds (verified in
+  `paintComponentAndChildren`: per-child `reduceClipRegion` unless the
+  child opts out) — so lane parts outside the 94 px strip card
+  (expansion up to ±204 px) plus the halo trail overshoot (up to 7 px
+  past the lane top, by design: `reach` runs `dist + 8`) were cut.
+  Enlarging the decorative frame alone could never fix content
+  clipping — the clip, not the frame, owns overflow rendering.
+- Hit-testing was never affected (bounds-based, unclipped paint does
+  not change hits) — expanded regions were clickable-but-invisible.
+
+### Fix (smallest safe: 3 flag calls, `BandStrip` ctor)
+- `setPaintingIsUnclipped(true)` on the strip AND both lanes. Strip
+  alone is insufficient (its clip still cuts); lane alone is
+  insufficient (strip clip still cuts) — both opts-out defer to the
+  fullscreen area clip, restoring exactly the pre-4M rendering
+  extent. Lane content fits lane bounds except the 7 px halo tip, so
+  overdraw stays bounded tiny.
+- Invalidation needs no new code (verified): `setBounds` repaints
+  parent (old area) + self (new area); the 4N2 `ComponentListener`
+  repaints the parent on every lane move/resize; lanes self-repaint at
+  30 Hz; the opaque spectrum repaints sweep any remainder within a
+  frame. No stale halos after shrinking, host changes, or rebuilds
+  (removeChild repaints the vacated area).
+- Calibration untouched: mapping, neutral reference, gestures, meter
+  timing, and readouts read the same lane bounds as before (flags
+  move no rect). Expansion stays vertical-only (x/w identical), so
+  horizontal neighbours can never be affected — overflow paint cannot
+  steal adjacent hits by construction.
+
+### Validation (deterministic geometry, no pixels)
+- New `[proc][4n10]` (17 assertions, green): unclipped flags on (strip
+  + both lanes); ± extremes expand height with x/w byte-identical;
+  mixed-sign frame contains both expanded lanes; neutral restores
+  byte-exact; commits land exactly (mapping untouched).
+- Full suite green twice; ASan-clean all binaries (DSP 709,752 / 40;
+  param 904 / 21; proc 5,481,253 / 41).
+- Regression anchors green unchanged: `[dsp][4m1]`, `[proc][4e]`,
+  `[proc][4i]`, 4m2-*, `[proc][4m3]`, `[palette]`, `[proc][4n1]`–
+  `[4n9]`, `[params][4m1]`/`[4k]`, census 58, schema 5. (The 4n2
+  old-card-clips assert still holds — bounds unchanged, only paint
+  clipping lifted.)
+- Final Release artifact build: `cmake --build --preset release`,
+  exit 0 — `Standalone/Accent.exe` (7,406,080 B, 2026-10-06 17:39:29),
+  `VST3/.../Accent.vst3` (8,030,208 B, 2026-10-06 17:35:35) +
+  `moduleinfo.json` (1,022 B).
+
+### Manual matrix (Reaper/Windows — USER-RUN, not executed here)
+Extremes and intermediate values in both lanes, active metering,
+mixed signs, resize, one through six bands, host/state updates:
+halo, settings, and meters fully visible past the card edges; no
+stale paint after shrinking; adjacent bands unaffected.
+
+### Deviations
+1. Both strip AND lanes unclipped (not strip-only): strip-only would
+   leave the 7 px halo-tip cut the brief explicitly orders contained.
+   The flag's doc warning (overdraw) is bounded tiny by design here.
+2. No new repaint code (analysis showed four covering mechanisms);
+   no frame changes (4N2 implementation untouched).
+
+### Stop conditions (checked point by point)
+Rendering extent contains expanded geometry + halo reach (flags on,
+bounds as the single source — asserted); smallest implementation
+(3 flag calls, no layout-rect surgery, calibration byte-identical —
+asserted); drag/mapping/neutral/hits/gestures/meters/readouts
+preserved (asserted); invalidation covers old+new extents (mechanisms
+verified, shrink path asserted via neutral restore); +/-/mixed
+covered (asserted via frame containment); current frame kept
+(untouched); no DSP/param/meter-source/topology/palette/icon
+changes (suite green).
+
+## Step 4N11 — band outline follows each control independently
+
+Scope: atomic correction — the union-rectangle frame expanded both
+sides when one lane grew. Three per-part hairlines (attack lane,
+sustain lane, icon-button connector) replace it; expanding one lane
+never moves the opposite outline. No DSP/param/topology/palette/icon/
+geometry-framework changes.
+
+### Shape contract (asymmetric, stepped by construction)
+- `BandStrip::{attackFrame,sustainFrame,iconFrame}` (strip-local):
+  lane bounds + `kFramePad` each; icon rect = union of the three
+  button bounds + pad. No union rect anywhere (deleted, not kept).
+- Owner-painted in `BandArea::paintOverChildren` (area coords,
+  unclipped — 4N10 clip fix preserved); same colour/alpha/corner as
+  before; no divider through controls or buttons (three separate
+  perimeters with background between them).
+- The icon connector encloses only the buttons (independent of both
+  lanes by construction); min-clamped hairline touches at shared
+  edges read as the intentional join, not overdraw.
+
+### Validation (deterministic geometry, no pixels)
+- New `[proc][4n11]` (45 assertions, green first run): neutral/
+  neutral exact; Attack-only / Sustain-only / mixed +/− / inverse
+  −/+ / same-sign +/+ — the moved outline shifts in the right
+  direction and contains its lane, while the opposite lane's outline
+  AND the icon connector stay byte-equal; every shrink restores all
+  three byte-exact.
+- 4n2 rewritten to the silhouette contract (changed asserts, listed):
+  union-exact block replaced by per-part `expanded(kFramePad)` pins;
+  `frameBounds` containment replaced by per-part containment +
+  opposite-side/icon byte-equality; old-card-clips + decoration-only
+  asserts kept (strip bounds unchanged). `laneUnion4n2` helper
+  deleted (would warn unused).
+- 4n10 updated minimally: mixed-sign `frameBounds` containment →
+  per-part containment (rest of the case untouched).
+- Full suite green twice; ASan-clean all binaries (DSP 709,752 / 40;
+  param 904 / 21; proc 5,481,297 / 42).
+- Regression anchors green unchanged: `[dsp][4m1]`, `[proc][4e]`,
+  `[proc][4i]`, 4m2-*, `[proc][4m3]`, `[palette]`, `[proc][4n1]`–
+  `[4n10]`, `[params][4m1]`/`[4k]`, census 58, schema 5.
+- Final Release artifact build: `cmake --build --preset release`,
+  exit 0 — `Standalone/Accent.exe` (7,406,592 B, 2026-10-06 18:53:28),
+  `VST3/.../Accent.vst3` (8,030,720 B, 2026-10-06 18:50:51) +
+  `moduleinfo.json` (1,022 B).
+
+### Manual matrix (Reaper/Windows — USER-RUN, not executed here)
+The asymmetric example (Attack up / Sustain down and inverse),
+active halos, one through six bands, editor resize: no clipping,
+smears, shared rectangular expansion, unintended lane movement, or
+icon covering.
+
+### Deviations
+1. Three separate perimeters (not one merged stepped blob): the brief
+   specifies "perimeter of these local shapes with a narrow
+   connector" — implemented literally; simpler and more robust than a
+   general union tracer, and needs no divider.
+2. Uniform `kFramePad` (3 px) for all three rects (icon included) —
+   1 px hairline touches at shared edges read as the join.
+3. `frameBounds()` deleted (replaced, not deprecated) + `paint()`
+   override already gone (4N2); `translated(x, y)` two-arg form
+   (single-`Point` overload absent in this JUCE).
+
+### Stop conditions (checked point by point)
+No union rect as final shape (deleted; per-part rects asserted);
+silhouettes from live lane/button bounds + halo envelope intact
+(4N10 flags untouched); narrow icon connector without forcing shared
+extremes (independent rect, asserted); owner-level decoration with
+correct transforms/repaint (existing 4N2 path, still green); colours/
+controls/metering/hits/tooltips/params preserved (suite green);
+frame never drives layout (no layout code touched); no DSP/meter/
+timer changes.
+
+## Step 4N12 — band-icon visual refinements
+
+Scope: four atomic icon fixes, visuals only. No DSP/param/topology/
+palette/tooltip/semantics changes. Buttons stay 30x26 (hits
+untouched); glyphs fit their buttons (4N10/4N11 clip contract intact).
+
+### Root cause (Bypass)
+JUCE arc angles start at 12 o'clock, but 4N9 assumed a 3 o'clock
+origin (`-pi/2` offset) — proven by headless subpath dumps: the ring
+gap sat at 9 o'clock while the stub stood at 12, striking solid ring.
+Secondary: the stub ended exactly on the slash (12,12), merging two
+strokes into one blob. Fix: no `pi/2` term (`0.55` / `2pi-0.55` —
+gap centred top); stub to y 14.5 (crosses slash mid-shaft);
+symmetric 45° slash (6,18)-(18,6). Same geometry ON/OFF (brightness/
+inversion only), stroke 2.0*s like the speaker, never red/tinted.
+
+### Exact numeric values (old -> new, all literals, no multipliers)
+- Ring angles: `-pi/2+0.55` / `-pi/2-0.55+2pi` -> `0.55` / `-0.55+2pi`
+  (origin fix; box 5,6,14,14 and gap half-angle 0.55 kept).
+- Stub: `(12,2.5)-(12,12.0)` -> `(12,2.5)-(12,14.5)`.
+- Slash: `(5.5,18.5)-(18.5,5.5)` -> `(6.0,18.0)-(18.0,6.0)`.
+- Bolt path: y `2.5-21.5` (19.0; nominal 20) -> `0.5-23.5` (23.0
+  literal); x `7.5/11.5` -> `7.0/11.0`, rest kept. Same area+scale
+  path: screen tight 17 -> 20 rows (+17.6% actual; +15% on the
+  brief's nominal 20->23). Clearance ~3.4 px top/bottom (>= 2).
+- Speaker: glyph area `reduced(2.0f)` + `translated(1.0f, 0.0f)`
+  (buttons/bounds untouched; state-independent so 4N8 holds).
+- Column: `iconColW` 34 (int) -> `32.8f`; new `iconSidePad 1.4f`;
+  buttons at `colX+round(1.4)=colX+1`, sustain at `colX+round(32.8)
+  +3=colX+36`: side margins 2+2 -> 1+2 px (2.8 total = -30%).
+  Lanes absorb the 1.2 px via the live-bounds formula (unchanged
+  class of int truncation).
+
+### Validation (new [proc][4n12], 37 assertions, green)
+Production-path SoftwareImageType renders at 30x26, structural only:
+- Bypass OFF: stub (15,5),(15,7); gap (13,7),(16,7) empty — both sit
+  on the missing arc (a closed ring would paint them); ring
+  (8,13),(21,13),(15,20); slash tips alone (9,18),(20,7).
+- Same geometry ON/OFF: dark-band tight == grey-band tight within
+  +-1 px (chip-blend erosion documented); tight height in [17,20].
+- Bolt: tight height in [18,21] (23.0*20/24 = 19.2; old was 17),
+  design ratio in [21.5,24.5] (~23), width in [8,11], clearance >= 2.
+- Speaker: height in [14,17] (unchanged scale), tight x 7-19
+  (unshifted would be 6-18) — pins exactly +1.0 px.
+- Layout (live strip 200x94): button x = colX+1, right margin 2,
+  sustain x = colX+36; all buttons exactly 30x26.
+- 4n9 geometry asserts: none exist (semantics-only) — no changes
+  needed. 4N8 Off==Solo green unchanged (offset state-independent).
+- Full suite green twice (3/3); ASan exit 0 all binaries (DSP
+  709,752 / 40; param 904 / 21; proc 5,481,334 / 43).
+- Final Release artifact build: `cmake --build --preset release`,
+  exit 0 — `Standalone/Accent.exe` (7,406,592 B, 2026-10-07 12:52:27),
+  `VST3/.../Accent.vst3` (8,030,720 B, 2026-10-07 12:48:28) +
+  `moduleinfo.json` (1,022 B).
+
+### Manual matrix (Reaper/Windows — USER-RUN, not executed here)
+At minimum size with six bands: Bypass reads as power-with-slash in
+both states; bolt visibly larger and clean; three glyphs share one
+vertical optical axis; tooltip hit/hover lands on each icon.
+
+### Deviations
+1. Bolt +17.6% screen-actual (17->20 rows), not exactly +15%: the
+   brief's 23 px literal is honoured in design space (0.5-23.5);
+   +15% holds exactly on the brief's nominal 20->23 model at
+   unchanged scale. A literal 23 px on-screen is impossible with the
+   required >= 2 px clearance on 26 px buttons (23+4 > 26).
+2. Column realised as 1+2 px (pixels can't split 1.4); total 3 px =
+   round(2.8). The brief's 3->2.1/4->2.8 examples are generic: the
+   tree's actual side padding is 2 px margins -> 1.4 literal each.
+3. ON/OFF glyph-tight compared within +-1 px (not byte-equal):
+   soft-edge blends over the light chip leave the dark band while
+   OFF edges stay inside the grey band. Core topology asserts are
+   exact.
+4. Build note: `cmake --build --preset release --target
+   accent_proc_tests` once failed to relink the stale
+   Accent_SharedCode lib (source newer than .lib); fixed by building
+   the `Accent` target explicitly first. Watch for recurrence.
+
+### Stop conditions (checked point by point)
+Bypass = open ring (top gap proven empty) + stub through gap +
+45° slash, identical both states, family strokes, neutral only;
+bolt 23 px design with >= 2 clearance, others unchanged; speaker
++1.0 px documented and pinned; padding literals 32.8/1.4 with no
+multiplier, buttons 30x26; unclipped path intact (all glyphs fit
+buttons); tri-state/tooltips/palette/red rule/semantics/topology/
+DSP untouched (suite green, census 58, schema 5).
+
+## Step 4N13 — bypass veil over the bypassed band region
+
+Scope: purely visual overlay. Bypassed bands (Enabled=false) get a
+translucent full-height veil over their frequency segment; sounding
+bands untouched. Zero param/DSP/topology/glyph/palette/tooltip
+changes; no new params, no schema change.
+
+### Design (no new files)
+- `BypassVeil` (declared `gui/BandArea.h`, defined `gui/BandArea.cpp`
+  — same mapping authority as the cards, no new TUs): editor-level
+  fullscreen component (`AccentEditor` member, `addAndMakeVisible`
+  after footer / before hover tips + settings overlay, fullscreen in
+  `resized`). Z: above spectrum, lanes, icons, frames, header and
+  footer; below hover tooltips and the settings overlay (add order);
+  desktop tooltips above all. `setInterceptsMouseClicks(false, false)`
+  — paint-only, hit-testing passes through.
+- Regions: `bandCount()` = enabled nodes + 1 (same rule as the row);
+  `bandRect(k)` = `[(int)(freqToNorm(lo)*W), (int)(freqToNorm(hi)*W)]`
+  x full height — the 4N3 authority (`orderedXoverFreqs` +
+  `dsp::freqToNorm`, display bounds at the ends), no second mapper,
+  no cache (always live — drag/add/remove can never go stale;
+  transient count mismatch fails open to empty, never crash).
+- Repaint: 16 static APVTS listeners (bandEnabled 0..5, xover
+  enabled/hz) with strip-style message-thread marshal. NOT paired
+  with the 30 Hz topology poll (listeners are sufficient — freq
+  drags write params continuously, so regions track live).
+- Look (literals): fill `0x47000000` (black 71/255 = 0.28) +
+  1 px hard edges `0x73000000` (black 115/255 = 0.45) on each
+  bypassed interval's left/right. Hairlines/meters show through the
+  0.28 fill (they paint underneath — "perceivable through" holds).
+
+### Validation (new [proc][4n13], 39 assertions, green)
+Production veil headless (SoftwareImageType, real APVTS writes):
+- 1 band sounding: rect empty, centre pixel clean; bypassed: rect ==
+  full (0,0,1000,612), corners (5,5)/(994,606) + centre painted
+  (header/footer zones included).
+- 3 bands (150/2500), middle bypassed: rect == mapped middle
+  interval exactly, neighbours empty; middle/top/bottom-row pixels
+  veiled, +-5 px outside clean.
+- Hit-through: real `BypassButton` under a fullscreen veil —
+  `veil.hitTest` false on and off the veil, `parent.getComponentAt`
+  returns the button (headless parents default invisible — the test
+  sets visibility, documented).
+- Edge bands: first starts x=0, last ends x=W.
+- Drag 2500->5000: middle rect tracks live (x1 699->799 asserted).
+- Remove 5000 node: merged band keeps the LOWER neighbour's bypass
+  (existing remove contract — old middle was bypassed), so the whole
+  upper interval stays veiled (inheritance, not stale); unbypass
+  clears everything (nothing stale).
+- Full suite green twice (3/3); 4N10/4N11 anchors green (untouched
+  paths); ASan exit 0 all binaries (DSP 709,752 / 40; param 904 / 21;
+  proc 5,481,373 / 44).
+- Final Release artifact build: `cmake --build --preset release`,
+  exit 0 — `Standalone/Accent.exe` (7,411,712 B, 2026-10-07 13:50:15),
+  `VST3/.../Accent.vst3` (8,035,328 B, 2026-10-07 13:46:45) +
+  `moduleinfo.json` (1,022 B).
+
+### Manual matrix (Reaper/Windows — USER-RUN, not executed here)
+1..6 bands, bypass one/several/all: veils cover the right regions
+immediately, no flicker with analyzer motion, tooltips/settings
+undimmed, interaction underneath unaffected; resize tracks mapping.
+
+### Deviations
+1. The footer settings cog sits INSIDE the dimmed region (it lives in
+   FooterBar): it receives the same 28% tint as its surroundings when
+   covered, but stays fully clickable with working hover tips (veil is
+   mouse-transparent, tips paint above). A single fullscreen overlay
+   cannot sit above the footer background yet below a button inside
+   it; dimming global footer knobs is accepted as the price of the
+   specified full-height coverage.
+2. Band accent hairlines paint UNDER the veil (BandArea-owned
+   `paintOverChildren`), not above it — perceivable through the
+   0.28 fill per contract, and crisper than the reverse.
+3. ON/OFF veil switching has no fade/timer (immediate on param
+   listener) — no animation framework exists at this milestone.
+
+### Stop conditions (checked point by point)
+Veil above lanes/icons/header/footer, below tips/settings (add
+order asserted by construction); full-height per-band intervals from
+the single mapping authority (rects + pixels asserted 1/2/3-band,
+edges, drag, remove); multiple simultaneous bands independent
+(asserted); translucency 0.28 + 1 px edges, neutral only (literals);
+mouse-transparent with delivery asserted to a production button;
+listener-driven repaint, no timer/poll coupling; no param/DSP/
+topology/glyph/palette/tooltip changes (suite green, census 58,
+schema 5).
+
+## Step 4N14 — tooltip text: name + state only
+
+Scope: string literals only. All seven per-band icon tooltips lose
+their trailing `\xE2\x80\x94 click ...` fragments. No mechanism,
+timing, ownership, layout, glyph, param or DSP change.
+
+### Exact strings (old -> new, `gui/BandStrip.cpp`)
+- `Bypass: off — click to bypass` -> `Bypass: off` (refresh, l.192)
+- `Bypass: on — click to restore` -> `Bypass: on` (refresh, l.189)
+- `Solo/Mute: off — click for Solo` -> `Solo/Mute: off` (l.197)
+- `Solo/Mute: Solo — click for Mute` -> `Solo/Mute: Solo` (l.201)
+- `Solo/Mute: Mute — click to clear` -> `Solo/Mute: Mute` (l.205)
+- `Aggressive: off — click to enable` -> `Aggressive: off` (ctor l.29
+  + refresh l.211 — the ctor literal is overwritten by refresh at
+  construction; both trimmed so no stale text exists anywhere)
+- `Aggressive: on — click to disable` -> `Aggressive: on` (l.210)
+- `CharPointer_UTF8` wrappers kept (4N1 discipline; the em-dash
+  escape is gone with the fragments, texts verify pure ASCII).
+- Comment refresh (`state AND click action` -> `name + state only`).
+- Lookahead audit: `SpectrumSettingsPanel.cpp:113-114` reads "2 ms
+  detector lookahead. Hosts apply the new latency on playback
+  restart." — latency info, no `click to ...` tail. Untouched, as
+  specified. Footer `Power`/`Settings` tips are bare names already.
+
+### Validation (extended [proc][4n1], 64 assertions over 3 cases, green)
+Production `getTooltip()` accessors across live state transitions
+(clicks drive real params, not constant re-declaration):
+- Changed asserts (old fragment -> trimmed): 4n1 lines 1450, 1451,
+  1455, 1459, 1461, 1465, 1468; 4n6 hover lines 1528, 1530 (mechanism
+  asserts unchanged — side-effect freedom still holds).
+- Added: `Bypass: off` (initial) + `Bypass: on`/`Bypass: off` round
+  trip via `clickButton(bypassButton)` (4n1 had zero bypass-string
+  coverage); pure-ASCII check on every served string
+  (`ascii4n14` over `toRawUTF8` — no byte >= 0x80).
+- Full suite green twice (3/3); 4N6 hover + 4N8 speaker contracts
+  green unchanged; ASan exit 0 all binaries (DSP 709,752 / 40; param
+  904 / 21; proc 5,481,388 / 44).
+- Final Release artifact build: `cmake --build --preset release`,
+  exit 0 — `Standalone/Accent.exe` (7,411,712 B, 2026-10-07 15:15:53),
+  `VST3/.../Accent.vst3` (8,035,328 B, 2026-10-07 15:08:57) +
+  `moduleinfo.json` (1,022 B).
+
+### Manual matrix (Reaper/Windows — USER-RUN, not executed here)
+Hover each icon in every state: name + state only, no click hints,
+no flicker, still hover-only.
+
+### Deviations
+(none — pure string trim; historical handoff sections keep the old
+strings as the record of what was true at their steps.)
+
+### Stop conditions (checked point by point)
+Seven exact strings served byte-exact across transitions (asserted
+via production accessors) + ASCII-verified; 4N6 mechanism/timing/
+ownership untouched (asserted); 4N8 geometry untouched (green);
+Lookahead latency note byte-identical (audited, untouched); no
+visual/layout/param/DSP change (suite green, census 58, schema 5).
+
 ### Deviations / metrology notes (recorded, not silent)
 1. A1 full-band first ran the mb hot band (bands[1] — neutral through
    the gated path: slew 0.00, BW ceiling). Caught by the vacuous rows;

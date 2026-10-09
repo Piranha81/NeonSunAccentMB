@@ -11,6 +11,40 @@ namespace accent::gui {
 class SpectrumAnalyzer;
 class BandStrip;
 
+// BypassVeil — editor-level translucent overlay (Step 4N13): dims the
+// full-height frequency segment of each bypassed (Enabled=false) band so
+// bypass reads at a glance. Paint-only: never intercepts mouse (hit-tests
+// pass through to the controls underneath). Reads the same authority as
+// the cards (orderedXoverFreqs + dsp::freqToNorm over fullscreen bounds)
+// — no second mapper, no cache: regions are always live, so add/remove/
+// drag can never go stale. Repaints via APVTS listeners on every
+// region-defining param (bandEnabled 0..5, xover enabled/hz); no polling
+// timer, no coupling to the 30 Hz topology poll.
+class BypassVeil final : public juce::Component,
+                         private juce::AudioProcessorValueTreeState::Listener {
+public:
+    explicit BypassVeil(juce::AudioProcessorValueTreeState& apvts);
+    ~BypassVeil() override;
+
+    BypassVeil(const BypassVeil&) = delete;
+    BypassVeil& operator=(const BypassVeil&) = delete;
+
+    void paint(juce::Graphics& g) override;
+
+    // Sounding bands = enabled nodes + 1, clamped (same rule as the row).
+    [[nodiscard]] int bandCount() const;
+    // Bypass display: true = processing bypassed (Enabled false).
+    [[nodiscard]] bool isBypassed(int band) const;
+    // Bypassed band's x-interval, full height (empty when sounding or
+    // unmapped — fail open, never crash).
+    [[nodiscard]] juce::Rectangle<int> bandRect(int band) const;
+
+private:
+    void parameterChanged(const juce::String& parameterID, float newValue) override;
+
+    juce::AudioProcessorValueTreeState& apvts_;
+};
+
 class BandArea final : public juce::Component, private juce::Timer {
 public:
     BandArea(juce::AudioProcessorValueTreeState& apvts, plugin::SharedState& shared);

@@ -11,6 +11,103 @@
 
 namespace accent::gui {
 
+namespace {
+
+// Step 4N13 veil look (documented literals only): single translucent
+// black tint + 1 px hard edges. Never red, never band-accent saturated —
+// hairlines and meter traces stay perceivable through the 0.28 fill.
+constexpr juce::uint32 kVeilFill = 0x47000000; // black, alpha 71/255 = 0.28
+constexpr juce::uint32 kVeilEdge = 0x73000000; // black, alpha 115/255 = 0.45
+
+} // namespace
+
+BypassVeil::BypassVeil(juce::AudioProcessorValueTreeState& apvts)
+    : apvts_(apvts) {
+    // Paint-only overlay: hit-testing passes through to knobs, lanes and
+    // icon buttons underneath (asserted 4N13).
+    setInterceptsMouseClicks(false, false);
+    // Static listeners on every region-defining param (slots are fixed
+    // storage — no rebinding, ever). Freq listeners make drag/add/remove
+    // repaint directly; the 30 Hz topology poll is not involved.
+    for (int b = 0; b < dsp::kMaxBands; ++b)
+        apvts_.addParameterListener(params::ids::bandEnabled(b), this);
+    for (int i = 0; i < dsp::kMaxXovers; ++i) {
+        apvts_.addParameterListener(params::ids::xoverEnabled(i), this);
+        apvts_.addParameterListener(params::ids::xoverHz(i), this);
+    }
+}
+
+BypassVeil::~BypassVeil() {
+    for (int b = 0; b < dsp::kMaxBands; ++b)
+        apvts_.removeParameterListener(params::ids::bandEnabled(b), this);
+    for (int i = 0; i < dsp::kMaxXovers; ++i) {
+        apvts_.removeParameterListener(params::ids::xoverEnabled(i), this);
+        apvts_.removeParameterListener(params::ids::xoverHz(i), this);
+    }
+}
+
+int BypassVeil::bandCount() const {
+    return juce::jlimit(1, dsp::kMaxBands,
+                        params::enabledXoverCount(apvts_) + 1);
+}
+
+bool BypassVeil::isBypassed(int band) const {
+    if (auto* v = apvts_.getRawParameterValue(params::ids::bandEnabled(band)))
+        return v->load() < 0.5f; // inverted UI mapping (4N9)
+    return false;
+}
+
+juce::Rectangle<int> BypassVeil::bandRect(int band) const {
+    const int n = bandCount();
+    if (band < 0 || band >= n || !isBypassed(band))
+        return {};
+    float fxs[5]{};
+    if (params::orderedXoverFreqs(apvts_, fxs) + 1 != n)
+        return {}; // transient mismatch: fail open (no veil), never crash
+    // Band interval [lo, hi], same mapping as the cards (4N3): display
+    // bounds at the ends, sounding nodes between. Full height — header
+    // to footer — within the band's frequency segment.
+    const double lo = (band == 0) ? 20.0 : (double)fxs[band - 1];
+    const double hi = (band == n - 1) ? 20000.0 : (double)fxs[band];
+    const double W = (double)getWidth();
+    const int x0 = (int)(dsp::freqToNorm(lo) * W);
+    const int x1 = (int)(dsp::freqToNorm(hi) * W);
+    if (x1 <= x0)
+        return {};
+    return { x0, 0, x1 - x0, getHeight() };
+}
+
+void BypassVeil::paint(juce::Graphics& g) {
+    const int n = bandCount();
+    g.setColour(juce::Colour(kVeilFill));
+    for (int k = 0; k < n; ++k) {
+        const auto r = bandRect(k);
+        if (!r.isEmpty())
+            g.fillRect(r);
+    }
+    g.setColour(juce::Colour(kVeilEdge));
+    for (int k = 0; k < n; ++k) {
+        const auto r = bandRect(k);
+        if (r.isEmpty())
+            continue;
+        g.fillRect(r.getX(), 0, 1, getHeight()); // left hard edge
+        if (r.getWidth() > 1)
+            g.fillRect(r.getRight() - 1, 0, 1, getHeight()); // right edge
+    }
+}
+
+void BypassVeil::parameterChanged(const juce::String&, float) {
+    // Same marshal as the strips (external edits may arrive off the
+    // message thread); regions stay live-read, so any param change is a
+    // repaint — no state to sync, nothing to go stale.
+    if (juce::MessageManager::getInstanceWithoutCreating() != nullptr
+        && !juce::MessageManager::getInstance()->isThisTheMessageThread()) {
+        juce::MessageManager::callAsync([this] { repaint(); });
+        return;
+    }
+    repaint();
+}
+
 BandArea::BandArea(juce::AudioProcessorValueTreeState& apvts, plugin::SharedState& shared)
     : apvts_(apvts), shared_(shared) {
     spectrum_ = std::make_unique<SpectrumAnalyzer>(apvts_, shared_);
@@ -119,20 +216,27 @@ void BandArea::paint(juce::Graphics& g) {
 }
 
 void BandArea::paintOverChildren(juce::Graphics& g) {
-    // Step 4N2 clip-safe band frames: one thin accent hairline per strip,
-    // drawn here (owner coords) around the LIVE lane union + padding, so
-    // expanded lanes are never cut by a fixed frame. Decoration only: this
-    // never clips, masks, or resizes children (lanes keep their bounds and
-    // hit areas). No fallback needed — the following hairline IS the frame.
+    // Step 4N11 asymmetric outlines: one thin accent hairline per lane
+    // plus a narrow connector around the icon buttons, drawn here (owner
+    // coords, unclipped) from the LIVE part rects — each follows ONLY its
+    // own part, so an expanded attack never moves the sustain outline and
+    // vice versa. No union rect, no divider through controls or buttons.
+    // Decoration only: this never clips, masks, or resizes children
+    // (lanes keep their bounds and hit areas).
     for (const auto& s : strips_) {
         if (s == nullptr)
             continue;
         const auto sp = s->getPosition();
-        const auto r = s->frameBounds().translated(sp.x, sp.y).toFloat();
-        if (r.isEmpty())
-            continue;
+        const juce::Rectangle<int> parts[3] = {
+            s->attackFrame(), s->sustainFrame(), s->iconFrame()
+        };
         g.setColour(bandAccent(s->band()).withAlpha(0.55f));
-        g.drawRoundedRectangle(r.reduced(0.5f), 6.0f, 1.0f);
+        for (const auto& part : parts) {
+            const auto r = part.translated(sp.x, sp.y).toFloat();
+            if (r.isEmpty())
+                continue;
+            g.drawRoundedRectangle(r.reduced(0.5f), 6.0f, 1.0f);
+        }
     }
     if (!showPlus_) return;
     // circled + following X, centered vertically on box area

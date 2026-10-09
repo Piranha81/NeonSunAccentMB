@@ -153,9 +153,11 @@ inline void getBandTriplet(juce::AudioProcessorValueTreeState& apvts, int slot,
 } // namespace detail
 
 // Insert a crossover node at freqHz. The new node occupies the first disabled
-// xover slot; bands above the insertion point shift one slot right, with the
-// new upper band inheriting the split band's parameters. No-op (returns
-// false) when all 5 nodes are already enabled. Returns true on insertion.
+// xover slot; bands above the insertion point shift one slot right with
+// their values preserved. The new upper band starts at schema defaults
+// (4N4 — zeroed processing, no longer inherits the split band). No-op
+// (returns false) when all 5 nodes are already enabled. Returns true on
+// insertion.
 inline bool insertCrossoverNode(juce::AudioProcessorValueTreeState& apvts,
                                 float freqHz) {
     // Ordered enabled frequencies + band triplets in slot order.
@@ -188,9 +190,13 @@ inline bool insertCrossoverNode(juce::AudioProcessorValueTreeState& apvts,
         f = (pos > 0 && pos < t.count)
               ? std::sqrt(t.hz[pos - 1] * t.hz[pos])
               : juce::jlimit(dsp::kXoverMinHz, dsp::kXoverMaxHz, freqHz);
-    // Shift bands above pos right (top slot count grows by one); the new
-    // upper band inherits the split band's parameters (mute/solo/timing
-    // flag ride along, Steps 4D/4E/4M1).
+    // Shift bands above pos right (top slot count grows by one) with values
+    // preserved byte-for-byte (mute/solo/timing flag ride along, Steps
+    // 4D/4E/4M1). The new upper band (pos + 1) starts at schema defaults
+    // (Step 4N4): attack/sustain 0, enabled (schema default true — a fresh
+    // band is live-neutral, never frozen), routing/timing flags OFF.
+    // Plain setValueNotifyingHost writes, no gestures (4J/4M2 discipline —
+    // attachments sync button<-param on construction, never the reverse).
     float atk[dsp::kMaxBands]{}, sus[dsp::kMaxBands]{};
     bool ben[dsp::kMaxBands]{}, mut[dsp::kMaxBands]{}, sol[dsp::kMaxBands]{};
     bool agg[dsp::kMaxBands]{};
@@ -202,8 +208,8 @@ inline bool insertCrossoverNode(juce::AudioProcessorValueTreeState& apvts,
     for (int b = t.count; b > pos; --b)
         detail::setBandTriplet(apvts, b + 1, atk[b], sus[b], ben[b],
                                mut[b], sol[b], agg[b]);
-    detail::setBandTriplet(apvts, pos + 1, atk[pos], sus[pos], ben[pos],
-                           mut[pos], sol[pos], agg[pos]);
+    detail::setBandTriplet(apvts, pos + 1, 0.0f, 0.0f, true,
+                           false, false, false);
     // Occupy the first disabled xover slot with the new node.
     for (int i = 0; i < dsp::kMaxXovers; ++i) {
         if (auto* p = dynamic_cast<juce::AudioParameterBool*>(

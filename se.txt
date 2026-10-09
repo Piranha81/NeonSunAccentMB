@@ -1,0 +1,59 @@
+=================================================================
+==11208==ERROR: AddressSanitizer: attempting double-free on 0x127836fa1e80 in thread T0:
+    #0 0x7ffb11053e61 in _asan_wrap_static_crt__free_base+0x8e61d (C:\Progetti\NeonSunAccentMB\build\asan\tests\Release\clang_rt.asan_dynamic-x86_64.dll+0x180093e61)
+    #1 0x7ff7729952e6 in juce::ArrayBase<juce::DeletedAtShutdown *,juce::DummyCriticalSection>::setAllocatedSize C:\Progetti\NeonSunMeierCrossFeed\JUCE\modules\juce_core\containers\juce_ArrayBase.h:234
+    #2 0x7ff772953909 in juce::DeletedAtShutdown::deleteAll C:\Progetti\NeonSunMeierCrossFeed\JUCE\modules\juce_events\messages\juce_DeletedAtShutdown.cpp:96
+    #3 0x7ff772954bc6 in juce::ScopedJuceInitialiser_GUI::~ScopedJuceInitialiser_GUI C:\Progetti\NeonSunMeierCrossFeed\JUCE\modules\juce_events\messages\juce_MessageManager.cpp:477
+    #4 0x7ff773009f09 in ``anonymous namespace'::juceInit'::`2'::`dynamic atexit destructor for 'instance''+0x19 (C:\Progetti\NeonSunAccentMB\build\asan\tests\Release\accent_proc_tests.exe+0x141389f09)
+    #5 0x7ffb77569c84 in bsearch_s+0x254 (C:\WINDOWS\System32\ucrtbase.dll+0x180049c84)
+    #6 0x7ffb775698a6 in execute_onexit_table+0x86 (C:\WINDOWS\System32\ucrtbase.dll+0x1800498a6)
+    #7 0x7ffb7756985c in execute_onexit_table+0x3c (C:\WINDOWS\System32\ucrtbase.dll+0x18004985c)
+    #8 0x7ffb77568f58 in wcsnicmp_l+0x298 (C:\WINDOWS\System32\ucrtbase.dll+0x180048f58)
+    #9 0x7ffb77568eea in wcsnicmp_l+0x22a (C:\WINDOWS\System32\ucrtbase.dll+0x180048eea)
+    #10 0x7ffb775c07b9 in logbf+0x269 (C:\WINDOWS\System32\ucrtbase.dll+0x1800a07b9)
+    #11 0x7ff772f81555 in __scrt_common_main_seh D:\a\_work\1\s\src\vctools\crt\vcstartup\src\startup\exe_common.inl:295
+    #12 0x7ffb795ecd86 in BaseThreadInitThunk+0x16 (C:\WINDOWS\System32\KERNEL32.DLL+0x18002cd86)
+    #13 0x7ffb7a3ccaeb in RtlUserThreadStart+0x2b (C:\WINDOWS\SYSTEM32\ntdll.dll+0x1800acaeb)
+
+0x127836fa1e80 is located 0 bytes inside of 64-byte region [0x127836fa1e80,0x127836fa1ec0)
+freed by thread T0 here:
+    #0 0x7ffb11053e61 in _asan_wrap_static_crt__free_base+0x8e61d (C:\Progetti\NeonSunAccentMB\build\asan\tests\Release\clang_rt.asan_dynamic-x86_64.dll+0x180093e61)
+    #1 0x7ff772977940 in juce::ArrayBase<juce::DeletedAtShutdown *,juce::DummyCriticalSection>::~ArrayBase<juce::DeletedAtShutdown *,juce::DummyCriticalSection> C:\Progetti\NeonSunMeierCrossFeed\JUCE\modules\juce_core\containers\juce_ArrayBase.h:71
+    #2 0x7ff77300aedf in `juce::getDeletedAtShutdownObjects'::`2'::`dynamic atexit destructor for 'objects''+0xf (C:\Progetti\NeonSunAccentMB\build\asan\tests\Release\accent_proc_tests.exe+0x14138aedf)
+    #3 0x7ffb77569c84 in bsearch_s+0x254 (C:\WINDOWS\System32\ucrtbase.dll+0x180049c84)
+    #4 0x7ffb775698a6 in execute_onexit_table+0x86 (C:\WINDOWS\System32\ucrtbase.dll+0x1800498a6)
+    #5 0x7ffb7756985c in execute_onexit_table+0x3c (C:\WINDOWS\System32\ucrtbase.dll+0x18004985c)
+    #6 0x7ffb77568f58 in wcsnicmp_l+0x298 (C:\WINDOWS\System32\ucrtbase.dll+0x180048f58)
+    #7 0x7ffb77568eea in wcsnicmp_l+0x22a (C:\WINDOWS\System32\ucrtbase.dll+0x180048eea)
+    #8 0x7ffb775c07b9 in logbf+0x269 (C:\WINDOWS\System32\ucrtbase.dll+0x1800a07b9)
+    #9 0x7ff772f81555 in __scrt_common_main_seh D:\a\_work\1\s\src\vctools\crt\vcstartup\src\startup\exe_common.inl:295
+    #10 0x7ffb795ecd86 in BaseThreadInitThunk+0x16 (C:\WINDOWS\System32\KERNEL32.DLL+0x18002cd86)
+    #11 0x7ffb7a3ccaeb in RtlUserThreadStart+0x2b (C:\WINDOWS\SYSTEM32\ntdll.dll+0x1800acaeb)
+
+previously allocated by thread T0 here:
+    #0 0x7ffb1105971d in _asan_wrap_static_crt__free_base+0x93ed9 (C:\Progetti\NeonSunAccentMB\build\asan\tests\Release\clang_rt.asan_dynamic-x86_64.dll+0x18009971d)
+    #1 0x7ff7729952b6 in juce::ArrayBase<juce::DeletedAtShutdown *,juce::DummyCriticalSection>::setAllocatedSize C:\Progetti\NeonSunMeierCrossFeed\JUCE\modules\juce_core\containers\juce_ArrayBase.h:232
+    #2 0x7ff77298c0cc in juce::ArrayBase<juce::DeletedAtShutdown *,juce::DummyCriticalSection>::ensureAllocatedSize C:\Progetti\NeonSunMeierCrossFeed\JUCE\modules\juce_core\containers\juce_ArrayBase.h:243
+    #3 0x7ff77296a109 in juce::ArrayBase<juce::DeletedAtShutdown *,juce::DummyCriticalSection>::addImpl<juce::DeletedAtShutdown *> C:\Progetti\NeonSunMeierCrossFeed\JUCE\modules\juce_core\containers\juce_ArrayBase.h:570
+    #4 0x7ff77295346d in juce::DeletedAtShutdown::DeletedAtShutdown C:\Progetti\NeonSunMeierCrossFeed\JUCE\modules\juce_events\messages\juce_DeletedAtShutdown.cpp:49
+    #5 0x7ff77298edd0 in juce::SingletonHolder<juce::ShutdownDetector,juce::CriticalSection,0>::getWithoutChecking C:\Progetti\NeonSunMeierCrossFeed\JUCE\modules\juce_core\memory\juce_Singleton.h:115
+    #6 0x7ff77297738f in juce::Timer::TimerThread::TimerThread C:\Progetti\NeonSunMeierCrossFeed\JUCE\modules\juce_events\timers\juce_Timer.cpp:93
+    #7 0x7ff772990704 in juce::SharedResourcePointer<juce::Timer::TimerThread>::Weak::lockOrCreate C:\Progetti\NeonSunMeierCrossFeed\JUCE\modules\juce_core\memory\juce_SharedResourcePointer.h:168
+    #8 0x7ff772956890 in juce::Timer::Timer C:\Progetti\NeonSunMeierCrossFeed\JUCE\modules\juce_events\timers\juce_Timer.cpp:356
+    #9 0x7ff771d2d0c3 in juce::AudioProcessorValueTreeState::AudioProcessorValueTreeState C:\Progetti\NeonSunMeierCrossFeed\JUCE\modules\juce_audio_processors\utilities\juce_AudioProcessorValueTreeState.cpp:273
+    #10 0x7ff771d2ce37 in juce::AudioProcessorValueTreeState::AudioProcessorValueTreeState C:\Progetti\NeonSunMeierCrossFeed\JUCE\modules\juce_audio_processors\utilities\juce_AudioProcessorValueTreeState.cpp:218
+    #11 0x7ff772dce798 in accent::AudioProcessor::AudioProcessor C:\Progetti\NeonSunAccentMB\plugin\PluginProcessor.cpp:19
+    #12 0x7ff771cd940e in CATCH2_INTERNAL_TEST_42 C:\Progetti\NeonSunAccentMB\tests\ProcLatencyTests.cpp:1299
+    #13 0x7ff772e43576 in Catch::`anonymous namespace'::TestInvokerAsFunction::invoke C:\Progetti\NeonSunAccentMB\build\asan\_deps\catch2-src\src\catch2\internal\catch_test_registry.cpp:60
+    #14 0x7ff772e5ae4c in Catch::RunContext::runCurrentTest C:\Progetti\NeonSunAccentMB\build\asan\_deps\catch2-src\src\catch2\internal\catch_run_context.cpp:543
+    #15 0x7ff772e5b4b1 in Catch::RunContext::runTest C:\Progetti\NeonSunAccentMB\build\asan\_deps\catch2-src\src\catch2\internal\catch_run_context.cpp:240
+    #16 0x7ff772f96b25 in Catch::`anonymous namespace'::TestGroup::execute C:\Progetti\NeonSunAccentMB\build\asan\_deps\catch2-src\src\catch2\catch_session.cpp:117
+    #17 0x7ff772f97eae in Catch::Session::runInternal C:\Progetti\NeonSunAccentMB\build\asan\_deps\catch2-src\src\catch2\catch_session.cpp:337
+    #18 0x7ff772f979c8 in Catch::Session::run C:\Progetti\NeonSunAccentMB\build\asan\_deps\catch2-src\src\catch2\catch_session.cpp:269
+    #19 0x7ff772f84828 in main C:\Progetti\NeonSunAccentMB\build\asan\_deps\catch2-src\src\catch2\internal\catch_main.cpp:36
+    #20 0x7ff772f814ee in __scrt_common_main_seh D:\a\_work\1\s\src\vctools\crt\vcstartup\src\startup\exe_common.inl:288
+    #21 0x7ffb795ecd86 in BaseThreadInitThunk+0x16 (C:\WINDOWS\System32\KERNEL32.DLL+0x18002cd86)
+    #22 0x7ffb7a3ccaeb in RtlUserThreadStart+0x2b (C:\WINDOWS\SYSTEM32\ntdll.dll+0x1800acaeb)
+
+SUMMARY: AddressSanitizer: double-free C:\Progetti\NeonSunMeierCrossFeed\JUCE\modules\juce_core\containers\juce_ArrayBase.h:234 in juce::ArrayBase<juce::DeletedAtShutdown *,juce::DummyCriticalSection>::setAllocatedSize
+==11208==ABORTING

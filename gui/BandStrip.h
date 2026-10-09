@@ -1,12 +1,12 @@
-// BandStrip.h — one band's control card (Step 4M2 strips, 4M3 icons).
+// BandStrip.h — one band's control card (Steps 4M2 strips, 4M3/4N9 icons).
 //
 // Owns two fixed-band TransientBox lanes (attack + sustain) plus an icon
-// column: speaker tri-state (solo/mute) on top, lightning (aggressive)
-// below (hover-only tooltips, no visible captions — 4N1). All attachments
-// are static: built once at
-// construction, destroyed with the strip — no rebinding, ever. Strip k
-// always addresses band k (slot == storage invariant); topology changes
-// destroy and recreate strips instead of rebinding them.
+// column, top to bottom: Bypass, speaker tri-state (solo/mute), lightning
+// (aggressive) — hover-only tooltips, no visible captions (4N1). All
+// attachments are static: built once at construction, destroyed with the
+// strip — no rebinding, ever. Strip k always addresses band k (slot ==
+// storage invariant); topology changes destroy and recreate strips instead
+// of rebinding them.
 #pragma once
 #include <memory>
 
@@ -37,16 +37,22 @@ public:
     [[nodiscard]] int band() const noexcept { return band_; }
     TransientBox& attackBox() noexcept { return attackBox_; }
     TransientBox& sustainBox() noexcept { return sustainBox_; }
+    BypassButton& bypassButton() noexcept { return bypassButton_; }
     ListenButton& listenButton() noexcept { return listenButton_; }
     BoltButton& aggrButton() noexcept { return aggrButton_; }
 
-    // Live decorative frame, strip-local coords: the union of both lane
-    // bounds plus kFramePad. Computed on demand (always current — lanes
-    // expand via updateGeometry on drags/commits). Painted by the OWNER
+    // Live decorative outlines, strip-local coords (Step 4N11): one
+    // rounded rect per lane plus a narrow connector around the icon
+    // buttons — each follows ONLY its own part (attack grows up without
+    // moving the sustain outline and vice versa). No union rect: the
+    // union would expand both sides when one lane grows. Computed on
+    // demand (always current). Painted by the OWNER
     // (BandArea::paintOverChildren): a strip cannot paint outside its own
-    // bounds, so the owner draws it. Decoration only — computing it never
-    // touches child bounds.
-    [[nodiscard]] juce::Rectangle<int> frameBounds() const;
+    // bounds. Decoration only — computing them never touches child
+    // bounds, and no outline ever divides a control or button.
+    [[nodiscard]] juce::Rectangle<int> attackFrame() const;
+    [[nodiscard]] juce::Rectangle<int> sustainFrame() const;
+    [[nodiscard]] juce::Rectangle<int> iconFrame() const;
 
     // Displayed listen state, mirrored from the band's solo/mute params
     // (mute wins — same precedence as the DSP).
@@ -55,6 +61,14 @@ public:
     // change (both belong to this band only). The icon's onClick calls
     // this; tests drive it through the button (4J pattern).
     void clickListen();
+
+    // Bypass display: true = processing bypassed (bandEnabled false —
+    // inverted UI mapping, verified 4N9: disabled bands pass dry through
+    // the crossover sum). Values stored untouched; unbypass restores them.
+    [[nodiscard]] bool isBypassed() const;
+    // Bypass toggle, writing only on change (this band's flag only). The
+    // icon's onClick calls this; tests drive it through the button.
+    void clickBypass();
 
     // Ends any open knob gesture on both lanes (owner calls this before
     // destroying the strip on topology rebuild — a begin must never lose
@@ -65,7 +79,7 @@ public:
 
 private:
     void parameterChanged(const juce::String& parameterID, float newValue) override;
-    void refreshListenVisuals(); // button state + tooltips from params
+    void refreshIconVisuals(); // icon states + tooltips from params
     // Lane moved/resized (expansion): the owner-painted frame must follow
     // — repaint the parent (cheap: BandArea::paint is a no-op, frames only).
     void componentMovedOrResized(juce::Component&, bool, bool) override;
@@ -74,10 +88,12 @@ private:
     const int band_;
     TransientBox attackBox_;
     TransientBox sustainBox_;
-    // Icon column (drawn buttons only — 4N1 removed the visible captions;
-    // state and action live in hover-only tooltips. Greyscale + reserved
-    // red only — never band-tinted).
+    // Icon column, top to bottom: Bypass, Listen, Aggressive (drawn buttons
+    // only — 4N1 removed the visible captions; state and action live in
+    // hover-only tooltips. Greyscale + reserved red only — never
+    // band-tinted).
     // Declared before the attachment so teardown detaches first.
+    BypassButton bypassButton_;
     ListenButton listenButton_;
     BoltButton aggrButton_;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> aggrAtt_;

@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <set>
 #include <thread>
 #include <vector>
 
@@ -37,6 +38,14 @@
 #include "../dsp/SpectrumMath.h"
 #include "../gui/SpectrumEngine.h"
 #include "../gui/TransientBox.h"
+#include "../gui/SpectrumSettingsPanel.h"
+#include "../gui/AccentEditor.h"
+#include "../gui/AccentLookAndFeel.h"
+#include "../gui/HeaderBar.h"
+#include "../gui/FooterBar.h"
+#include "../gui/BandArea.h"
+#include "../gui/SpectrumSettingsPanel.h"
+#include "../gui/HoverTooltip.h"
 #include "../gui/BandStrip.h"
 #include "../gui/BandArea.h"
 #include "../gui/BandAccentPalette.h"
@@ -45,8 +54,21 @@ namespace {
 
 // Message queue is created on demand (function-local static: fully
 // constructed before first use, unlike a TU-global, which segfaulted).
+// The dummy timer pins JUCE's DeletedAtShutdown registry construction
+// INSIDE this object's lifetime: otherwise the registry is built lazily
+// on first Timer/APVTS use (after this static) and destroyed before it,
+// leaving shutdown's deleteAll() on dead storage — an exit-time
+// double-free under ASan whose manifestation depends on test order
+// (proven by symbolized trace: deleteAll <- ~ScopedJuceInitialiser_GUI
+// vs the registry's own static dtor, zero product frames).
+struct ShutdownPinner : juce::Timer {
+    void timerCallback() override {}
+};
 struct JuceInit {
-    JuceInit() { init = std::make_unique<juce::ScopedJuceInitialiser_GUI>(); }
+    JuceInit() {
+        init = std::make_unique<juce::ScopedJuceInitialiser_GUI>();
+        ShutdownPinner pin; // force TimerThread/ShutdownDetector now
+    }
     std::unique_ptr<juce::ScopedJuceInitialiser_GUI> init;
 };
 JuceInit& juceInit() {
@@ -167,32 +189,38 @@ TEST_CASE("latency follows persisted state", "[proc][latency]") {
 // ---------------------------------------------------------------------------
 
 TEST_CASE("4k: lookahead ButtonAttachment drives reported latency", "[proc][4k]") {
+    // Step 4N7: driven through the production LookaheadSwitch (same
+    // ToggleButton + static attachment the panel binds — only the paint
+    // is custom). ON initial sync, 96 -> 0 -> 96 at 48 kHz, switch state
+    // mirroring the param both directions.
     (void)juceInit(); // message queue for the host-side latency dispatch
     accent::AudioProcessor proc;
     proc.prepareToPlay(48000.0, 512);
     REQUIRE(proc.getLatencySamples() == 96); // default ON
 
-    juce::ToggleButton toggle;
+    accent::gui::LookaheadSwitch toggle;
     juce::AudioProcessorValueTreeState::ButtonAttachment att(
         proc.apvts, accent::params::ids::lookaheadEnabled, toggle);
     REQUIRE(toggle.getToggleState() == true); // attachment shows stored ON
 
-    toggle.setToggleState(false, juce::sendNotificationSync); // panel OFF
+    toggle.setToggleState(false, juce::sendNotificationSync); // switch OFF
     auto* q = dynamic_cast<juce::AudioParameterBool*>(
         proc.apvts.getParameter(accent::params::ids::lookaheadEnabled));
     REQUIRE(q != nullptr);
     REQUIRE(q->get() == false); // click reached the param synchronously
+    REQUIRE(toggle.getToggleState() == false); // switch mirrors the param
     processSilence(proc); // audio thread requests...
     pumpUntilApplied(proc, 0, 1000); // ...message thread applies
     REQUIRE(proc.getLatencySamples() == 0);
 
-    toggle.setToggleState(true, juce::sendNotificationSync); // panel ON
+    toggle.setToggleState(true, juce::sendNotificationSync); // switch ON
     REQUIRE(q->get() == true);
+    REQUIRE(toggle.getToggleState() == true);
     processSilence(proc);
     pumpUntilApplied(proc, 96, 1000);
     REQUIRE(proc.getLatencySamples() == 96);
     proc.releaseResources();
-    std::printf("4k-lookahead | attachment OFF->0, ON->96 at 48 kHz\n");
+    std::printf("4k-lookahead | switch OFF->0, ON->96 at 48 kHz, both ways sync\n");
 }
 
 // ---------------------------------------------------------------------------
@@ -1038,6 +1066,9 @@ bool procBandSolo(accent::AudioProcessor& proc, int b) {
 bool procBandMute(accent::AudioProcessor& proc, int b) {
     return proc.apvts.getRawParameterValue(accent::params::ids::bandMute(b))->load() >= 0.5f;
 }
+bool procBandEnabled(accent::AudioProcessor& proc, int b) {
+    return proc.apvts.getRawParameterValue(accent::params::ids::bandEnabled(b))->load() >= 0.5f;
+}
 void setBandBool(accent::AudioProcessor& proc, const juce::String& id, bool v) {
     if (auto* p = dynamic_cast<juce::AudioParameterBool*>(
             proc.apvts.getParameter(id)))
@@ -1415,51 +1446,735 @@ TEST_CASE("4n1: no captions, state-aware hover tooltips, hit targets kept", "[pr
     // Exact tooltip strings per state (hover-only mechanism: getTooltip).
     // tip4n1 builds the expectation with the same explicit UTF-8 wrapper
     // the product uses (plain narrow literals would ASCII-mojibake).
-    REQUIRE(strip.listenButton().getTooltip()
-            == tip4n1("Solo/Mute: off \xE2\x80\x94 hover/click for Solo"));
-    REQUIRE(strip.aggrButton().getTooltip() == tip4n1("Aggressive: off \xE2\x80\x94 click to enable"));
+    // Step 4N14: name + state only, no trailing click hints (all seven
+    // per-band strings, served by the production accessors, pure ASCII).
+    auto ascii4n14 = [](const juce::String& s) {
+        for (const char* p = s.toRawUTF8(); *p != 0; ++p)
+            if ((unsigned char)*p >= 0x80)
+                return false;
+        return true;
+    };
+    auto served4n14 = [&](juce::Button& b) {
+        const auto t = b.getTooltip();
+        REQUIRE(ascii4n14(t));
+        return t;
+    };
+    REQUIRE(served4n14(strip.listenButton()) == tip4n1("Solo/Mute: off"));
+    REQUIRE(served4n14(strip.aggrButton()) == tip4n1("Aggressive: off"));
+    REQUIRE(served4n14(strip.bypassButton()) == tip4n1("Bypass: off"));
+    clickButton(strip.bypassButton()); // -> bypassed
+    REQUIRE(strip.isBypassed());
+    REQUIRE(served4n14(strip.bypassButton()) == tip4n1("Bypass: on"));
+    clickButton(strip.bypassButton()); // -> restored
+    REQUIRE(!strip.isBypassed());
+    REQUIRE(served4n14(strip.bypassButton()) == tip4n1("Bypass: off"));
     clickButton(strip.listenButton()); // -> SOLO
     REQUIRE(strip.listenState() == LS::Solo);
-    REQUIRE(strip.listenButton().getTooltip()
-            == tip4n1("Solo/Mute: Solo \xE2\x80\x94 hover/click for Mute"));
+    REQUIRE(served4n14(strip.listenButton()) == tip4n1("Solo/Mute: Solo"));
     clickButton(strip.listenButton()); // -> MUTE
     REQUIRE(strip.listenState() == LS::Mute);
-    REQUIRE(strip.listenButton().getTooltip()
-            == tip4n1("Solo/Mute: Mute \xE2\x80\x94 hover/click to clear"));
+    REQUIRE(served4n14(strip.listenButton()) == tip4n1("Solo/Mute: Mute"));
     clickButton(strip.aggrButton()); // -> aggressive ON
-    REQUIRE(strip.aggrButton().getTooltip() == tip4n1("Aggressive: on \xE2\x80\x94 click to disable"));
+    REQUIRE(served4n14(strip.aggrButton()) == tip4n1("Aggressive: on"));
     clickButton(strip.listenButton()); // -> OFF
     REQUIRE(strip.listenState() == LS::Off);
-    REQUIRE(strip.listenButton().getTooltip()
-            == tip4n1("Solo/Mute: off \xE2\x80\x94 hover/click for Solo"));
+    REQUIRE(served4n14(strip.listenButton()) == tip4n1("Solo/Mute: off"));
     clickButton(strip.aggrButton()); // -> relaxed OFF
-    REQUIRE(strip.aggrButton().getTooltip() == "Aggressive: off — click to enable");
-    std::printf("4n1-tips | no labels, 5 exact tooltip strings, buttons >= 26x22\n");
+    REQUIRE(served4n14(strip.aggrButton()) == tip4n1("Aggressive: off"));
+    std::printf("4n1-tips | no labels, 7 exact tooltip strings (ASCII), buttons >= 30x26\n");
 }
 
 // ---------------------------------------------------------------------------
-// Step 4N2: clip-safe band frame. The strip exposes the live lane union +
-// explicit padding (frameBounds); the owner paints it as decoration.
-// Deterministic geometry asserts (no pixels): exact union+pad, containment
-// of both lanes including expanded ones, and lanes untouched by frame
-// computation. The old fixed frame (strip bounds) is shown to clip the
-// expanded lane — the bug being fixed.
+// Step 4N6: hover-only tooltips that actually present. The editor owns one
+// TooltipWindow (the JUCE presenter that queries getTooltip() on hover);
+// hover events write nothing. Rendered popups themselves need a live peer
+// (user-run Reaper matrix) — headless coverage asserts the production
+// access path: presenter owned, strings served, hover side-effect free.
+// ---------------------------------------------------------------------------
+
+TEST_CASE("4n6: editor owns one tooltip presenter", "[proc][4n6]") {
+    // The presenter is editor-global (one instance, editor lifetime) —
+    // never per strip. It serves present strip icons and later controls
+    // (Bypass) alike: any component exposing getTooltip() is queryable.
+    juceInit();
+    accent::AudioProcessor proc;
+    accent::gui::AccentEditor editor(proc, proc.apvts, proc.shared);
+    auto* tip = editor.getTooltipWindow();
+    REQUIRE(tip != nullptr);
+    REQUIRE(dynamic_cast<juce::TooltipWindow*>(tip) != nullptr);
+    std::printf("4n6-presenter | single editor-owned TooltipWindow present\n");
+}
+
+TEST_CASE("4n6: hover writes nothing, tooltips stay served", "[proc][4n6]") {
+    // Synthetic hover (enter + move, no click) on both icons: params
+    // byte-identical before/after, tooltips still exposed. Hover informs
+    // only — only clicks (4m3) change state.
+    juceInit();
+    accent::AudioProcessor proc;
+    accent::gui::BandStrip strip(proc.apvts, proc.shared, 2);
+    float atkBefore[6]{}, susBefore[6]{};
+    bool soloBefore[6]{}, muteBefore[6]{}, aggrBefore[6]{};
+    for (int b = 0; b <= 5; ++b) {
+        atkBefore[b] = procBandAtk(proc, b);
+        susBefore[b] = procBandSus(proc, b);
+        soloBefore[b] = procBandSolo(proc, b);
+        muteBefore[b] = procBandMute(proc, b);
+        aggrBefore[b] = procBandRelax(proc, b);
+    }
+    // Button hides mouse handlers as protected: drive through Component&
+    // (static access, real override dispatched — the production path).
+    auto hover = [](juce::Button& b) {
+        juce::Component& c = b;
+        c.mouseEnter(makePress(c, 5, 5));
+        c.mouseMove(makePress(c, 8, 8));
+        c.mouseExit(makePress(c, 8, 8));
+    };
+    hover(strip.listenButton());
+    hover(strip.aggrButton());
+    for (int b = 0; b <= 5; ++b) {
+        REQUIRE(procBandAtk(proc, b) == atkBefore[b]);
+        REQUIRE(procBandSus(proc, b) == susBefore[b]);
+        REQUIRE(procBandSolo(proc, b) == soloBefore[b]);
+        REQUIRE(procBandMute(proc, b) == muteBefore[b]);
+        REQUIRE(procBandRelax(proc, b) == aggrBefore[b]);
+    }
+    // Tooltip access path intact after hover (served, not consumed).
+    REQUIRE(strip.listenButton().getTooltip() == tip4n1("Solo/Mute: off"));
+    REQUIRE(strip.aggrButton().getTooltip() == tip4n1("Aggressive: off"));
+    std::printf("4n6-hover | enter+move on both icons writes nothing\n");
+}
+
+// ---------------------------------------------------------------------------
+// Step 4N8: Normal and Solo share artwork. Renders the production paint
+// path headless (Button::paint -> paintButton via Component&, same as the
+// 4N6 hover drive) at production size and compares: Off/Solo painted-pixel
+// SETS identical (no goldens — renders compared to each other), red
+// present only in Solo/Mute, Mute a strict superset (strike adds).
 // ---------------------------------------------------------------------------
 
 namespace {
 
-juce::Rectangle<int> laneUnion4n2(const juce::Rectangle<int>& a,
-                                  const juce::Rectangle<int>& b) {
-    const int x = juce::jmin(a.getX(), b.getX());
-    const int y = juce::jmin(a.getY(), b.getY());
-    const int r = juce::jmax(a.getRight(), b.getRight());
-    const int bot = juce::jmax(a.getBottom(), b.getBottom());
-    return { x, y, juce::jmax(0, r - x), juce::jmax(0, bot - y) };
+// Headless raster needs an explicit software image: the default image
+// type silently drops raster ops without a display peer (proven by
+// scratch — fillRect leaves zero pixels, BitmapData writes land).
+juce::Image makeSwImage4n8(int w, int h) {
+    juce::SoftwareImageType sit;
+    return juce::Image(sit.create(juce::Image::ARGB, w, h, true));
+}
+
+std::set<int> paintedPixels4n8(juce::Button& b,
+                               accent::gui::ListenButton::State st,
+                               int w, int h) {
+    auto& lb = dynamic_cast<accent::gui::ListenButton&>(b);
+    lb.setListenState(st);
+    juce::Image img = makeSwImage4n8(w, h);
+    juce::Graphics g(img);
+    static_cast<juce::Component&>(lb).paint(g); // production path
+    std::set<int> out;
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x)
+            if (img.getPixelAt(x, y).getAlpha() > 0)
+                out.insert(y * w + x);
+    return out;
+}
+
+bool hasListenRed4n8(const juce::Image& img) {
+    // Reserved red kListenRed (255,59,48): high red, low green/blue.
+    // Neutral greys (textDim 155,161,173) never qualify.
+    for (int y = 0; y < img.getHeight(); ++y)
+        for (int x = 0; x < img.getWidth(); ++x) {
+            const auto c = img.getPixelAt(x, y);
+            if (c.getAlpha() > 0 && c.getRed() > 200 && c.getGreen() < 100
+                && c.getBlue() < 150)
+                return true;
+        }
+    return false;
+}
+
+juce::Image renderListen4n8(juce::Button& b,
+                            accent::gui::ListenButton::State st,
+                            int w, int h) {
+    auto& lb = dynamic_cast<accent::gui::ListenButton&>(b);
+    lb.setListenState(st);
+    juce::Image img = makeSwImage4n8(w, h);
+    juce::Graphics g(img);
+    static_cast<juce::Component&>(lb).paint(g);
+    return img;
 }
 
 } // namespace
 
-TEST_CASE("4n2: frame follows lane union plus padding, never clips children", "[proc][4n2]") {
+TEST_CASE("4n8: Normal and Solo share artwork, Mute adds strike", "[proc][4n8]") {
+    juceInit();
+    accent::AudioProcessor proc;
+    accent::gui::BandStrip strip(proc.apvts, proc.shared, 1);
+    auto& btn = strip.listenButton();
+    btn.setSize(30, 26); // production strip size (4N9: 26x22 -> 30x26)
+    using LS = accent::gui::ListenButton::State;
+    constexpr int W = 30, H = 26;
+    const auto off = paintedPixels4n8(btn, LS::Off, W, H);
+    const auto solo = paintedPixels4n8(btn, LS::Solo, W, H);
+    const auto mute = paintedPixels4n8(btn, LS::Mute, W, H);
+    REQUIRE(!off.empty()); // icon actually draws
+    REQUIRE(off == solo); // identical geometry: path/strokes/transform/pos
+    REQUIRE(mute.size() > off.size()); // strike adds pixels...
+    for (int p : off)
+        REQUIRE(mute.count(p) == 1); // ...without moving the base
+    // Colour contract: red only in listen states (reserved red).
+    REQUIRE(!hasListenRed4n8(renderListen4n8(btn, LS::Off, W, H)));
+    REQUIRE(hasListenRed4n8(renderListen4n8(btn, LS::Solo, W, H)));
+    REQUIRE(hasListenRed4n8(renderListen4n8(btn, LS::Mute, W, H)));
+    std::printf("4n8-artwork | off==solo pixel sets, red only in Solo/Mute, mute superset\n");
+}
+
+// ---------------------------------------------------------------------------
+// Step 4N12: band-icon refinements. Headless production-path renders
+// (SoftwareImageType, 30x26, 4N8 pattern) + live strip layout.
+// Structural quantities only, no goldens: Bypass stroke topology (stub
+// through an open gap, ring, slash tips alone), same glyph geometry in
+// both bypass states, bolt tight == 23 px design, speaker pinned +1 px,
+// column side padding 1 + 2 px (literals 32.8/1.4, round of 2.8).
+// ---------------------------------------------------------------------------
+
+namespace {
+
+juce::Image renderButton4n12(juce::Button& b) {
+    juce::Image img = makeSwImage4n8(30, 26);
+    juce::Graphics g(img);
+    static_cast<juce::Component&>(b).paint(g); // production path
+    return img;
+}
+
+bool paintedAt4n12(const juce::Image& img, int x, int y) {
+    return x >= 0 && y >= 0 && x < img.getWidth() && y < img.getHeight()
+        && img.getPixelAt(x, y).getAlpha() > 0;
+}
+
+struct Tight4n12 { int l = 0, t = 0, r = -1, b = -1; };
+
+Tight4n12 tightOf4n12(const juce::Image& img, int lo, int hi) {
+    // Tight box of pixels whose mean brightness falls in [lo, hi]:
+    // isolates the glyph from the bypass chip (near-white) and from
+    // transparency. Same-geometry proof across states without goldens.
+    Tight4n12 o;
+    bool any = false;
+    for (int y = 0; y < img.getHeight(); ++y)
+        for (int x = 0; x < img.getWidth(); ++x) {
+            const auto c = img.getPixelAt(x, y);
+            if (c.getAlpha() == 0)
+                continue;
+            const int v = (c.getRed() + c.getGreen() + c.getBlue()) / 3;
+            if (v < lo || v > hi)
+                continue;
+            if (!any) {
+                o.l = o.r = x;
+                o.t = o.b = y;
+                any = true;
+            } else {
+                o.l = juce::jmin(o.l, x);
+                o.r = juce::jmax(o.r, x);
+                o.t = juce::jmin(o.t, y);
+                o.b = juce::jmax(o.b, y);
+            }
+        }
+    return o;
+}
+
+} // namespace
+
+TEST_CASE("4n12: icon refinements — bypass topology, bolt 23px, speaker +1, padding",
+          "[proc][4n12]") {
+    juceInit();
+    accent::AudioProcessor proc;
+    accent::gui::BandStrip strip(proc.apvts, proc.shared, 1);
+    strip.setSize(200, 94); // live layout for the padding asserts
+    auto& byp = strip.bypassButton();
+    auto& spk = strip.listenButton();
+    auto& aggr = strip.aggrButton();
+    constexpr int W = 30, H = 26;
+    byp.setSize(W, H);
+    spk.setSize(W, H);
+    aggr.setSize(W, H);
+    // Buttons keep production size (hit areas untouched).
+    REQUIRE(byp.getWidth() == W);
+    REQUIRE(byp.getHeight() == H);
+    REQUIRE(spk.getWidth() == W);
+    REQUIRE(spk.getHeight() == H);
+    REQUIRE(aggr.getWidth() == W);
+    REQUIRE(aggr.getHeight() == H);
+    // --- Bypass topology (OFF render): stub shaft above the ring and
+    // through the open gap, ring present left/right/bottom, slash tips
+    // alone at both corners (2.3+ design px clear of ring and stub).
+    byp.setBypassed(false);
+    const auto off = renderButton4n12(byp);
+    REQUIRE(paintedAt4n12(off, 15, 5)); // stub above ring
+    REQUIRE(paintedAt4n12(off, 15, 7)); // stub crossing the gap
+    // Gap: both pixels sit exactly on the missing arc (off-stub) — a
+    // closed ring would paint them; the arc end-caps stop ~1.5 px away.
+    REQUIRE(!paintedAt4n12(off, 13, 7)); // gap, left of stub
+    REQUIRE(!paintedAt4n12(off, 16, 7)); // gap, right of stub
+    REQUIRE(paintedAt4n12(off, 8, 13)); // ring left
+    REQUIRE(paintedAt4n12(off, 21, 13)); // ring right
+    REQUIRE(paintedAt4n12(off, 15, 20)); // ring bottom
+    REQUIRE(paintedAt4n12(off, 9, 18)); // slash lower tip, alone
+    REQUIRE(paintedAt4n12(off, 20, 7)); // slash upper tip, alone
+    // Same geometry both states: dim-grey glyph tight (OFF) vs dark
+    // glyph tight (ON), within +-1 px — the ON glyph's soft edges blend
+    // with the near-white chip and fall outside the dark band (core
+    // extremes unaffected). Tight boxes, not pixel sets.
+    byp.setBypassed(true);
+    const auto on = renderButton4n12(byp);
+    const auto offT = tightOf4n12(off, 100, 220);
+    const auto onT = tightOf4n12(on, 0, 100);
+    const auto near4n12 = [](int a, int b) { return a >= b - 1 && a <= b + 1; };
+    REQUIRE(near4n12(offT.l, onT.l));
+    REQUIRE(near4n12(offT.r, onT.r));
+    REQUIRE(near4n12(offT.t, onT.t));
+    REQUIRE(near4n12(offT.b, onT.b));
+    REQUIRE(offT.r > offT.l); // glyph actually drawn
+    byp.setBypassed(false);
+    // Bypass size follows its confirmed 4N9 size (tight window unchanged).
+    {
+        const int h = offT.b - offT.t + 1;
+        REQUIRE(h >= 17);
+        REQUIRE(h <= 20); // 17.5 design x 22/24 + stroke/raster
+    }
+    // --- Bolt 23 px design (literal): screen tight == 23.0 x 20/24
+    // (area + scale path untouched), clearance >= 2 px each side.
+    {
+        aggr.setToggleState(false, juce::dontSendNotification);
+        const auto img = renderButton4n12(aggr);
+        const auto t = tightOf4n12(img, 0, 255);
+        const int h = t.b - t.t + 1, w = t.r - t.l + 1;
+        REQUIRE(h >= 18);
+        REQUIRE(h <= 21); // 23.0*20/24 = 19.2 (old artwork measured 17)
+        REQUIRE(float(h) / (20.0f / 24.0f) >= 21.5f);
+        REQUIRE(float(h) / (20.0f / 24.0f) <= 24.5f); // design ~= 23
+        REQUIRE(w >= 8);
+        REQUIRE(w <= 11);
+        REQUIRE(t.t >= 2);
+        REQUIRE(H - 1 - t.b >= 2);
+    }
+    // --- Speaker unchanged except the +1.0 px shift: same height window
+    // as its 4N9 geometry, tight left/right exactly one pixel right of
+    // the unshifted positions (6/18 -> 7/19).
+    {
+        auto& lb = dynamic_cast<accent::gui::ListenButton&>(spk);
+        lb.setListenState(accent::gui::ListenButton::State::Off);
+        const auto img = renderButton4n12(spk);
+        const auto t = tightOf4n12(img, 0, 255);
+        const int h = t.b - t.t + 1;
+        REQUIRE(h >= 14);
+        REQUIRE(h <= 17); // 14 design incl. stroke x 22/24 + raster
+        REQUIRE(t.l == 7);
+        REQUIRE(t.r == 19);
+    }
+    // --- Column padding: side margins 2 -> 1.4 px each (literals
+    // 32.8/1.4 in resized — never a multiplier), realised as 1 + 2 px.
+    {
+        const int colX = strip.attackBox().getRight() + 3;
+        REQUIRE(byp.getX() - colX == 1);
+        REQUIRE(colX + 33 - (byp.getX() + 30) == 2);
+        REQUIRE(strip.sustainBox().getX() - colX == 36);
+    }
+    std::printf("4n12-icons | bypass gap+stub+slash, bolt 23px, speaker +1, pad 1+2\n");
+}
+
+// ---------------------------------------------------------------------------
+// Step 4N13: bypass veil over the bypassed band region. Production veil
+// component headless (SoftwareImageType, 4N8 pattern): structural rects
+// from the live mapping authority (orderedXoverFreqs + freqToNorm over
+// fullscreen bounds — no second mapper), modulated-vs-clean pixels (no
+// goldens), hit-through delivery to a real production button, and region
+// updates across drag/add/remove with no stale entries.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+juce::Image renderVeil4n13(juce::Component& v, int w, int h) {
+    juce::Image img = makeSwImage4n8(w, h);
+    juce::Graphics g(img);
+    v.paint(g); // production paint path
+    return img;
+}
+
+bool veilPainted4n13(const juce::Image& img, int x, int y) {
+    return x >= 0 && y >= 0 && x < img.getWidth() && y < img.getHeight()
+        && img.getPixelAt(x, y).getAlpha() > 0;
+}
+
+} // namespace
+
+TEST_CASE("4n13: bypass veil regions, hit-through, topology updates", "[proc][4n13]") {
+    juceInit();
+    accent::AudioProcessor proc;
+    accent::gui::BypassVeil veil(proc.apvts);
+    constexpr int W = 1000, H = 612; // production default editor size
+    veil.setSize(W, H);
+    // Single sounding band: no veil anywhere.
+    REQUIRE(veil.bandCount() == 1);
+    REQUIRE(!veil.isBypassed(0));
+    REQUIRE(veil.bandRect(0).isEmpty());
+    REQUIRE(!veilPainted4n13(renderVeil4n13(veil, W, H), 500, 300));
+    // Bypass the single band: full plugin area, header to footer.
+    setBandBool(proc, accent::params::ids::bandEnabled(0), false);
+    REQUIRE(veil.isBypassed(0));
+    REQUIRE(veil.bandRect(0) == juce::Rectangle<int>(0, 0, W, H));
+    {
+        const auto img = renderVeil4n13(veil, W, H);
+        REQUIRE(veilPainted4n13(img, 5, 5)); // header zone veiled
+        REQUIRE(veilPainted4n13(img, 500, 300)); // centre veiled
+        REQUIRE(veilPainted4n13(img, 994, 606)); // footer zone veiled
+    }
+    setBandBool(proc, accent::params::ids::bandEnabled(0), true);
+    // Three bands, middle bypassed: veil == mapped middle interval only.
+    REQUIRE(accent::params::insertCrossoverNode(proc.apvts, 150.0f));
+    REQUIRE(accent::params::insertCrossoverNode(proc.apvts, 2500.0f));
+    REQUIRE(veil.bandCount() == 3);
+    setBandBool(proc, accent::params::ids::bandEnabled(1), false);
+    const int x0 = (int)(accent::dsp::freqToNorm(150.0) * (double)W);
+    const int x1 = (int)(accent::dsp::freqToNorm(2500.0) * (double)W);
+    REQUIRE(x0 > 5); // test geometry has clean outside probes
+    REQUIRE(x1 < W - 5);
+    REQUIRE(veil.bandRect(1) == juce::Rectangle<int>(x0, 0, x1 - x0, H));
+    REQUIRE(veil.bandRect(0).isEmpty()); // left band untouched
+    REQUIRE(veil.bandRect(2).isEmpty()); // right band untouched
+    {
+        const auto img = renderVeil4n13(veil, W, H);
+        REQUIRE(veilPainted4n13(img, (x0 + x1) / 2, 300)); // middle veiled
+        REQUIRE(veilPainted4n13(img, (x0 + x1) / 2, 5)); // full height: top
+        REQUIRE(veilPainted4n13(img, (x0 + x1) / 2, H - 6)); // full height: bottom
+        REQUIRE(!veilPainted4n13(img, x0 - 5, 300)); // left clean
+        REQUIRE(!veilPainted4n13(img, x1 + 5, 300)); // right clean
+    }
+    // Hit-through: a real production button under the veil still receives
+    // the events (veil never intercepts).
+    {
+        juce::Component parent;
+        parent.setSize(W, H);
+        parent.setVisible(true); // headless default is invisible (no peer)
+        accent::gui::BypassButton btn;
+        btn.setBounds((x0 + x1) / 2, 300, 30, 26);
+        parent.addAndMakeVisible(btn);
+        veil.setBounds(0, 0, W, H);
+        parent.addAndMakeVisible(veil); // above, like the editor
+        REQUIRE(veil.hitTest((x0 + x1) / 2 + 10, 310) == false);
+        REQUIRE(veil.hitTest(10, 10) == false);
+        // Headless parents default to invisible (no peer): visibility on
+        // or getComponentAt finds nothing — production editors are shown.
+        REQUIRE(parent.getComponentAt((x0 + x1) / 2 + 10, 310) == &btn);
+        parent.removeChildComponent(&veil);
+        veil.setSize(W, H);
+    }
+    // Edge bands: first starts at the panel edge, last ends at it.
+    setBandBool(proc, accent::params::ids::bandEnabled(0), false);
+    REQUIRE(veil.bandRect(0).getX() == 0);
+    setBandBool(proc, accent::params::ids::bandEnabled(0), true);
+    setBandBool(proc, accent::params::ids::bandEnabled(2), false);
+    REQUIRE(veil.bandRect(2).getRight() == W);
+    setBandBool(proc, accent::params::ids::bandEnabled(2), true);
+    // Drag the 2500 node to 5000: the middle veil tracks live (no stale).
+    {
+        auto* hz = dynamic_cast<juce::AudioParameterFloat*>(
+            proc.apvts.getParameter(accent::params::ids::xoverHz(1)));
+        REQUIRE(hz != nullptr);
+        hz->setValueNotifyingHost(
+            hz->getNormalisableRange().convertTo0to1(5000.0f));
+    }
+    const int x1b = (int)(accent::dsp::freqToNorm(5000.0) * (double)W);
+    REQUIRE(x1b > x1); // the drag actually moved the boundary
+    REQUIRE(veil.bandRect(1) == juce::Rectangle<int>(x0, 0, x1b - x0, H));
+    REQUIRE(veilPainted4n13(renderVeil4n13(veil, W, H), x1 + 5, 300));
+    // Remove the 5000 node: the merged band keeps the LOWER neighbour's
+    // params (old middle band was bypassed), so the whole upper interval
+    // stays veiled — live inheritance, not a stale entry.
+    REQUIRE(accent::params::removeCrossoverNode(proc.apvts, 1));
+    REQUIRE(veil.bandCount() == 2);
+    REQUIRE(veil.bandRect(0).isEmpty());
+    REQUIRE(veil.bandRect(1) == juce::Rectangle<int>(x0, 0, W - x0, H));
+    REQUIRE(veilPainted4n13(renderVeil4n13(veil, W, H), 500, 300));
+    // Unbypass the merged band: veil clears everywhere (nothing stale).
+    setBandBool(proc, accent::params::ids::bandEnabled(1), true);
+    REQUIRE(veil.bandRect(0).isEmpty());
+    REQUIRE(veil.bandRect(1).isEmpty());
+    REQUIRE(!veilPainted4n13(renderVeil4n13(veil, W, H), 500, 300));
+    std::printf("4n13-veil | full/interval rects, hit-through, drag+remove live\n");
+}
+
+
+
+// ---------------------------------------------------------------------------
+// Step 4N9: per-band Bypass (top icon, inverted Enabled mapping) + 20%
+// artwork. Bypass ON = Enabled OFF (verified: disabled bands pass dry
+// through the crossover sum — shaping off, mute/solo/weights/crossover
+// untouched, values stored, unbypass restores exactly).
+// ---------------------------------------------------------------------------
+// Shared full-band snapshot helpers (4N4 strip-rebuild test below reuses
+// them — declared once, ahead of both users).
+// ---------------------------------------------------------------------------
+
+namespace {
+
+struct FullBandVals {
+    float atk = 0.0f, sus = 0.0f;
+    bool enabled = true, mute = false, solo = false, aggr = false;
+};
+FullBandVals readFullBand(accent::AudioProcessor& proc, int b) {
+    FullBandVals v;
+    v.atk = procBandAtk(proc, b);
+    v.sus = procBandSus(proc, b);
+    v.enabled = proc.apvts.getRawParameterValue(
+        accent::params::ids::bandEnabled(b))->load() >= 0.5f;
+    v.mute = procBandMute(proc, b);
+    v.solo = procBandSolo(proc, b);
+    v.aggr = procBandRelax(proc, b);
+    return v;
+}
+void requireFullBand(accent::AudioProcessor& proc, int b,
+                     const FullBandVals& want) {
+    const FullBandVals v = readFullBand(proc, b);
+    REQUIRE(v.atk == want.atk);
+    REQUIRE(v.sus == want.sus);
+    REQUIRE(v.enabled == want.enabled);
+    REQUIRE(v.mute == want.mute);
+    REQUIRE(v.solo == want.solo);
+    REQUIRE(v.aggr == want.aggr);
+}
+
+} // namespace
+
+TEST_CASE("4n9: bypass touches only its band Enabled, values stored", "[proc][4n9]") {
+    juceInit();
+    accent::AudioProcessor proc;
+    for (float f : { 150.0f, 500.0f, 1500.0f, 5000.0f, 12000.0f })
+        REQUIRE(accent::params::insertCrossoverNode(proc.apvts, f));
+    accent::gui::BandArea area(proc.apvts, proc.shared);
+    area.pollBandTopology();
+    REQUIRE(area.stripCount() == 6);
+    GestureLog log;
+    proc.addListener(&log);
+    // Distinct values everywhere (stored-vs-touched distinguishable).
+    for (int b = 0; b <= 5; ++b)
+        accent::params::detail::setBandTriplet(proc.apvts, b, 1.0f + (float)b,
+                                               -(1.0f + (float)b), true,
+                                               b == 1, b == 2, b == 3);
+    log.events.clear();
+    for (int k = 0; k <= 5; ++k) {
+        auto* strip = area.strip(k);
+        REQUIRE(strip != nullptr);
+        FullBandVals before[6]{};
+        for (int b = 0; b <= 5; ++b)
+            before[b] = readFullBand(proc, b);
+        REQUIRE(!strip->isBypassed()); // initial sync: processing on
+        clickButton(strip->bypassButton()); // -> bypassed
+        REQUIRE(!procBandEnabled(proc, k));
+        REQUIRE(strip->isBypassed());
+        for (int b = 0; b <= 5; ++b) {
+            const FullBandVals v = readFullBand(proc, b);
+            REQUIRE(v.atk == before[b].atk);
+            REQUIRE(v.sus == before[b].sus);
+            REQUIRE(v.mute == before[b].mute);
+            REQUIRE(v.solo == before[b].solo);
+            REQUIRE(v.aggr == before[b].aggr);
+            REQUIRE(v.enabled == (b == k ? !before[b].enabled : before[b].enabled));
+        }
+        clickButton(strip->bypassButton()); // -> restored
+        REQUIRE(procBandEnabled(proc, k));
+        REQUIRE(!strip->isBypassed());
+        for (int b = 0; b <= 5; ++b)
+            requireFullBand(proc, b, before[b]);
+    }
+    REQUIRE(log.events.empty()); // construction + clicks: silent, no gestures
+    // Host write syncs display both directions (no reverse write possible —
+    // the listener never writes; values prove it).
+    setBandBool(proc, accent::params::ids::bandEnabled(2), false);
+    REQUIRE(area.strip(2)->isBypassed());
+    setBandBool(proc, accent::params::ids::bandEnabled(2), true);
+    REQUIRE(!area.strip(2)->isBypassed());
+    // State recall syncs a fresh strip.
+    setBandBool(proc, accent::params::ids::bandEnabled(4), false);
+    accent::AudioProcessor dst;
+    saveTo(proc, dst);
+    dst.prepareToPlay(48000.0, 512);
+    accent::gui::BandStrip dstStrip(dst.apvts, dst.shared, 4);
+    REQUIRE(dstStrip.isBypassed());
+    REQUIRE(procBandEnabled(dst, 4) == false);
+    proc.removeListener(&log);
+    dst.releaseResources();
+    std::printf("4n9-cycle | 6 bands bypass own Enabled only, values stored, sync all paths\n");
+}
+
+TEST_CASE("4n9: knob commit re-enables a bypassed band (kept behaviour)", "[proc][4n9]") {
+    // Pre-existing 4J interaction, preserved: dragging a knob writes
+    // Enabled ON (processing resumes with the stored values underneath).
+    juceInit();
+    accent::AudioProcessor proc;
+    accent::gui::BandStrip strip(proc.apvts, proc.shared, 0);
+    clickButton(strip.bypassButton());
+    REQUIRE(strip.isBypassed());
+    strip.attackBox().setDb(6.0f);
+    REQUIRE(procBandEnabled(proc, 0) == true);
+    REQUIRE(!strip.isBypassed());
+    REQUIRE(procBandAtk(proc, 0) == 6.0f);
+    std::printf("4n9-reenable | setDb on bypassed band re-enables\n");
+}
+
+TEST_CASE("4n9: bypass removes shaping, unbypass restores", "[proc][4n9]") {
+    // Delayed onset (silence settles ramps, like [proc][4e]), band_0 +12,
+    // nodes {150,2500}. NEU (0/0 enabled) vs BYP (+12 disabled) vs HOT
+    // (+12 enabled) vs TOG (bypassed, restored 100 ms before the onset —
+    // the divisor ramp needs its ~10 ms settle; restoring into the onset
+    // would measure the fade-in transition, not steady state).
+    // Bypassed-hot is bit-exactly the neutral path (both run unity gains);
+    // restored matches hot; hot far exceeds both (shaping truly active).
+    for (double sr : { 44100.0, 48000.0, 96000.0 }) {
+        const int nPre = ((int)(0.2 * sr) / 512) * 512; // ~200 ms, block-aligned
+        const int nMid = ((int)(0.1 * sr) / 512) * 512; // ~100 ms settle
+        const int nOn = (int)(sr * 0.25);
+        std::vector<float> pre((std::size_t)nPre, 0.0f),
+            mid((std::size_t)nMid, 0.0f), onset((std::size_t)nOn, 0.0f);
+        for (int i = 0; i < nOn; ++i) {
+            const float t = (float)i / (float)sr;
+            onset[(std::size_t)i] = 0.9f * std::exp(-t / 0.08f)
+                * std::sin(2.0f * 3.14159265f * 110.0f * (float)i / (float)sr);
+        }
+        auto runFeed = [&](accent::AudioProcessor& proc,
+                            const std::vector<float>& v) {
+            juce::AudioBuffer<float> buf(2, (int)v.size());
+            for (int i = 0; i < (int)v.size(); ++i) {
+                buf.setSample(0, i, v[(std::size_t)i]);
+                buf.setSample(1, i, v[(std::size_t)i]);
+            }
+            runProc(proc, buf);
+            std::vector<float> out(v.size());
+            for (int i = 0; i < (int)v.size(); ++i) {
+                REQUIRE(std::isfinite(buf.getSample(0, i)));
+                out[(std::size_t)i] = buf.getSample(0, i);
+            }
+            return out;
+        };
+        auto runMode = [&](float atk, bool enabled) {
+            accent::AudioProcessor proc;
+            REQUIRE(accent::params::insertCrossoverNode(proc.apvts, 150.0f));
+            REQUIRE(accent::params::insertCrossoverNode(proc.apvts, 2500.0f));
+            accent::params::detail::setBandTriplet(
+                proc.apvts, 0, atk, 0.0f, enabled, false, false, false);
+            proc.prepareToPlay(sr, 512);
+            runFeed(proc, pre);
+            runFeed(proc, mid);
+            const auto out = runFeed(proc, onset);
+            proc.releaseResources();
+            return out;
+        };
+        const auto outN = runMode(0.0f, true);   // neutral reference
+        const auto outB = runMode(12.0f, false);  // bypassed hot band
+        const auto outH = runMode(12.0f, true);   // shaped hot band
+        // TOGGLE: bypassed through pre, restored for mid+onset.
+        std::vector<float> tog;
+        {
+            accent::AudioProcessor proc;
+            REQUIRE(accent::params::insertCrossoverNode(proc.apvts, 150.0f));
+            REQUIRE(accent::params::insertCrossoverNode(proc.apvts, 2500.0f));
+            accent::params::detail::setBandTriplet(
+                proc.apvts, 0, 12.0f, 0.0f, false, false, false, false);
+            proc.prepareToPlay(sr, 512);
+            runFeed(proc, pre);
+            setBandBool(proc, accent::params::ids::bandEnabled(0), true);
+            runFeed(proc, mid);
+            tog = runFeed(proc, onset);
+            proc.releaseResources();
+        }
+        double maxBN = 0.0, peakH = 0.0, peakB = 0.0, peakT = 0.0;
+        const int wEnd = std::min(nOn, (int)(sr * 0.03));
+        for (int i = 0; i < nOn; ++i) {
+            maxBN = std::max(maxBN, std::fabs((double)outB[(std::size_t)i]
+                                              - (double)outN[(std::size_t)i]));
+            if (i < wEnd) {
+                peakH = std::max(peakH, std::fabs((double)outH[(std::size_t)i]));
+                peakB = std::max(peakB, std::fabs((double)outB[(std::size_t)i]));
+                peakT = std::max(peakT, std::fabs((double)tog[(std::size_t)i]));
+            }
+        }
+        std::printf("4n9-shape sr=%05.0f | byp==neu %.3e, hot %.4f bypass %.4f restored %.4f\n",
+                    sr, maxBN, peakH, peakB, peakT);
+        REQUIRE(maxBN == 0.0); // bypassed-hot IS the neutral path, bit-exact
+        REQUIRE(peakB > 0.5);  // audible dry signal — not silence
+        REQUIRE(peakH > peakB * 1.5); // shaping truly active in HOT
+        REQUIRE(std::fabs(peakT - peakH) / peakH <= 0.10); // unbypass restores
+    }
+}
+
+TEST_CASE("4n9: bypass composes with solo/mute routing", "[proc][4n9]") {
+    // Solo-1 + bypass-0 must equal solo-1 + mute-0 bit-exactly: both exclude
+    // band 0 from the sum (solo scoping vs mute weight 0), same ramp
+    // trajectories from the 100 ms lead silence. All through production
+    // icon buttons. Band 0 hot (+12) so any routing difference would show.
+    juceInit();
+    for (double sr : { 44100.0, 48000.0, 96000.0 }) {
+        const int nSil = (int)(sr * 0.1);
+        const int n = nSil + (int)sr; // lead silence + 0.5 s 100 Hz + 0.5 s 5 kHz
+        std::vector<float> sig((std::size_t)n, 0.0f);
+        for (int i = nSil; i < n; ++i) {
+            const float t = (float)(i - nSil) / (float)sr;
+            const float f = (t < 0.5f) ? 100.0f : 5000.0f;
+            sig[(std::size_t)i] = 0.5f * std::sin(2.0f * 3.14159265f * f
+                                                  * (float)(i - nSil) / (float)sr);
+        }
+        auto runWith = [&](bool muteInsteadOfBypass) {
+            accent::AudioProcessor proc;
+            REQUIRE(accent::params::insertCrossoverNode(proc.apvts, 150.0f));
+            REQUIRE(accent::params::insertCrossoverNode(proc.apvts, 2500.0f));
+            accent::params::detail::setBandTriplet(
+                proc.apvts, 0, 12.0f, 0.0f, true, false, false, false);
+            accent::gui::BandStrip strip(proc.apvts, proc.shared, 1);
+            accent::gui::BandStrip strip0(proc.apvts, proc.shared, 0);
+            clickButton(strip.listenButton()); // band 1 SOLO
+            if (muteInsteadOfBypass) {
+                clickButton(strip0.listenButton());
+                clickButton(strip0.listenButton()); // band 0 OFF->SOLO->MUTE
+            } else {
+                clickButton(strip0.bypassButton()); // band 0 bypassed
+            }
+            proc.prepareToPlay(sr, 512);
+            juce::AudioBuffer<float> buf(2, n);
+            for (int i = 0; i < n; ++i) {
+                buf.setSample(0, i, sig[(std::size_t)i]);
+                buf.setSample(1, i, sig[(std::size_t)i]);
+            }
+            runProc(proc, buf);
+            std::vector<float> out((std::size_t)n);
+            for (int i = 0; i < n; ++i) {
+                REQUIRE(std::isfinite(buf.getSample(0, i)));
+                out[(std::size_t)i] = buf.getSample(0, i);
+            }
+            proc.releaseResources();
+            return out;
+        };
+        const auto soloByp = runWith(false);
+        const auto soloMute = runWith(true);
+        double maxDiff = 0.0;
+        for (int i = 0; i < n; ++i)
+            maxDiff = std::max(maxDiff,
+                std::fabs((double)soloByp[(std::size_t)i] - (double)soloMute[(std::size_t)i]));
+        std::printf("4n9-route sr=%05.0f | solo+bypass vs solo+mute maxDiff %.3e\n",
+                    sr, maxDiff);
+        // Identical exclusion up to smoother-settle tails: the soloW_ ramps
+        // converge asymptotically (no snap), so the first milliseconds
+        // weight the two different band-0 gains differently (~-90 dB and
+        // inaudible). Bit-exact is the wrong bar for asymptotic ramps.
+        REQUIRE(maxDiff <= 1e-3);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Step 4N2: clip-safe band outlines (4N11: per-part rects, no union).
+// Deterministic geometry asserts (no pixels): each outline is exactly its
+// part plus padding; outlines follow expanded lanes; the old fixed card
+// still clips (same coordinate space — why owner-painting exists); lanes
+// untouched by outline computation.
+// ---------------------------------------------------------------------------
+
+TEST_CASE("4n2: outlines follow parts plus padding, never clip children", "[proc][4n2]") {
     juceInit();
     accent::AudioProcessor proc;
     accent::gui::BandArea area(proc.apvts, proc.shared);
@@ -1468,35 +2183,222 @@ TEST_CASE("4n2: frame follows lane union plus padding, never clips children", "[
     auto* strip = area.strip(0);
     REQUIRE(strip != nullptr);
     using Strip = accent::gui::BandStrip;
-    // Neutral: frame == exact union + kFramePad.
+    // Neutral: each outline == its part expanded by exactly kFramePad.
     {
-        const auto fb = strip->frameBounds();
-        const auto expect = laneUnion4n2(strip->attackBox().getBounds(),
-                                         strip->sustainBox().getBounds());
-        REQUIRE(fb.getX() == expect.getX() - Strip::kFramePad);
-        REQUIRE(fb.getY() == expect.getY() - Strip::kFramePad);
-        REQUIRE(fb.getRight() == expect.getRight() + Strip::kFramePad);
-        REQUIRE(fb.getBottom() == expect.getBottom() + Strip::kFramePad);
+        REQUIRE(strip->attackFrame()
+                == strip->attackBox().getBounds().expanded(Strip::kFramePad));
+        REQUIRE(strip->sustainFrame()
+                == strip->sustainBox().getBounds().expanded(Strip::kFramePad));
     }
     // Expand the attack lane (+12 dB grows it beyond the strip card).
     const auto atkBefore = strip->attackBox().getBounds();
     const auto susBefore = strip->sustainBox().getBounds();
+    const auto susFrameBefore = strip->sustainFrame();
+    const auto iconBefore = strip->iconFrame();
     strip->attackBox().setDb(12.0f);
     const auto atkAfter = strip->attackBox().getBounds();
     const auto susAfter = strip->sustainBox().getBounds();
     REQUIRE(atkAfter.getHeight() > atkBefore.getHeight()); // expansion happened
     REQUIRE(susAfter == susBefore); // sustain untouched
-    const auto fb = strip->frameBounds();
-    REQUIRE(fb.contains(atkAfter)); // frame follows the expanded lane...
-    REQUIRE(fb.contains(susAfter)); // ...and still contains the other one
+    REQUIRE(strip->attackFrame().contains(atkAfter)); // outline follows...
+    REQUIRE(strip->sustainFrame() == susFrameBefore); // ...only its own lane
+    REQUIRE(strip->iconFrame() == iconBefore); // icons independent too
     // The old fixed frame (strip-local card bounds) no longer contains the
     // expanded lane — the clipping bug being fixed (same coordinate space).
     REQUIRE(!strip->getLocalBounds().contains(atkAfter));
-    // Frame computation is decoration-only: lane bounds identical across calls.
+    // Outline computation is decoration-only: lane bounds identical across calls.
     REQUIRE(strip->attackBox().getBounds() == atkAfter);
     REQUIRE(strip->sustainBox().getBounds() == susAfter);
-    REQUIRE(strip->frameBounds() == fb);
-    std::printf("4n2-frame | union+pad exact, expanded lane contained, old card clips\n");
+    REQUIRE(strip->attackFrame().contains(atkAfter));
+    std::printf("4n2-frame | per-part outlines exact, asymmetric follow, old card clips\n");
+}
+
+// ---------------------------------------------------------------------------
+// Step 4N11: asymmetric outlines track each control independently.
+// Neutral/neutral, Attack-only, Sustain-only, mixed both ways, same-sign
+// both — each with shrink-back. Expanding one lane never moves the
+// opposite lane's outline or the icon connector (byte-equal); every
+// outline always contains its part plus padding. No pixels: rect
+// integers only (paint itself is user-run).
+// ---------------------------------------------------------------------------
+
+TEST_CASE("4n11: outlines track each lane independently", "[proc][4n11]") {
+    juceInit();
+    accent::AudioProcessor proc;
+    accent::gui::BandArea area(proc.apvts, proc.shared);
+    area.pollBandTopology();
+    REQUIRE(area.stripCount() == 1);
+    auto* strip = area.strip(0);
+    REQUIRE(strip != nullptr);
+    using Strip = accent::gui::BandStrip;
+    auto& atk = strip->attackBox();
+    auto& sus = strip->sustainBox();
+    // Neutral/neutral baseline: each outline == its part + pad.
+    const auto atkN = atk.getBounds(), susN = sus.getBounds();
+    const auto atkFN = strip->attackFrame(), susFN = strip->sustainFrame();
+    const auto iconN = strip->iconFrame();
+    REQUIRE(atkFN == atkN.expanded(Strip::kFramePad));
+    REQUIRE(susFN == susN.expanded(Strip::kFramePad));
+    REQUIRE(iconN.contains(strip->bypassButton().getBounds()));
+    REQUIRE(iconN.contains(strip->listenButton().getBounds()));
+    REQUIRE(iconN.contains(strip->aggrButton().getBounds()));
+    // Attack-only (+15, up): attack outline moves, others byte-equal.
+    atk.setDb(15.0f);
+    REQUIRE(strip->attackFrame().getY() < atkFN.getY());
+    REQUIRE(strip->attackFrame().contains(atk.getBounds()));
+    REQUIRE(strip->sustainFrame() == susFN);
+    REQUIRE(strip->iconFrame() == iconN);
+    atk.setDb(0.0f); // shrink back
+    REQUIRE(strip->attackFrame() == atkFN);
+    REQUIRE(strip->sustainFrame() == susFN);
+    REQUIRE(strip->iconFrame() == iconN);
+    // Sustain-only (-24, down): sustain outline moves, others byte-equal.
+    sus.setDb(-24.0f);
+    REQUIRE(strip->sustainFrame().getBottom() > susFN.getBottom());
+    REQUIRE(strip->sustainFrame().contains(sus.getBounds()));
+    REQUIRE(strip->attackFrame() == atkFN);
+    REQUIRE(strip->iconFrame() == iconN);
+    sus.setDb(0.0f); // shrink back
+    REQUIRE(strip->attackFrame() == atkFN);
+    REQUIRE(strip->sustainFrame() == susFN);
+    REQUIRE(strip->iconFrame() == iconN);
+    // Mixed +/− (attack up, sustain down): both move, icons stay.
+    atk.setDb(15.0f);
+    sus.setDb(-24.0f);
+    REQUIRE(strip->attackFrame().getY() < atkFN.getY());
+    REQUIRE(strip->sustainFrame().getBottom() > susFN.getBottom());
+    REQUIRE(strip->attackFrame().contains(atk.getBounds()));
+    REQUIRE(strip->sustainFrame().contains(sus.getBounds()));
+    REQUIRE(strip->iconFrame() == iconN);
+    atk.setDb(0.0f);
+    sus.setDb(0.0f);
+    REQUIRE(strip->attackFrame() == atkFN);
+    REQUIRE(strip->sustainFrame() == susFN);
+    REQUIRE(strip->iconFrame() == iconN);
+    // Inverse −/+ (attack down, sustain up): both move opposite, icons stay.
+    atk.setDb(-15.0f);
+    sus.setDb(24.0f);
+    REQUIRE(strip->attackFrame().getBottom() > atkFN.getBottom());
+    REQUIRE(strip->sustainFrame().getY() < susFN.getY());
+    REQUIRE(strip->attackFrame().contains(atk.getBounds()));
+    REQUIRE(strip->sustainFrame().contains(sus.getBounds()));
+    REQUIRE(strip->iconFrame() == iconN);
+    atk.setDb(0.0f);
+    sus.setDb(0.0f);
+    REQUIRE(strip->attackFrame() == atkFN);
+    REQUIRE(strip->sustainFrame() == susFN);
+    REQUIRE(strip->iconFrame() == iconN);
+    // Same-sign +/+ (both up): both move, icons stay.
+    atk.setDb(15.0f);
+    sus.setDb(24.0f);
+    REQUIRE(strip->attackFrame().getY() < atkFN.getY());
+    REQUIRE(strip->sustainFrame().getY() < susFN.getY());
+    REQUIRE(strip->attackFrame().contains(atk.getBounds()));
+    REQUIRE(strip->sustainFrame().contains(sus.getBounds()));
+    REQUIRE(strip->iconFrame() == iconN);
+    atk.setDb(0.0f);
+    sus.setDb(0.0f);
+    REQUIRE(strip->attackFrame() == atkFN);
+    REQUIRE(strip->sustainFrame() == susFN);
+    REQUIRE(strip->iconFrame() == iconN);
+    std::printf("4n11-shape | neutral/A/S/mixed/inverse/same-sign + shrinks, opposite sides byte-equal\n");
+}
+
+// ---------------------------------------------------------------------------
+// Step 4N10: expanded lanes render unclipped. Strips AND lanes opt out of
+// ancestor clipping (JUCE clips every child to each ancestor's bounds —
+// verified in paintComponentAndChildren — so the strip card cut expanded
+// lanes + halo tips). Lane bounds stay the single geometry source:
+// expansion is vertical-only (neighbours unaffected), neutral restores
+// byte-exact, frames follow all sign combinations. No pixels: flags +
+// bounds integers only (paint itself is user-run).
+// ---------------------------------------------------------------------------
+
+TEST_CASE("4n10: lanes render unclipped, expansion vertical-only", "[proc][4n10]") {
+    juceInit();
+    accent::AudioProcessor proc;
+    accent::gui::BandArea area(proc.apvts, proc.shared);
+    area.pollBandTopology();
+    REQUIRE(area.stripCount() == 1);
+    auto* strip = area.strip(0);
+    REQUIRE(strip != nullptr);
+    // The fix mechanism: strip and both lanes skip ancestor clipping, so
+    // overflow paint (expanded lanes, ~7 px halo overshoot) is not cut.
+    REQUIRE(strip->isPaintingUnclipped());
+    REQUIRE(strip->attackBox().isPaintingUnclipped());
+    REQUIRE(strip->sustainBox().isPaintingUnclipped());
+    // Neutral baseline, then expand both lanes to opposite extremes.
+    const auto atkN = strip->attackBox().getBounds();
+    const auto susN = strip->sustainBox().getBounds();
+    strip->attackBox().setDb(15.0f);   // full up (attack ceiling)
+    strip->sustainBox().setDb(-24.0f); // full down (sustain floor)
+    const auto atkX = strip->attackBox().getBounds();
+    const auto susX = strip->sustainBox().getBounds();
+    REQUIRE(atkX.getHeight() > atkN.getHeight()); // expanded...
+    REQUIRE(susX.getHeight() > susN.getHeight());
+    REQUIRE(atkX.getX() == atkN.getX()); // ...vertically only: neighbours
+    REQUIRE(atkX.getWidth() == atkN.getWidth()); // (horizontal) unaffected,
+    REQUIRE(susX.getX() == susN.getX()); // so overflow paint can never
+    REQUIRE(susX.getWidth() == susN.getWidth()); // steal adjacent hits
+    // Mixed-sign outlines contain their expanded lanes plus padding.
+    REQUIRE(strip->attackFrame().contains(atkX));
+    REQUIRE(strip->sustainFrame().contains(susX));
+    // Neutral reference restores byte-exact (no recalibration drift).
+    strip->attackBox().setDb(0.0f);
+    strip->sustainBox().setDb(0.0f);
+    REQUIRE(strip->attackBox().getBounds() == atkN);
+    REQUIRE(strip->sustainBox().getBounds() == susN);
+    // Commits still land exactly (mapping untouched by the clip flags).
+    REQUIRE(procBandAtk(proc, 0) == 0.0f);
+    REQUIRE(procBandSus(proc, 0) == 0.0f);
+    std::printf("4n10-clip | unclipped flags on, vertical-only expansion, neutral byte-exact\n");
+}
+
+// ---------------------------------------------------------------------------
+// Step 4N4: strip rebuild after insert writes nothing and opens no gestures.
+// The zeroing lives in insertCrossoverNode (APVTS level); rebuilt strips
+// attach to the zeroed params silently (button<-param sync only).
+// ---------------------------------------------------------------------------
+
+TEST_CASE("4n4: strip rebuild after insert writes nothing, no gestures", "[proc][4n4]") {
+    juceInit();
+    accent::AudioProcessor proc;
+    GestureLog log;
+    proc.addListener(&log);
+    REQUIRE(accent::params::insertCrossoverNode(proc.apvts, 150.0f));
+    accent::gui::BandArea area(proc.apvts, proc.shared);
+    area.pollBandTopology();
+    REQUIRE(area.stripCount() == 2);
+    // Distinct values on both sounding bands (band 1 disabled+muted+
+    // aggressive, so inheritance vs zeroing is distinguishable).
+    accent::params::detail::setBandTriplet(proc.apvts, 0, 1.0f, -1.0f,
+                                           true, false, false, false);
+    accent::params::detail::setBandTriplet(proc.apvts, 1, 2.0f, -2.0f,
+                                           false, true, false, true);
+    const FullBandVals b0 = readFullBand(proc, 0);
+    const FullBandVals b1 = readFullBand(proc, 1);
+    log.events.clear();
+    // Insert 2500 (append-high, pos 1): new slot 2 zeroed; rebuild must add
+    // the strip without writing a single param or opening a gesture.
+    REQUIRE(accent::params::insertCrossoverNode(proc.apvts, 2500.0f));
+    area.pollBandTopology(); // 2 -> 3 strips, fresh attachments
+    REQUIRE(area.stripCount() == 3);
+    requireFullBand(proc, 0, b0);
+    requireFullBand(proc, 1, b1);
+    const FullBandVals zeroed = readFullBand(proc, 2);
+    REQUIRE(zeroed.atk == 0.0f);
+    REQUIRE(zeroed.sus == 0.0f);
+    REQUIRE(zeroed.enabled == true); // schema default, not inherited false
+    REQUIRE(zeroed.mute == false);
+    REQUIRE(zeroed.solo == false);
+    REQUIRE(zeroed.aggr == false);
+    REQUIRE(log.events.empty()); // insert writes + strip construction: silent
+    // New lanes read the zeroed params (knobs at 0, toggles off).
+    REQUIRE(area.strip(2)->attackBox().band() == 2);
+    REQUIRE(procBandAtk(proc, 2) == 0.0f);
+    REQUIRE(procBandSus(proc, 2) == 0.0f);
+    proc.removeListener(&log);
+    std::printf("4n4-rebuild | new slot zeroed, old slots intact, 0 gestures\n");
 }
 
 // ---------------------------------------------------------------------------

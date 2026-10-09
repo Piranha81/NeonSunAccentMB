@@ -21,6 +21,23 @@
 
 namespace accent::gui {
 
+// Lookahead on/off switch (Step 4N7): panel-local visual over the standard
+// ToggleButton (no global ToggleButton restyle). Compact track + thumb
+// with visibly distinct positions; state, polarity, and attachment are
+// untouched (still a plain toggle underneath). Public for tests.
+class LookaheadSwitch final : public juce::ToggleButton {
+public:
+    LookaheadSwitch();
+    ~LookaheadSwitch() override = default;
+
+    LookaheadSwitch(const LookaheadSwitch&) = delete;
+    LookaheadSwitch& operator=(const LookaheadSwitch&) = delete;
+
+protected:
+    void paintButton(juce::Graphics& g, bool shouldDrawButtonAsHighlighted,
+                     bool shouldDrawButtonAsDown) override;
+};
+
 class SpectrumSettingsOverlay final : public juce::Component {
 public:
     explicit SpectrumSettingsOverlay(juce::AudioProcessorValueTreeState& apvts);
@@ -61,7 +78,7 @@ private:
     juce::ComboBox fftBox_, smoothBox_, tiltBox_, topBox_, bottomBox_;
     juce::ComboBox overlapBox_, windowBox_;
     juce::Slider speedSlider_;
-    juce::ToggleButton lookaheadButton_;
+    LookaheadSwitch lookaheadButton_;
 
     std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> fftAtt_;
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> speedAtt_;

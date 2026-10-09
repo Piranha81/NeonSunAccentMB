@@ -191,7 +191,8 @@ TEST_CASE("4a slot insert/remove semantics", "[params][4a]") {
 
     // Insert 450 Hz between bands 1 and 2 (the feasible window between 200
     // and 1000 Hz under the 2.0 ratio rule is [400, 500]): bands above shift
-    // one slot right, the new upper band inherits the split band's params.
+    // one slot right with values preserved; the new upper band starts at
+    // schema defaults (4N4: zeroed, no longer inherits the split band).
     REQUIRE(params::insertCrossoverNode(proc.apvts, 450.0f));
     REQUIRE(params::enabledXoverCount(proc.apvts) == 4);
     REQUIRE(params::orderedXoverFreqs(proc.apvts, f) == 4);
@@ -201,23 +202,24 @@ TEST_CASE("4a slot insert/remove semantics", "[params][4a]") {
     REQUIRE(f[3] == 5000.0f);
     REQUIRE(getBandAtk(proc.apvts, 0) == 1.0f);
     REQUIRE(getBandAtk(proc.apvts, 1) == 2.0f);
-    REQUIRE(getBandAtk(proc.apvts, 2) == 2.0f); // inherited from split band 1
+    REQUIRE(getBandAtk(proc.apvts, 2) == 0.0f); // 4N4: new band zeroed
     REQUIRE(getBandAtk(proc.apvts, 3) == 3.0f); // shifted right
     REQUIRE(getBandAtk(proc.apvts, 4) == 4.0f); // shifted right
-    REQUIRE(getBandSus(proc.apvts, 2) == -2.0f);
+    REQUIRE(getBandSus(proc.apvts, 2) == 0.0f);
     REQUIRE(getBandSus(proc.apvts, 3) == -3.0f);
 
     // Remove the 1000 Hz node (order index 2): merged band keeps the LOWER
-    // neighbour's params (band 2 == 2.0 dB), higher bands shift left.
+    // neighbour's params (band 2 == the zeroed 0.0 dB), higher bands shift
+    // left (removal semantics unchanged by 4N4).
     REQUIRE(params::removeCrossoverNode(proc.apvts, 2));
     REQUIRE(params::enabledXoverCount(proc.apvts) == 3);
     REQUIRE(params::orderedXoverFreqs(proc.apvts, f) == 3);
     REQUIRE(f[0] == 200.0f);
     REQUIRE(f[1] == 450.0f);
     REQUIRE(f[2] == 5000.0f);
-    REQUIRE(getBandAtk(proc.apvts, 2) == 2.0f); // lower neighbour kept
+    REQUIRE(getBandAtk(proc.apvts, 2) == 0.0f); // lower neighbour kept
     REQUIRE(getBandAtk(proc.apvts, 3) == 4.0f); // shifted left
-    REQUIRE(getBandSus(proc.apvts, 2) == -2.0f);
+    REQUIRE(getBandSus(proc.apvts, 2) == 0.0f);
     REQUIRE(getBandSus(proc.apvts, 3) == -4.0f);
 
     // Removal never errors: out-of-range indices are no-ops.
@@ -388,10 +390,10 @@ TEST_CASE("4d mute/solo ride with insert/remove slots", "[params][4d]") {
     setBandMuteSolo(proc.apvts, 1, true, false);  // band 1 muted
     setBandMuteSolo(proc.apvts, 2, false, true);  // band 2 soloed
     // Insert 450 Hz between bands 1 and 2: bands above shift right with
-    // their routing flags; the new upper band inherits the split band's.
+    // their routing flags; the new upper band starts flags OFF (4N4).
     REQUIRE(params::insertCrossoverNode(proc.apvts, 450.0f));
     REQUIRE(getBandMute(proc.apvts, 1) == true);  // split band keeps mute
-    REQUIRE(getBandMute(proc.apvts, 2) == true);  // inherited from band 1
+    REQUIRE(getBandMute(proc.apvts, 2) == false); // 4N4: new band flags OFF
     REQUIRE(getBandSolo(proc.apvts, 2) == false);
     REQUIRE(getBandSolo(proc.apvts, 3) == true);  // shifted right
     // Remove the 450 Hz node (order index 1): merge keeps the LOWER
@@ -498,11 +500,11 @@ TEST_CASE("4e relax rides with insert/remove slots", "[params][4e]") {
     setXover(proc.apvts, 1, true, 1000.0f);
     setBandRelax(proc.apvts, 1, true);   // band 1 aggressive (4M1 meaning)
     setBandRelax(proc.apvts, 2, false);
-    // Insert 450 Hz between bands 1 and 2: the new upper band inherits the
-    // split band's flag; higher bands shift right with theirs.
+    // Insert 450 Hz between bands 1 and 2: the new upper band starts flag
+    // OFF (4N4); higher bands shift right with theirs.
     REQUIRE(params::insertCrossoverNode(proc.apvts, 450.0f));
     REQUIRE(getBandRelax(proc.apvts, 1) == true);  // split band keeps flag
-    REQUIRE(getBandRelax(proc.apvts, 2) == true);  // inherited from band 1
+    REQUIRE(getBandRelax(proc.apvts, 2) == false); // 4N4: new band flags OFF
     REQUIRE(getBandRelax(proc.apvts, 3) == false); // shifted right
     // Remove the 450 Hz node (order index 1): merge keeps the LOWER
     // neighbour's flag; higher bands shift left.
@@ -880,4 +882,166 @@ TEST_CASE("4k full panel configuration survives save/load", "[params][4k]") {
         dst.apvts.getParameter(params::ids::specSpeed))->get() == 3000.0f);
     REQUIRE(findLookahead(dst.apvts)->get() == false);
     std::printf("4k-persist | full panel config + lookahead OFF round-trips\n");
+}
+
+// ---------------------------------------------------------------------------
+// Step 4N4: insert zeroes the new band (schema defaults), preserves old
+// slots byte-for-byte; removal keeps lower-survives/shift-left with no
+// resets. APVTS-safe writes only (no gestures opened).
+// ---------------------------------------------------------------------------
+
+namespace {
+
+bool getBandEnabled(juce::AudioProcessorValueTreeState& apvts, int b) {
+    return dynamic_cast<juce::AudioParameterBool*>(
+        apvts.getParameter(params::ids::bandEnabled(b)))->get();
+}
+void setBandEnabled(juce::AudioProcessorValueTreeState& apvts, int b,
+                    bool enabled) {
+    if (auto* p = dynamic_cast<juce::AudioParameterBool*>(
+            apvts.getParameter(params::ids::bandEnabled(b))))
+        p->setValueNotifyingHost(enabled ? 1.0f : 0.0f);
+}
+
+struct BandVals {
+    float atk = 0.0f, sus = 0.0f;
+    bool enabled = true, mute = false, solo = false, aggr = false;
+};
+BandVals readBand(juce::AudioProcessorValueTreeState& apvts, int b) {
+    BandVals v;
+    v.atk = getBandAtk(apvts, b);
+    v.sus = getBandSus(apvts, b);
+    v.enabled = getBandEnabled(apvts, b);
+    v.mute = getBandMute(apvts, b);
+    v.solo = getBandSolo(apvts, b);
+    v.aggr = getBandRelax(apvts, b);
+    return v;
+}
+void requireBand(juce::AudioProcessorValueTreeState& apvts, int b,
+                 const BandVals& want) {
+    const BandVals v = readBand(apvts, b);
+    REQUIRE(v.atk == want.atk);
+    REQUIRE(v.sus == want.sus);
+    REQUIRE(v.enabled == want.enabled);
+    REQUIRE(v.mute == want.mute);
+    REQUIRE(v.solo == want.solo);
+    REQUIRE(v.aggr == want.aggr);
+}
+// Schema-default band (what every fresh slot holds — the 4N4 new band).
+BandVals zeroedBand() {
+    BandVals v;
+    v.atk = 0.0f; v.sus = 0.0f; v.enabled = true;
+    v.mute = false; v.solo = false; v.aggr = false;
+    return v;
+}
+
+struct GestureProbe : juce::AudioProcessorListener {
+    int begins = 0, ends = 0;
+    void audioProcessorParameterChanged(juce::AudioProcessor*, int, float) override {}
+    void audioProcessorChanged(juce::AudioProcessor*, const ChangeDetails&) override {}
+    void audioProcessorParameterChangeGestureBegin(juce::AudioProcessor*, int) override {
+        ++begins;
+    }
+    void audioProcessorParameterChangeGestureEnd(juce::AudioProcessor*, int) override {
+        ++ends;
+    }
+};
+
+} // namespace
+
+TEST_CASE("4n4 insert zeroes new band at low/mid/high positions", "[params][4n4]") {
+    // Base: 2 nodes {200,1000} -> 3 bands, distinct values AND flags
+    // everywhere (band 1 deliberately disabled+muted+aggressive, so
+    // inheritance vs zeroing is distinguishable on every field).
+    auto setupBase = [](StubProcessor& proc) {
+        setXover(proc.apvts, 0, true, 200.0f);
+        setXover(proc.apvts, 1, true, 1000.0f);
+        setBandAtkSus(proc.apvts, 0, 1.0f, -1.0f);
+        setBandAtkSus(proc.apvts, 1, 2.0f, -2.0f);
+        setBandAtkSus(proc.apvts, 2, 3.0f, -3.0f);
+        setBandEnabled(proc.apvts, 0, true);
+        setBandEnabled(proc.apvts, 1, false);
+        setBandEnabled(proc.apvts, 2, true);
+        setBandMuteSolo(proc.apvts, 0, false, false);
+        setBandMuteSolo(proc.apvts, 1, true, false);
+        setBandMuteSolo(proc.apvts, 2, false, true);
+        setBandRelax(proc.apvts, 0, false);
+        setBandRelax(proc.apvts, 1, true);
+        setBandRelax(proc.apvts, 2, false);
+    };
+    const BandVals b0{ 1.0f, -1.0f, true, false, false, false };
+    const BandVals b1{ 2.0f, -2.0f, false, true, false, true };
+    const BandVals b2{ 3.0f, -3.0f, true, false, true, false };
+    const BandVals zero = zeroedBand();
+    // LOW: insert 50 Hz (pos 0) -> new slot 1; slot 0 keeps band 0.
+    {
+        StubProcessor proc;
+        setupBase(proc);
+        GestureProbe probe;
+        proc.addListener(&probe);
+        REQUIRE(params::insertCrossoverNode(proc.apvts, 50.0f));
+        REQUIRE(proc.apvts.state.getNumChildren() == 58); // census untouched
+        requireBand(proc.apvts, 0, b0);
+        requireBand(proc.apvts, 1, zero); // 4N4: zeroed, not inherited
+        requireBand(proc.apvts, 2, b1);   // shifted right, values intact
+        requireBand(proc.apvts, 3, b2);
+        REQUIRE(probe.begins == 0); // APVTS-safe writes open no gestures...
+        REQUIRE(probe.ends == 0);   // ...and leave none open
+        proc.removeListener(&probe);
+    }
+    // MID: insert 450 Hz (pos 1) -> new slot 2.
+    {
+        StubProcessor proc;
+        setupBase(proc);
+        REQUIRE(params::insertCrossoverNode(proc.apvts, 450.0f));
+        requireBand(proc.apvts, 0, b0);
+        requireBand(proc.apvts, 1, b1); // split band keeps everything
+        requireBand(proc.apvts, 2, zero);
+        requireBand(proc.apvts, 3, b2);
+    }
+    // HIGH: insert 5000 Hz (pos 2, append) -> new slot 3.
+    {
+        StubProcessor proc;
+        setupBase(proc);
+        REQUIRE(params::insertCrossoverNode(proc.apvts, 5000.0f));
+        requireBand(proc.apvts, 0, b0);
+        requireBand(proc.apvts, 1, b1);
+        requireBand(proc.apvts, 2, b2);
+        requireBand(proc.apvts, 3, zero);
+    }
+    std::printf("4n4-insert | low/mid/high zero the new slot, old slots byte-identical\n");
+}
+
+TEST_CASE("4n4 add/remove preserves pre-existing values", "[params][4n4]") {
+    StubProcessor proc;
+    setXover(proc.apvts, 0, true, 200.0f);
+    setXover(proc.apvts, 1, true, 1000.0f);
+    setBandAtkSus(proc.apvts, 0, 1.0f, -1.0f);
+    setBandAtkSus(proc.apvts, 1, 2.0f, -2.0f);
+    setBandAtkSus(proc.apvts, 2, 3.0f, -3.0f);
+    setBandMuteSolo(proc.apvts, 1, true, false);
+    setBandRelax(proc.apvts, 1, true);
+    const BandVals b0 = readBand(proc.apvts, 0);
+    const BandVals b1 = readBand(proc.apvts, 1);
+    const BandVals b2 = readBand(proc.apvts, 2);
+    GestureProbe probe;
+    proc.addListener(&probe);
+    // Add 450 (new slot 2 zeroed), then remove it: the merge keeps the
+    // LOWER band, higher shift left — pre-existing values round-trip
+    // exactly, nothing reset, nothing stranded.
+    REQUIRE(params::insertCrossoverNode(proc.apvts, 450.0f));
+    requireBand(proc.apvts, 2, zeroedBand());
+    REQUIRE(params::removeCrossoverNode(proc.apvts, 1));
+    requireBand(proc.apvts, 0, b0);
+    requireBand(proc.apvts, 1, b1);
+    requireBand(proc.apvts, 2, b2);
+    // Removal alone never zeroes: drop node 200 (order 0) — lower (band 0)
+    // survives, old band 2 shifts into slot 1.
+    REQUIRE(params::removeCrossoverNode(proc.apvts, 0));
+    requireBand(proc.apvts, 0, b0);
+    requireBand(proc.apvts, 1, b2);
+    REQUIRE(probe.begins == 0);
+    REQUIRE(probe.ends == 0);
+    proc.removeListener(&probe);
+    std::printf("4n4-addremove | round-trip exact, removal never resets\n");
 }

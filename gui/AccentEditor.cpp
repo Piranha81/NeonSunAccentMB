@@ -20,8 +20,16 @@ AccentEditor::AccentEditor(AudioProcessor& proc,
     bandArea_ = std::make_unique<BandArea>(apvts_, shared_);
     header_ = std::make_unique<HeaderBar>();
     footer_ = std::make_unique<FooterBar>(apvts_);
+    veil_ = std::make_unique<BypassVeil>(apvts_);
     hoverTooltip_ = std::make_unique<HoverTooltip>();
     settingsOverlay_ = std::make_unique<SpectrumSettingsOverlay>(apvts_);
+    // Step 4N6: single editor-owned hover presenter for setTooltip()
+    // controls (default 700 ms delay). One instance for the whole editor
+    // (never per strip); member-owned so it dies with the editor, hiding
+    // any live tip. Desktop-parented (not an editor child): avoids any
+    // child-teardown interplay and lets tips overflow editor edges.
+    // Serves present and future controls alike (strip icons, Bypass).
+    tooltipWindow_ = std::make_unique<juce::TooltipWindow>(nullptr);
 
     footer_->onSettingsClicked = [this] {
         if (settingsOverlay_) settingsOverlay_->showPanel();
@@ -30,6 +38,7 @@ AccentEditor::AccentEditor(AudioProcessor& proc,
     addAndMakeVisible(*bandArea_);
     addAndMakeVisible(*header_);
     addAndMakeVisible(*footer_);
+    addAndMakeVisible(*veil_); // above lanes/header/footer, below hover + settings
     addChildComponent(*hoverTooltip_); // on top, initially hidden
     addChildComponent(*settingsOverlay_); // modal, on top of everything
 
@@ -63,6 +72,7 @@ void AccentEditor::resized() {
     const int fx = getWidth() - footerW;
     const int fy = getHeight() - footerH;
     footer_->setBounds(fx, fy, footerW, footerH);
+    veil_->setBounds(getLocalBounds()); // fullscreen: same bounds as the spectrum
     settingsOverlay_->setBounds(getLocalBounds());
 
     // Hover tooltip already positioned dynamically in showFor
