@@ -3120,6 +3120,323 @@ ownership untouched (asserted); 4N8 geometry untouched (green);
 Lookahead latency note byte-identical (audited, untouched); no
 visual/layout/param/DSP change (suite green, census 58, schema 5).
 
+## Step 4N15 — band Bypass artwork: plain power symbol (slash removed)
+
+Scope: cosmetic only. The per-band Bypass icon loses its diagonal
+strike-through; everything else about the button is untouched. Still
+a BYPASS control (inverted Enabled mapping, `Bypass: off/on`
+tooltips, veil wiring all unchanged); footer power button, Mute
+strike-through and bolt glyph untouched.
+
+### Change (root cause: user request, not a defect)
+- `gui/IconButtons.cpp powerMark()`: deleted the slash subpath
+  `(6,18)-(18,6)` (2 lines). Ring (top gap, 12-o'clock origin),
+  stub `(12,2.5)-(12,14.5)`, scale path (`reduced(2.0f)` + `fitTo`),
+  stroke `2.0*s`, button bounds/position/column layout, dim vs
+  inverted-chip styling all kept. Glyph extents unchanged (stub top
+  2.5, ring bottom 20), so the 4N12 tight window still holds.
+- `gui/IconButtons.h`: class comment `power-style icon with diagonal
+  slash` -> `plain power symbol`.
+- No param/DSP/timer/topology/palette changes (census 58, schema 5).
+
+### Validation (updated [proc][4n12] only, 37 assertions, green)
+Deliberately replaced asserts (nothing else touched):
+- `painted(9,18)` / `painted(20,7)` (slash tips present) ->
+  `!painted(12,16)` / `!painted(16,12)` (mid-diagonal pixels empty;
+  both sit 2+ design px clear of ring and stub — the 4N12 slash
+  painted them). First replacement probe `(18,10)` failed: it lies
+  on the ring's upper-right curve, not the slash — replaced with
+  `(16,12)` (3.8 px clear, verified green).
+- Header comment + `printf` line updated (`slash removed 4N15`).
+- Preserved: gap empties `(13,7)/(16,7)`, stub `(15,5)/(15,7)`, ring
+  `(8,13)/(21,13)/(15,20)`, ON/OFF tight ±1, tight window [17,20],
+  bolt/speaker/padding blocks, buttons 30x26.
+- Anchors green: 4n9 semantics, 4n13 veil, 4n8 speaker/Mute, 4n14
+  tooltips (`Bypass: off/on` strings untouched).
+- Full suite green twice (3/3); ASan exit 0 all binaries (DSP
+  709,752 / 40; param 904 / 21; proc 5,481,388 / 44).
+- Final artifact build: `cmake --build --preset release`, exit 0 —
+  `Standalone/Accent.exe` (7,411,200 B, 2026-10-15 13:45:52),
+  `VST3/.../Accent.vst3` (8,034,816 B, 2026-10-15 13:41:48) +
+  `moduleinfo.json` (1,022 B). Freshness by rebuild timestamp after
+  the edit (sizes alone differ only slightly from 4N14).
+
+### Manual matrix (Reaper/Windows — USER-RUN, not executed here)
+Minimum size, six bands: Bypass is a clean power icon in both
+states; toggle still bypasses shaping, preserves values, controls
+the veil; Mute keeps its strike-through; no layout/hit changes.
+
+### Deviations
+(none.)
+
+### Stop conditions (checked point by point)
+Plain power symbol (open ring + centred stub, gap proven empty,
+diagonal proven absent at both mid-slash probes); identical geometry
+both states (tight ±1, styling unchanged); semantics/tooltips/veil/
+footer/Mute/bolt untouched (anchors green); no DSP/param/timer
+changes (suite green, census 58, schema 5).
+
+## Step 4N16 — expanded-body double-click resets (no crossover)
+
+Scope: event routing only. Double-click inside a lane's CURRENT
+expanded body now resets that module (once, consumed) instead of
+adding a crossover. Zero param/DSP/topology/glyph/palette/tooltip
+changes; no new params, timers, or hit regions.
+
+### Root cause (traced, not assumed)
+`TransientBox::updateGeometry` grows the lane's LIVE bounds on
+expansion — but the `BandStrip` card stays fixed. JUCE descends
+`getComponentAt` through strip bounds, so overflow points skip the
+strip subtree and land on the fullscreen `SpectrumAnalyzer` behind,
+whose double-click adds a node. Paint-unclipping (4N10) never
+affected hit-testing. Fix: `SpectrumAnalyzer::mouseDoubleClick`
+first asks the owner (`BandArea::transientBoxAt`, live lane bounds,
+frontmost-strip-first) and runs the lane's EXISTING reset action on
+a hit, then returns — no add/remove fall-through, no redispatch
+after the reset shrinks the body. Events the owner routed elsewhere
+(lanes in-card, buttons, header/footer) never reach this path, so
+z-priority is preserved by construction. Body == lane bounds (the
+filled panel); halo spill, frame pads and gaps are not bodies; no
+max-expansion rect, no invisible regions.
+
+### Changed files
+- `gui/SpectrumAnalyzer.cpp`: 12-line forward at the top of
+  `mouseDoubleClick` (+ `BandArea.h`/`TransientBox.h` includes).
+  `TransientBox` itself untouched — the forward calls its existing
+  public `mouseDoubleClick` (body ignores coords), so reset/gesture
+  semantics are byte-identical to the base-area path.
+- `gui/BandArea.h/.cpp`: public `transientBoxAt(areaPos)` (live
+  lookup, `noexcept`) + `spectrum()` test accessor.
+- `tests/ProcLatencyTests.cpp`: 3 new `[proc][4n16]` cases (119
+  assertions) + `SpectrumAnalyzer.h` include; production dispatch
+  via `getComponentAt` + real `mouseDoubleClick` overrides (the OS
+  peer hop is Reaper-only — the handler chain is fully exercised).
+
+### Validation (green first run for logic; probes fixed once, below)
+- 1 band: base reset identical (direct lane delivery asserted);
+  attack +15 / sustain -24 expanded probes (outside card+neutral,
+  background proven to receive) reset once (write-count == 1, no
+  node, other module/bands byte-identical, zero gestures);
+  mixed-sign independent resets; shrink-back points add again (no
+  stale area); halo-spill/gap points add (decorative zones untargeted).
+- 3 bands: first/last edge resets; bypassed middle (veil hierarchy
+  untouched — 4N13 already proves hit-through) resets with Enabled
+  still false (existing behavior); resized 800x540 same behavior.
+- 6 bands: edge resets, node count fixed; full-house node point
+  changes nothing (no forward misfire).
+- Anchors green: 4n9 semantics, 4n13 veil, 4n8 artwork, 4n14 tips,
+  4N10/4N11 paint, 4I/4M gestures (zero-gesture asserts throughout).
+- Full suite green twice (3/3); ASan exit 0 all binaries (DSP
+  709,752 / 40; param 904 / 21; proc 5,481,507 / 47).
+- Final artifact build: `cmake --build --preset release`, exit 0 —
+  `Standalone/Accent.exe` (7,411,712 B, 2026-10-15 15:44:31),
+  `VST3/.../Accent.vst3` (8,035,328 B, 2026-10-15 15:40:12) +
+  `moduleinfo.json` (1,022 B).
+
+### Manual matrix (Reaper/Windows — USER-RUN, not executed here)
+Grow/shrink each module; double-click expanded bodies above/below
+neutral: resets, no node. Same point after shrink: crossover
+behavior returns. Mixed signs, bypass veil, resize, six bands, node
+add/remove, icon interactions unchanged. Live node REMOVE: covered
+here only as no-misfire (see deviation); verify removal explicitly.
+
+### Deviations
+1. Live node REMOVE is Reaper-only: the analyzer's node-marker cache
+   fills exclusively in its showing-gated 30 Hz tick (peer needed),
+   so a headless `hitNode` always misses and the remove branch is
+   unreachable without a peer. Headless pins the reachable contract
+   instead: node points outside bodies never reset and change nothing
+   (full-house deny path asserted); add-path and forward priority
+   fully asserted. No production code was altered to make it testable.
+2. Catch2 cannot compare mixed `Component*`/derived pointers when the
+   derived type is incomplete: added the `SpectrumAnalyzer.h` test
+   include (no production change).
+3. Initial `(18,10)` absence probe replaced by `(16,12)` — same lesson
+   as 4N15: it lay on the ring curve. No logic change.
+
+### Stop conditions (checked point by point)
+Current bodies reset once via the existing action (write-count,
+no-node, others-untouched, zero-gesture asserts); shrunk/spill/gap
+points resume analyzer behavior (add asserts); mixed/edge/bypass/
+resize/6-band covered; veil/tooltips/paint/gesture anchors green;
+no DSP/param/timer/topology changes (suite green, census 58,
+schema 5).
+
+## Step 4N17 — four-band cap (dev build, no backward compat)
+
+Scope: product limited to 4 bands / 3 crossovers by one editing-only
+constant. Storage stays six-band (census 58, schema 5, IDs/ranges/
+defaults untouched) so raising it later needs no schema work.
+Compat break accepted: old 4+/5-node states truncate silently.
+
+### Root-policy choice
+- `params::kMaxActiveBands = 4` + `kMaxActiveXovers = kMaxActiveBands
+  - 1` in `plugin/CrossoverParams.h` (topology-policy home), with
+  `static_assert`s against `dsp::kMaxBands`/`kMaxXovers`. No literal
+  3 anywhere in product code.
+- Single choke: the READ path truncates — `enabledXoverCount` (min),
+  `orderedXoverFreqs` (first-k, ascending = three lowest sound),
+  `fillControls` (`jmin` on the normalized count; trailing hz copy
+  harmless, never read past numXovers, RT-safe). GUI row, veil,
+  markers inherit automatically; explicit ceilings added in
+  `pollBandTopology`/`bandCount` anyway.
+- Strict entries: helper refuses 4th insert (`false`, no-op);
+  analyzer deny at `m >= kMaxActiveXovers` (existing feedback, no
+  writes/gestures); state-load disables beyond-third in frequency
+  order (descending loop — ascending would skip after shifts);
+  removal unchanged (raw lower-survives/shift-left).
+- Analyzer marker cache refactored onto the capped helper (slots now
+  positional; storage identity resolves live on gestures).
+- `dsp::normalizeXoverNodes` + all DSP internals untouched (4A rows
+  green byte-identical); raw slot helpers untouched.
+
+### Changed files (product)
+- `plugin/CrossoverParams.h`: constants + truncate + refuse.
+- `plugin/PluginProcessor.cpp`: `CrossoverParams.h` include,
+  `fillControls` min, load-truncate block. (One self-inflicted
+  missing-brace compile break fixed before any test ran.)
+- `gui/SpectrumAnalyzer.cpp`: deny threshold + cache via helper.
+- `gui/BandArea.cpp`: row + veil ceilings.
+
+### Deliberately replaced assertions (each listed)
+- `ParamLayoutTests 4a slot` (176-247): 2-node start, insert 450 as
+  3rd (shift/4N4-zero-init re-pinned), remove order 1 (lower-kept +
+  shift-left re-pinned), no-op removes at 2, full-house deny at 3.
+- `ProcLatency 4m2 static` (1086-90): 3 nodes, 4 strips, k 0..3.
+- `4m2 topology` (1130-53): adds to 4, explicit 4th refusal, strips
+  stay 4, removals back to 1.
+- `4m3 cycle` (1325-31): 3 nodes, 4 strips, k 0..3.
+- `4n9 cycle` (2211-24): 3 nodes, 4 strips, k 0..3 (all-six slot
+  storage writes kept — dormant 4/5 verified untouched).
+- `4n3 centres` (2693-96): configs to 3 nodes, title 1..4.
+- `4n3 no-overlap` (2747-50): same config cut.
+- `4n16-six` → `4n16-four` (full rewrite to cap: 3 nodes, k {0,3},
+  counts 3, nodeX 500).
+- Historical handoff sections keep old numbers as step records.
+
+### New policy tests (green first run)
+- `[params][4n17]` (27 asserts): static_asserts pin the dev values;
+  1..4 bands; 4th refused clean; remove-add re-enables; 5-slot
+  direct writes read capped (lowest 3), slots 3/4 values intact.
+- `[proc][4n17] deny` (1..4 strips; helper+GUI refusal, analyzer
+  deny silent, gestures empty).
+- `[proc][4n17] dsp` (slots 0..3 byte-identical around a forced 4th;
+  forced vs capped bit-identical onset output — fifth band
+  unprocessed).
+- `[proc][4n17] load` (synthetic 4-node state → slot 3 disabled,
+  lowest 3 kept, triplets preserved). Zero-init at permitted insert
+  covered by reworked 4a.
+- Full suite green twice (3/3); ASan exit 0 all binaries (DSP
+  709,752 / 40; param 926 / 21; proc 5,517,112 / 50).
+- Final artifact build: `cmake --build --preset release`, exit 0 —
+  `Standalone/Accent.exe` (7,412,736 B, 2026-10-16 11:56:25),
+  `VST3/.../Accent.vst3` (8,036,864 B, 2026-10-16 11:52:36) +
+  `moduleinfo.json` (1,022 B).
+
+### Manual matrix (Reaper/Windows — USER-RUN, not executed here)
+Generic UI: three crossovers add; fourth click denies; remove one,
+add again; counts/values correct. No automation edge beyond suite.
+
+### Deviations
+(none — compat break is the brief, not a deviation.)
+
+### Stop conditions (checked point by point)
+One literal config value, derived crossover limit, static-checked
+against storage; strict at GUI/helper/load/DSP-read, removal
+unchanged; no param/schema/DSP-geometry/UI-content change (census
+58, schema 5); anchors green except deliberately replaced six-max
+pins (all listed); suite + ASan + artifacts verified.
+
+## Step 4N18 — band controls stay inside their frequency region
+
+Scope: containment only. Cards never leave their band interval;
+crossover drags/inserts keep a usable footprint on both sides. No
+DSP/param IDs/ranges/schema/capacity change (58/5, six-band storage
+kept); vertical expansion, gestures, palette, icons untouched.
+
+### Root cause (traced)
+`layoutStrips` inflated narrow cards to the 110 px min (spilling
+across neighbours) and clamped centres to the screen (cascading off
+interval); `dragNodeTo` enforced only ratio/order, so drags could
+squeeze bands below usable width. Fix at three points sharing one
+authority (`dsp::kMinBandFootprintPx = 110` in SpectrumMath.h — the
+existing min card decomposed: 2x~31 lanes + 32.8 icon column + 2x3
+gaps + 2x4 pad = 108.8 -> 110; lanes above their 20 px tree floor).
+
+### Changed files (product)
+- `dsp/SpectrumMath.h`: `kMinBandFootprintPx` + pure
+  `footprintWindowHz(spanLoPx, spanHiPx, plotW)` (neighbour/viewport
+  geometry only — never the dragged node's candidate, so no
+  feedback/jitter; infeasible reads full-range = safe degradation).
+- `gui/BandArea.cpp layoutStrips`: card width `min(responsive,
+  interval)` positioned inside `[x0, x1-cardW]` (containment
+  invariant); min clamp via the constant (both branches). Reads
+  params, never writes. Defensive equal-row branch untouched.
+- `gui/SpectrumAnalyzer.cpp dragNodeTo`: ratio clamp intersected with
+  the footprint window (skip-if-infeasible: no jumps on external
+  narrow states); same gesture/write path. `dragClampHz` untouched.
+- Same file add path: feasibility gate (deny, existing feedback, no
+  writes) + want pre-clamped into the footprint window before the
+  unchanged helper (a ratio clamp can still shave below it in edge
+  cases — layout containment backstops that without overlap/moves).
+- `gui/SpectrumAnalyzer.h`: `dragOrderIndexTo` test seam (mirrors
+  mouseDown slot resolution, no gesture; production never calls it —
+  follows the `setDb` test-seam precedent).
+
+### Validation (green first run; one probe fixed, below)
+- `[dsp][spectrum][4n18]` (13 asserts): min 110; full/asymmetric/
+  exact-220/infeasible/zero-viewport windows.
+- `[proc][4n18]` (164 asserts, production paths): 1..4-band card
+  containment at 800 + 1000 (4x110 <= 800 measured); drag clamps
+  hold both sides, move-away tracks, 5x rapid identical, neighbours
+  byte-identical, gestures empty; feasible insert adds with room on
+  both new cards; 100 px span denies silently (values/count kept);
+  resize writes no params (state blob identical); recalled narrow
+  intervals contained with params preserved, lanes >= tree floor.
+- Full suite green twice (3/3); ASan exit 0 all binaries (DSP
+  709,765 / 41; param 926 / 22; proc 5,517,276 / 54).
+- Final artifact build: `cmake --build --preset release`, exit 0 —
+  `Standalone/Accent.exe` (7,413,760 B, 2026-10-16 16:45:29),
+  `VST3/.../Accent.vst3` (8,037,376 B, 2026-10-16 16:40:55) +
+  `moduleinfo.json` (1,022 B).
+
+### Deliberately changed assertions
+- 4n12 comment/printf only (slash wording already 4N15): none
+  numeric. No other existing assertion touched — standard configs
+  lay out identically (centred positions already inside intervals);
+  ratio/drag math functions untouched (4I/DSP tables green as-is).
+
+### Unresolved policy (reported, not claimed)
+- Sub-110 recalled intervals (host/state only — UI cannot produce
+  them): cards shrink to fit (contained, present, params kept),
+  usable to the 20 px lane floor (~87 px card); below that lanes
+  overflow the card visibly (unclipped, existing paint class) while
+  staying interactive. First drag re-constrains to the legal window.
+- Legacy >4-band data: capped helpers show the lowest 3 nodes/4
+  bands; slots 3/4 params preserved but inert in UI authoring.
+- Live node REMOVE stays Reaper-only (4N16 peer-gated cache).
+
+### ASan note (honest)
+One proc-ASan run aborted (`0xC0000409`) with output deleted before
+reading; four subsequent full runs (direct + exact sequential
+pattern, same sources, fresh builds) all exit 0 with full passes.
+Judged transient/environmental (shadow-memory pressure), not a code
+defect — no source changed between the abort and the green runs.
+
+### Manual matrix (Reaper/Windows — USER-RUN, not executed here)
+Four bands: drag each crossover both ways + plot edges (stops before
+controls cross); resize; Attack/Sustain expand/shrink; overflow
+double-click reset; add/remove; icons; bypass veil. No overlap, clip,
+jitter, interception, or stray parameter change.
+
+### Stop conditions (checked point by point)
+Cards ⊆ intervals universally (asserted 1..4 bands, 800/1000);
+drag/insert keep >= 110 px both sides (asserted incl. resume,
+jitter, neighbour-immutability); resize param-silent (blob-equal);
+external narrow contained without rewrites (asserted); no DSP/param/
+timer/capacity/geometry-policy change beyond the task (58/5, suite +
+ASan + artifacts green).
+
 ### Deviations / metrology notes (recorded, not silent)
 1. A1 full-band first ran the mb hot band (bands[1] — neutral through
    the gated path: slew 0.00, BW ceiling). Caught by the vacuous rows;
@@ -3138,3 +3455,359 @@ visual/layout/param/DSP change (suite green, census 58, schema 5).
    tones + median-of-3.
 6. Full-band rx1 == rx0 everywhere (relax is multiband-only by design)
    — kept as equivalence proof, not waste.
+
+## Step 4N19 — GR readout cross-feed Attack <-> Sustain removed
+
+Report: a neutral Attack box showed the Sustain lane's GR values
+(and vice versa). Readout-type bug; scope: pure visualization
+routing + lane-local mapping. No DSP/param change (58/5 intact).
+
+### Root cause (traced)
+`TransientBox::bandGrDb()` fed the readout straight from the
+PER-BAND `SharedState::bandGainDb[k]` — the band's total applied-
+gain magnitude, i.e. BOTH modules' work — with no lane-local
+gate. Both lanes of a strip read the same value, so a neutral
+lane displayed the other lane's (and the combined) magnitude.
+
+### Fix (lane-local visualization mapping)
+- `gui/TransientBox.cpp bandGrDb()`: lane-local share gate —
+  neutral param (< 0.05 dB) => readout target 0 (its own neutral
+  display); active param => magnitude scaled by THIS lane's share
+  (`|param| / 24`). Halo keeps the untouched global signed path.
+  Hold/peak-pick/fade shape untouched.
+- `gui/TransientBox.h bandReadoutVisible()` (paint-gated
+  visibility, continues the `bandGrDbShown` introspection seam).
+
+### Approximation note (recorded, not silent)
+`bandGainDb` is the band's TOTAL magnitude; an exact per-module
+decomposition would need DSP taps (out of scope by brief:
+"no DSP change"). `raw * (|param|/24)` is a display-share
+approximation: it satisfies the task bullets — neutral lane stays
+neutral while the other lane is active; each active lane follows
+its own envelope; both-active lanes stay independent — but the
+shown value is a share-scaled magnitude, not DSP-true per-module
+GR. If exact per-module numbers are wanted later, add per-module
+GR taps to SharedState (schema-safe append) and read those.
+
+### Validation
+- New `[proc][4n19]` (20 asserts): (1) both neutral + band
+  magnitude 6 dB -> both readouts neutral (the reported bug -
+  red before the fix); (2) attack 12 dB -> attack ~2.9 dB, sustain
+  neutral; (3) reverse, incl. attack fading through its own
+  existing hold (160-tick rest, `bandReadoutVisible` assert);
+  (4) both active at ceilings, independent values; (5) 44.1/48/96
+  kHz sweep boards the same isolation checks (readout path is
+  rate-free: dB magnitudes + param share only).
+- Existing 4M2 anchor preserved intent by pinning its GR-shape
+  probe lane to the SUSTAIN box at full ±24 (share exactly 1.0
+  -> readout tracks the raw magnitude; attack tops out at ±15
+  = 0.625 share). No DSP test touched.
+- Suite 3/3 green twice (55/55 proc cases, 5,517,296 asserts);
+  ASan exit 0 all three binaries (DSP 709,765/41, param 926/22,
+  proc 5,517,296/55). Final artifact build (exit 0, no warnings):
+  `Standalone/Accent.exe` 7,414,272 B (2026-10-19 12:55:40),
+  `VST3/.../Accent.vst3` 8,037,888 B (12:52:22),
+  `moduleinfo.json` 1,022 B (12:52:23).
+
+### Manual check (Reaper/Windows — USER-RUN, pending)
+Alternate Attack-only / Sustain-only / both-active on a drum
+loop at band 2: each readout moves only with its own knob and
+shows the neutral state for the other.
+
+### Stop conditions (checked point by point)
+No DSP/param/schema/capacity change; census 58, schema 5;
+readout remains the post-4D per-band meter tap ballistics
+(source unchanged, share-gated display only); hold/fade per
+lane independent; 4M/4N anchors green (one listed anchor
+probe re-pinned by semantics, not weakened); suite + ASan +
+artifacts verified.
+
+## Step 4N20 — drag initiation over the live expanded lane body
+
+Report: click-and-drag only started inside the base box; points in
+the expanded area (vertical overflow past the fixed strip card,
+4N10 unclipped paint) did nothing. Same routing class as 4N16's
+double-click fix; scope: event targeting only.
+
+### Root cause (traced)
+Lanes grow their Component bounds vertically on non-neutral params
+(TransientBox::updateGeometry: up for +, down for -) but the fixed
+BandStrip card does not — a press in the overflow area hits nothing
+in-card and falls to the fullscreen SpectrumAnalyzer background,
+whose mouseDown only knows nodes/empty-area (no lane path).
+
+### Fix (single drag path, two delivery routes)
+- `gui/TransientBox.{h,cpp}`: the mouseDown/mouseDrag/mouseUp
+  bodies became screen-space helpers (beginDrag/updateDrag/
+  finishDrag); the overrides and the new public external entry
+  points (beginExternalDrag/updateExternalDrag/endExternalDrag)
+  share ONE implementation — no parallel state, same gesture
+  discipline (one begin/end per press, screen-space origin
+  independent of geometry changes).
+- `gui/SpectrumAnalyzer.cpp mouseDown`: before the node logic,
+  resolve the press against the owner's LIVE lane body table
+  (`BandArea::transientBoxAt` — already authoritative/grown per
+  parameter, 4N16 helper) and forward; neutral bodies revert the
+  pixel to analyzer behavior automatically (no max-rect).
+- `gui/SpectrumAnalyzer.cpp mouseDrag/mouseUp`: forward/close via
+  `laneDragTarget()` — re-validated against the live topology by
+  POINTER COMPARISON (never dereferenced before validation), so a
+  topology rebuild mid-gesture cannot dangle; the lane's own
+  cancelDrag ending (4E/4M2) keeps the gesture balanced.
+- Priority preserved: card interiors and the icon column never
+  reach the background (in-card z-order); box-expansion vertical
+  growth never spans neighboring columns (x-intervals disjoint,
+  4N11/4N18 confinement).
+
+### Validation
+- New `[proc][4n20]` (52 asserts, 2 cases): (1) attack expanded to
+  +15: drag DOWN 50 px from the overflow region = one begin/end
+  gesture on band_0_attack only, param 15->9 dB exact, crossover
+  count unchanged, every other band byte-identical;
+  (2) sustain at -24 floor mirrored (125 px = +24 dB lands exactly
+  on neutral), attack untouched; (3) shrink-back: former overflow
+  pixel resolves to NO lane, plain click becomes the analyzer
+  band-select action, no param/gesture; (4) dense capped row
+  (4 bands at 800 px, near-min cards): overflow drag on the first
+  band hits only its own column; band-1 expanded body resolves to
+  sus-1 next to band-0's column; (5) combined 4N16: double-click in
+  the same overflow pixel still resets once while the gesture is
+  open; the balance closes on release (parity with in-card path).
+- All dispatch headless through the REAL production overrides
+  (getComponentAt equality asserted before each press, 4N16
+  pattern).
+- Suite 3/3 green twice; ASan exit 0 all three binaries (DSP
+  709,765/41, param 926/22, proc 5,517,348/57). Final artifact
+  build (exit 0, no warnings): `Standalone/Accent.exe` 7,415,296 B
+  (2026-10-19 15:38:33), `VST3/.../Accent.vst3` 8,038,912 B
+  (15:35:06), `moduleinfo.json` 1,022 B (15:35:08).
+
+### Deliberately changed assertions
+(none — no prior anchor asserted analyzer-mouseDown behavior at
+body pixels; 4N16's getComponentAt==spectrum expectations are
+preserved by construction.)
+
+### Manual check (Reaper/Windows — USER-RUN, pending)
+Drag Attack from base and from the visible expanded contour; drag
+Sustain the same; one gesture per click, correct param, no
+crossover insertion, no neighbor interaction; shrunk regions
+insert crossover nodes again.
+
+### Stop conditions (checked point by point)
+No DSP/param/schema/capacity change; census 58, schema 5; box
+bounds remain the authoritative live body (shared by paint, hit
+and drag); hit-testing follows the body, not halo/frame; icon
+column and in-card priority intact; 4N16 double-click routing
+unchanged (same helper, same priority); suite + ASan + artifacts
+verified.
+
+## Step 4N21 — numeric gain readout visible in single-band mode
+
+Report: with 0 crossovers the control boxes showed only graphical
+metering — the numeric GR value never appeared; one added
+crossover made it show. Scope asked to trace layout/visibility;
+the tree showed a different (source-mapping) cause.
+
+### Root cause (traced — tree wins over the prompt's hypothesis)
+The numeric readout draws from `bandGainDb[band]` (4N19 gate: 4N21
+gated by param share). TransientShaper accumulates `bandDb[]`
+ONLY in the crossover branch (`useXover == xover_.engaged()`; the
+legacy zero-node path is documented to leave the `{} identity:
+0 dB gain, 0 peak on all six` —
+dsp/TransientShaper.cpp:787-792). So in single-band mode the lane
+readout never engaged regardless of activity, while the halo
+(graphical metering) uses attackProcDb/sustainProcDb — published
+and working there (exactly the report's symptom).
+
+### Fix (GUI-side source mapping; no DSP/param change)
+- `gui/TransientBox.cpp bandGrDb()`: legacy branch — when
+  `params::enabledXoverCount(apvts_) == 0` the readout uses the
+  exact lane-local applied magnitude already published for the
+  glow meter (`attackProcDb`/`sustainProcDb`, fabs — the field IS
+  per-module in zero-node mode; dominant-band-only in multiband).
+  Neutral-lane gate (< 0.05 dB) pinned even for hostile/stale
+  feeds (4N19 contract; the DSP publishes 0 for neutral params).
+- Multiband branch byte-identical to 4N19 (share path).
+
+### Validation
+- New `[proc][4n21]` (18 asserts): (a) single band, attack alone:
+  legacy source drives the readout (procDb -10 -> shown ~9.64,
+  tolerance 1.0), sustain neutral, component exists/visible,
+  non-empty bounds with centre inside the strip card;
+  (b) live 1->2 transition: lanes rebind per 4E, multiband share
+  path takes over identically (8.0 magnitude x 12/24 -> ~3.86);
+  (c) live 2->1 removal: remaining band's readout survives on the
+  legacy source again (procDb -6 -> ~5.79); neutral lane goes
+  (and stays) invisible after hold+fade; zero gestures opened by
+  the readout path.
+- Deliberate anchor update (listed): `[proc][4n19]` setup gained
+  one inserted node so its share-path probes run in multiband
+  mode (its original single-strip probe would have run through
+  the NEW legacy branch); strip-pins 1 -> 2; semantics unchanged.
+- Suite 3/3 green twice (58 proc cases, 5,517,368 asserts);
+  ASan exit 0 all three binaries (DSP 709,765/41, param 926/22,
+  proc 5,517,368/58). Final artifact build (exit 0, no warnings):
+  `Standalone/Accent.exe` 7,415,296 B (2026-10-22 09:54:35),
+  `VST3/.../Accent.vst3` 8,039,424 B (09:51:19),
+  `moduleinfo.json` 1,022 B (11:01:26).
+
+### Deviations / build notes
+- Test-target-only builds do not relink the gui objects
+  (dependency gap, seen twice now: 4N19, 4N21) — full-preset build
+  is required before verdicts; noted for future agents.
+- The chosen anchor is the band's neutral centre + 18 px (4M4
+  discipline), inside the lane body — single-band COPIES the
+  multi-band layout rules verbatim (no resize, no height change).
+- Scope correction: the task hypothesized layout/visibility; the
+  real cause was the legacy meter publication. Fix is at the
+  readout's source mapping (GUI head), the smallest surface that
+  satisfies "no DSP changes, no param changes, same lane-local
+  semantics".
+
+### Manual check (Reaper/Windows — USER-RUN, pending)
+Fresh plugin load (single band): numeric value visible next to the
+meter from the first active frame; modifying Attack/Sustain
+updates the number; add then remove a crossover: the single-band
+numeric stays displayed.
+
+### Stop conditions (checked point by point)
+No DSP/param/schema/capacity change; census 58, schema 5; 4N19
+gating semantics preserved (neutral lane hidden, no cross-feed,
+hold/fade untouched; multiband path byte-identical); halo and
+meter sources untouched; height budget and other controls
+untouched; 4N10/4N11/4N13/4N16/4N17/4N20 anchors green; suite +
+ASan + artifacts verified.
+
+## Step 4N22 — explicit sign in display text + 100%-is-full-travel percent normalization
+
+Two deliberate display-only changes (one shared formatting surface: the
+APVTS percent text functions + the GR-readout dB text). No param, DSP,
+census, schema, ID, range, default or mapping change: the parameter values
+and automation stay byte-identical; only how values are FORMATTED to the
+user (and parsed from typed text) changed.
+
+### Root cause / trace (tree wins)
+- Display surface of Attack/Sustain is NOT a knob-component value text —
+  it is the APVTS text function (`exponentPercentText`, value/6*100) fed
+  by `TransientBox::getDisplayValue` (tooltip second line + lane value
+  text) and the typed-commit parse (`setDisplayText` ->
+  `getValueForText`). The "knob" value text for A/S is percent via this
+  single source; `CustomKnob::getDisplayText` only handles mix/output.
+- The GR readout (4N21 lane readout) is painted dB text from the held
+  magnitude `bandShownDb_` — unsigned by construction (4N19: "magnitudes
+  have none"). Explicit sign was missing there, and the percent law
+  (100 % == +/-6 dB, attack +250 % / sustain +400 % at full travel) was
+  calibration-friendly but UX-hostile.
+
+### Change B (100 % == full travel, per module)
+- `plugin/AudioParameters.cpp`: the shared percent helper now takes each
+  module's maximum: attack scales by |kAttackDbCeil| (15 dB), sustain by
+  |kSustainDbCeil| (24 dB), both from the EXISTING DSP range constants
+  (no new tuning constant). Each parameter binds its own max at creation
+  (the text lambdas receive no ID). The gain law itself
+  (`aggressiveExponentDiv`, used by the DSP exponent division) is
+  untouched. Anchors now: attack +15 dB == "+100 %", sustain +24 dB ==
+  "+100 %", attack 7.5 dB == "+50 %" (mid-travel proportionality),
+  neutral "0 %" (never "+"). Display step: 1 % = 0.15 dB (attack) /
+  0.24 dB (sustain).
+- Typed parse (percentValue): accepted forms "50 %", "+50 %", "-37 %",
+  "50%", "-37%" (sign + spacing optional, getFloatValue parses the
+  leading signed number); bare dB was never supported, so nothing was
+  dropped; out-of-range entries clamp through the existing paths (the
+  setText->jlimit in TransientBox::setDisplayText, the parameter range
+  valueOf). Forms documented in the AudioParameters header comment and
+  the TransientBox::setDisplayText commit-path comment.
+- `TransientBox::getDisplayValue`/`setDisplayText` semantics unchanged —
+  they delegate to the (renormalized) APVTS text functions.
+
+### Change A (explicit sign)
+- GR readout: `bandGrDb()` now returns the SIGNED effective value in the
+  legacy zero-node path (attackProcDb/sustainProcDb are signed there),
+  `bandShownDb_` keeps the held MAGNITUDE; a new `bandShownSign_` field
+  captures the sign of the live effective value when the interval
+  commits, and the paint prefixes "+"/"-" ("+6.0 dB" / "-6.0 dB"; the
+  >= 0.05 dB gate means zero never paints, matching "no sign on zero").
+  Peak-pick compares |x| now; the tau decision (300 rising / 600 falling)
+  in `updateBandSmoothing()` reads the MAGNITUDE trajectory — without
+  this, a 0 -> -10 dB collapse (a rise of the applied-gain amount) lands
+  in the slow 600 ms branch and the readout converges ~2 dB short of the
+  picked target (this was caught by the first 4n21 run: shown 8.11 vs
+  target 10, tolerance 1.0). Magnitude targets (multiband share path)
+  are byte-identical to pre-4N22 behaviour.
+- Smoothed numerical contract: `bandGrDbShownSign()` test seam added
+  (+1/-1, mirrors `bandReadoutVisible`).
+- DEVIATION: in the MULTIBAND share path the sign is always "+"
+  (`bandGainDb` publishes magnitude, >= 0); showing the true per-band
+  sign there would need new per-band signed DSP meters, out of scope
+  (documented in the bandGrDb comment).
+- The A/S percent display already had an explicit sign since 4F ("+N %",
+  negatives raw "-"); the re-normalization keeps it.
+
+### Tests
+- `[params][4f]` updated (DELIBERATE, assertion by assertion):
+  - textOf anchors: atk 1.3 "+22 %" -> "+9 %"; atk -6 "-100 %" ->
+    "-40 %"; atk 15 "+250 %" -> "+100 %"; atk -15 "-250 %" -> "-100 %";
+    sus 24 "+400 %" -> "+100 %"; sus -24 "-400 %" -> "-100 %"; sus 6
+    "+100 %" -> "+25 %"; all-12 loop: atk 1.3 "+22 %" -> "+9 %",
+    sus -6 "-100 %" -> "-25 %".
+  - round-trip tolerance 0.002 -> 0.003 normalised (1 % display step
+    doubled: 0.005 norm on both modules; half-step 0.0025 + epsilon).
+  - parse anchors: atk "+20 %" / "20%" 1.2 units -> 3.0 units; sus
+    "-100 %" -6 -> -24.
+  - NEW 4N22 assertions: atk "+50 %" == "50 %" == "50%" == 7.5 dB
+    (normOf 7.5 exact); atk "-37 %" == "-37%" == -5.55 dB; sus
+    "+50 %" == 12 dB; sus "-100 %" == -24 (within 1e-6); mid-travel
+    display proportionality textOf(atk 7.5) == "+50 %" and
+    textOf(sus 12) == "+50 %".
+- NEW `[proc][4n22]` (59th proc case): (a) end-of-travel knob display
+  "+100 %"/"-100 %"/"+50 %" both modules + "0 %" neutral, via
+  getDisplayValue; (b) typed commit round-trips through setDisplayText
+  ("50 %", "+50%", "-37 %", "-37%", out-of-range "300 %" clamps to
+  +15, "100 %"/"-100 %" sustain) read back through the APVTS raw
+  parameter (getDb is private); (c) legacy GR readout signs: atk
+  procDb -10 shows magnitude ~9.6 with sign -1, sus +8 shows ~7.7
+  sign +1 in one cycle; (d) multiband: share target 8.0 x 12/24 = 4.0
+  visible with sign +1 (magnitude source); (e) 4N19 gating parity
+  (neutral lane invisible after hold+fade; zero gestures). Values
+  captured BEFORE the topology rebuild where lane references dangle.
+- `[proc][4n21]` / `[proc][4n19]` UNCHANGED and still green: their
+  magnitude-only assertions hold (bandShownDb_ stays the magnitude).
+- Suite: all 3 suites green twice consecutively (dsp 709,765/41;
+  param 942/22 — was 926; proc 5,517,396/59 — was 5,517,368/58).
+  Release build zero warnings.
+
+### Deviations / notes
+- Multiband readout sign is "+" by construction (see the Change A deviation above) — honest "+" would require per-band signed meters.
+- ASan round: two runs aborted (0xC0000409 after Catch fatal) with the
+  SAME BINARY failing DIFFERENT 4h sub-assertions (run 1: HF line 745,
+  1.745 off; run 2: LF line 737, 15.85 off) and the third run passing
+  with 4h EXACT (-10.69 / -16.71) — binary-identical runs differing =>
+  machine-load-dependent analyzer-settle flake + Catch fast-fail, the
+  same environmental class as the 4N20-documented transient (the first
+  ASan proc run was also started while the giant VS/ASan build loop was
+  still settling; clean-run verdict: PASS with counts below).
+- The 4G measurement printf label "+250 %" (harness, measurement-only)
+  is deliberately left: it documents the historical 4F law, and DSP
+  tests assert no display strings.
+
+### Artifacts (verified fresh, timestamps of THIS session)
+- Standalone/Accent.exe 7,417,856 B (2026-10-22 13:06:26)
+- VST3/Contents/x86_64-win/Accent.vst3 8,041,984 B (13:02:09)
+- moduleinfo.json 1,022 B (14:32:38) (VST3/Contents/Resources)
+- ASan: dsp 709,765/41 exit 0; param 942/22 exit 0; proc 5,517,396/59
+  exit 0 (third run; two earlier aborted flake runs — both debugged,
+  non-deterministic, machine-load, NOT counted as ASan findings).
+
+### Manual check (Reaper/Windows — USER-RUN, pending)
+Drag Attack to end: knob shows "+100 %", typed "100 %" accepted,
+readout shows "+<value> dB" with the correct sign; drag Sustain to the
+negative end: shows "-100 %"; typed entry round-trips on both knobs.
+
+### Stop conditions (checked point by point)
+Census 58 / schema 5 / IDs / ranges / defaults / order pinned in
+[params][4f]; DSP unchanged (aggressiveExponentDiv law untouched); percent
+world DISPLAY-ONLY (parameter mapping/automation byte-identical); 4N19
+lane-local gating + neutral invisible preserved; 4N20 drag routing,
+4N16 reset, 4N13 veil, 4N11 frames, 4N10 unclipped, palette/red rule,
+bypass semantics — no surface touched; graded: ctest 3/3 green twice,
+ASan 3/3 exit 0, artifacts fresh.

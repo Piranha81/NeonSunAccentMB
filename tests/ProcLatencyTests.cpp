@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <set>
 #include <thread>
 #include <vector>
@@ -49,6 +50,7 @@
 #include "../gui/BandStrip.h"
 #include "../gui/BandArea.h"
 #include "../gui/BandAccentPalette.h"
+#include "../gui/SpectrumAnalyzer.h"
 
 namespace {
 
@@ -1078,16 +1080,17 @@ void setBandBool(accent::AudioProcessor& proc, const juce::String& id, bool v) {
 } // namespace
 
 TEST_CASE("4m2: static strip commits touch only their own band", "[proc][4m2]") {
-    // Replaces the 4J rebind test: six strips (five nodes), each strip's
-    // lanes + Aggressive toggle write ONLY their band's params.
+    // Replaces the 4J rebind test: four strips (three nodes, 4N17 capped
+    // max), each strip's lanes + Aggressive toggle write ONLY their
+    // band's params.
     juceInit();
     accent::AudioProcessor proc;
-    for (float f : { 150.0f, 500.0f, 1500.0f, 5000.0f, 12000.0f })
+    for (float f : { 150.0f, 500.0f, 1500.0f })
         REQUIRE(accent::params::insertCrossoverNode(proc.apvts, f));
     accent::gui::BandArea area(proc.apvts, proc.shared);
     area.pollBandTopology();
-    REQUIRE(area.stripCount() == 6);
-    for (int k = 0; k <= 5; ++k) {
+    REQUIRE(area.stripCount() == 4);
+    for (int k = 0; k <= 3; ++k) {
         auto* strip = area.strip(k);
         REQUIRE(strip != nullptr);
         REQUIRE(strip->band() == k);
@@ -1115,19 +1118,19 @@ TEST_CASE("4m2: static strip commits touch only their own band", "[proc][4m2]") 
             REQUIRE(procBandRelax(proc, b) == aggrBefore[b]);
         }
     }
-    std::printf("4m2-static | 6 strips write only their own band, others byte-identical\n");
+    std::printf("4m2-static | 4 strips write only their own band, others byte-identical\n");
 }
 
 TEST_CASE("4m2: strips follow node add/remove", "[proc][4m2]") {
-    // Count tracks bands 1..6; every strip addresses its own slot; removal
-    // shrinks the row back.
+    // Count tracks bands 1..4 (4N17 cap); every strip addresses its own
+    // slot; the fourth crossover is refused; removal shrinks the row back.
     juceInit();
     accent::AudioProcessor proc;
     accent::gui::BandArea area(proc.apvts, proc.shared);
     area.pollBandTopology();
     REQUIRE(area.stripCount() == 1); // zero nodes = single band
-    const float freqs[5] = { 150.0f, 500.0f, 1500.0f, 5000.0f, 12000.0f };
-    for (int n = 0; n < 5; ++n) {
+    const float freqs[3] = { 150.0f, 500.0f, 1500.0f };
+    for (int n = 0; n < 3; ++n) {
         REQUIRE(accent::params::insertCrossoverNode(proc.apvts, freqs[n]));
         area.pollBandTopology();
         REQUIRE(area.stripCount() == n + 2);
@@ -1141,15 +1144,18 @@ TEST_CASE("4m2: strips follow node add/remove", "[proc][4m2]") {
             REQUIRE(procBandAtk(proc, k) == v);
         }
     }
-    REQUIRE(area.stripCount() == 6);
-    REQUIRE(area.strip(6) == nullptr); // out of range, no crash
+    REQUIRE(area.stripCount() == 4);
+    REQUIRE(!accent::params::insertCrossoverNode(proc.apvts, 5000.0f)); // 4th refused
+    area.pollBandTopology();
+    REQUIRE(area.stripCount() == 4);
+    REQUIRE(area.strip(4) == nullptr); // out of range, no crash
     REQUIRE(area.strip(-1) == nullptr);
-    for (int n = 5; n > 0; --n) {
+    for (int n = 3; n > 0; --n) {
         REQUIRE(accent::params::removeCrossoverNode(proc.apvts, 0));
         area.pollBandTopology();
         REQUIRE(area.stripCount() == n);
     }
-    std::printf("4m2-topology | strips 1..6 on add, back down on remove, slots exact\n");
+    std::printf("4m2-topology | strips 1..4 on add, 4th refused, back down on remove\n");
 }
 
 TEST_CASE("4m2: mid-drag topology change ends the gesture cleanly", "[proc][4m2]") {
@@ -1293,7 +1299,8 @@ TEST_CASE("4m2: multi-strip commits + band GR readout", "[proc][4m2]") {
     // drive the existing 30 Hz timer manually. Shape (ported faithfully
     // from the global readout): engages to the held value, steps down
     // through decaying tails, rests near floor on silence, re-engages.
-    auto* lane = &area.strip(2)->attackBox();
+    auto* lane = &area.strip(2)->sustainBox();
+    lane->setDb(24.0f); // 4N19: share 1.0 — readout tracks the raw magnitude
     proc.shared.bandGainDb[2].store(7.5f);
     for (int t = 0; t < 100; ++t)
         lane->timerCallback();
@@ -1321,13 +1328,13 @@ TEST_CASE("4m2: multi-strip commits + band GR readout", "[proc][4m2]") {
 TEST_CASE("4m3: listen cycle writes only its band in tri-state order", "[proc][4m3]") {
     juceInit();
     accent::AudioProcessor proc;
-    for (float f : { 150.0f, 500.0f, 1500.0f, 5000.0f, 12000.0f })
+    for (float f : { 150.0f, 500.0f, 1500.0f })
         REQUIRE(accent::params::insertCrossoverNode(proc.apvts, f));
     accent::gui::BandArea area(proc.apvts, proc.shared);
     area.pollBandTopology();
-    REQUIRE(area.stripCount() == 6);
+    REQUIRE(area.stripCount() == 4); // 4N17 capped max
     using LS = accent::gui::ListenButton::State;
-    for (int k = 0; k <= 5; ++k) {
+    for (int k = 0; k <= 3; ++k) {
         auto* strip = area.strip(k);
         REQUIRE(strip != nullptr);
         bool soloBefore[6]{}, muteBefore[6]{};
@@ -1355,7 +1362,289 @@ TEST_CASE("4m3: listen cycle writes only its band in tri-state order", "[proc][4
             REQUIRE(procBandMute(proc, b) == muteBefore[b]);
         }
     }
-    std::printf("4m3-cycle | 6 strips OFF->SOLO->MUTE->OFF, own band only\n");
+    std::printf("4m3-cycle | 4 strips OFF->SOLO->MUTE->OFF, own band only\n");
+}
+
+TEST_CASE("4n19: GR readout lane isolation, no cross-feed", "[proc][4n19]") {
+    juceInit();
+    accent::AudioProcessor proc;
+    // 4N21: the share path (bandGainDb source) runs in multiband mode —
+    // one inserted node puts the case there. Zero-node (legacy) exact
+    // lane-local source is case 4n21.
+    REQUIRE(accent::params::insertCrossoverNode(proc.apvts, 150.0f));
+    accent::gui::BandArea area(proc.apvts, proc.shared);
+    area.pollBandTopology();
+    REQUIRE(area.stripCount() == 2);
+    auto* st = area.strip(0);
+    auto& atk = st->attackBox();
+    auto& sus = st->sustainBox();
+
+    // One full peak-pick cycle per readout probe (30-tick interval window).
+    auto cycle = [](accent::gui::TransientBox& b) {
+        for (int i = 0; i < 32; ++i)
+            b.timerCallback();
+    };
+    // Existing hold+fade continues showing the lane's OWN last value for a
+    // while after it goes quiet (~1 s hold + fade at 30 Hz); letting those
+    // ticks run out leaves the readout invisible (its "neutral display").
+    auto rest = [](accent::gui::TransientBox& b) {
+        for (int i = 0; i < 160; ++i)
+            b.timerCallback();
+    };
+    auto neutral = [](accent::gui::TransientBox& b) {
+        return !b.bandReadoutVisible();
+    };
+
+    // 1) Both neutral, band magnitude driven by "the other" module: each
+    //    lane stays at its neutral display (the reported cross-feed bug).
+    proc.shared.bandGainDb[0].store(6.0f, std::memory_order_release);
+    cycle(atk); cycle(sus);
+    std::printf("4n19-both-neutral | atk %.3f sus %.3f (both <0.05)\n",
+                atk.bandGrDbShown(), sus.bandGrDbShown());
+    REQUIRE(neutral(atk));
+    REQUIRE(neutral(sus));
+
+    // 2) Attack-only active: attack readout follows the band magnitude
+    //    through its own share; sustain stays neutral (no cross-feed).
+    atk.setDb(12.0f); // share 0.5 -> readout target 3.0 dB
+    cycle(atk); cycle(sus);
+    std::printf("4n19-atk-only | atk %.3f sus %.3f\n",
+                atk.bandGrDbShown(), sus.bandGrDbShown());
+    REQUIRE(atk.bandGrDbShown() >= 1.0f);
+    REQUIRE(neutral(sus));
+
+    // 3) Reverse: attack resets to neutral (own commit path, old value
+    //    fades through the existing hold), sustain activates alone.
+    atk.setDb(0.0f);
+    sus.setDb(-12.0f);
+    rest(atk);
+    cycle(atk); cycle(sus);
+    std::printf("4n19-sus-only | atk %.3f sus %.3f\n",
+                atk.bandGrDbShown(), sus.bandGrDbShown());
+    REQUIRE(neutral(atk));
+    REQUIRE(sus.bandGrDbShown() >= 1.0f);
+
+    // 4) Both active: each readout follows its own envelope independently.
+    atk.setDb(15.0f);  // attack ceiling: share 15/24 -> target 3.75 dB
+    sus.setDb(-24.0f); // share 1.0 -> target 6.0 dB
+    cycle(atk); cycle(atk); cycle(sus); // full window after the rise
+    std::printf("4n19-both-active | atk %.3f sus %.3f (independent)\n",
+                atk.bandGrDbShown(), sus.bandGrDbShown());
+    REQUIRE(atk.bandGrDbShown() >= 2.5f);
+    REQUIRE(sus.bandGrDbShown() >= 4.0f);
+
+    // 5) Rate sweep 44.1/48/96 kHz: the lane readout path is rate-free
+    //    (dB magnitudes + param share only); verify both-neutral and
+    //    attack-only behavior at each prepared rate.
+    atk.setDb(0.0f);
+    sus.setDb(0.0f);
+    rest(atk); rest(sus);
+    REQUIRE(neutral(atk));
+    REQUIRE(neutral(sus));
+    for (const double sr : { 44100.0, 48000.0, 96000.0 }) {
+        proc.prepareToPlay(sr, 512);
+        proc.shared.bandGainDb[0].store(6.0f, std::memory_order_release);
+        cycle(atk); cycle(sus);
+        REQUIRE(neutral(sus)); // no cross-feed at any rate
+        atk.setDb(12.0f);
+        cycle(atk); cycle(sus);
+        REQUIRE(atk.bandGrDbShown() >= 1.0f);
+        REQUIRE(neutral(sus));
+    }
+    std::printf("4n19-done | isolation holds in all states at all rates\n");
+}
+
+TEST_CASE("4n21: single-band numeric readout == multi-band", "[proc][4n21]") {
+    juceInit();
+    accent::AudioProcessor proc;
+    GestureLog gestures;
+    proc.addListener(&gestures);
+    accent::gui::BandArea area(proc.apvts, proc.shared);
+    area.setSize(1000, 612);
+    area.setVisible(true);
+    area.pollBandTopology(); // zero nodes: single strip, band 0
+    REQUIRE(area.stripCount() == 1);
+    auto* strip = area.strip(0);
+    auto& atk = strip->attackBox();
+    auto& sus = strip->sustainBox();
+
+    // One peak-pick window (30-tick interval) + smoothing converge.
+    auto cycle = [](accent::gui::TransientBox& b) {
+        for (int i = 0; i < 32; ++i)
+            b.timerCallback();
+    };
+
+    // (a) Attack active alone: legacy single-band source is the exact
+    //     lane-local applied magnitude already feeding the graphical meter
+    //     (attackProcDb); sustain stays neutral — the same no-cross-feed
+    //     contract as 4N19, now also in zero-node mode.
+    atk.setDb(12.0f); // non-neutral (param must shape)
+    proc.shared.attackProcDb.store(-10.0f, std::memory_order_release);
+    cycle(atk); cycle(sus);
+    std::printf("4n21-atk | single-band atk %.3f (target %.1f)\n",
+                atk.bandGrDbShown(), 10.0f);
+    REQUIRE(atk.bandReadoutVisible());
+    REQUIRE(std::fabs(atk.bandGrDbShown() - 10.0f) <= 1.0f);
+    REQUIRE(!sus.bandReadoutVisible()); // neutral lane stays neutral
+    // Real-tree sanity: component exists, live, non-empty and in-card.
+    REQUIRE(atk.isVisible());
+    REQUIRE(!atk.getLocalBounds().isEmpty());
+    REQUIRE(strip->getLocalBounds().contains(atk.getBounds().getCentre()));
+    REQUIRE(accent::params::insertCrossoverNode(proc.apvts, 150.0f));
+
+    // (b) 1 -> 2 live transition: lanes rebind per 4E; the multiband share
+    //     path (bandGainDb source) takes over with identical visibility
+    //     rules — no regression from 4N19.
+    area.pollBandTopology();
+    REQUIRE(area.stripCount() == 2);
+    auto* st0 = area.strip(0);
+    auto& atk0 = st0->attackBox();
+    auto& sus0 = st0->sustainBox();
+    proc.shared.bandGainDb[0].store(8.0f, std::memory_order_release);
+    proc.shared.attackProcDb.store(0.0f, std::memory_order_release);
+    cycle(atk0); cycle(sus0);
+    std::printf("4n21-2band | atk0 %.3f (target %.1f)\n",
+                atk0.bandGrDbShown(), 4.0f);
+    REQUIRE(atk0.bandReadoutVisible());
+    REQUIRE(std::fabs(atk0.bandGrDbShown() - 4.0f) <= 1.0f); // 8 x 12/24 share
+    REQUIRE(!sus0.bandReadoutVisible());
+
+    // (c) 2 -> 1 live transition: removal rebuilds to the legacy source;
+    //     the remaining band's numeric readout survives (visible again).
+    REQUIRE(accent::params::removeCrossoverNode(proc.apvts, 0));
+    area.pollBandTopology();
+    REQUIRE(area.stripCount() == 1);
+    auto* st1 = area.strip(0);
+    auto& atkR = st1->attackBox();
+    auto& susR = st1->sustainBox();
+    atkR.setDb(12.0f); // re-assert non-neutral after rebind
+    proc.shared.attackProcDb.store(-6.0f, std::memory_order_release);
+    cycle(atkR); cycle(susR);
+    std::printf("4n21-back | single-band atk %.3f after removal\n",
+                atkR.bandGrDbShown());
+    REQUIRE(atkR.bandReadoutVisible());
+    REQUIRE(std::fabs(atkR.bandGrDbShown() - 6.0f) <= 1.0f);
+    REQUIRE(!susR.bandReadoutVisible());
+    // Neutral lane never shows in legacy mode either (4N19 parity).
+    atkR.setDb(0.0f);
+    proc.shared.attackProcDb.store(-6.0f, std::memory_order_release);
+    for (int i = 0; i < 160; ++i) // hold+fade fully elapses
+        atkR.timerCallback();
+    REQUIRE(!atkR.bandReadoutVisible());
+    std::printf("4n21-neutral | neutral lane invisible again\n");
+    REQUIRE(gestures.events.empty()); // readout path opens no gestures
+    proc.removeListener(&gestures);
+}
+
+TEST_CASE("4n22: explicit sign + 100%-full-travel display", "[proc][4n22]") {
+    juceInit();
+    accent::AudioProcessor proc;
+    GestureLog gestures;
+    proc.addListener(&gestures);
+    accent::gui::BandArea area(proc.apvts, proc.shared);
+    area.setSize(1000, 612);
+    area.setVisible(true);
+    area.pollBandTopology(); // zero nodes: single strip, band 0
+    REQUIRE(area.stripCount() == 1);
+    auto* strip = area.strip(0);
+    auto& atk = strip->attackBox();
+    auto& sus = strip->sustainBox();
+
+    auto cycle = [](accent::gui::TransientBox& b) {
+        for (int i = 0; i < 32; ++i)
+            b.timerCallback();
+    };
+
+    // (a) Change B: knob/percent display, full travel == 100 %. Underlying
+    //     param values/ranges stay untouched (census pinned in [params][4f]).
+    atk.setDb(15.0f);
+    REQUIRE(atk.getDisplayValue() == "+100 %");
+    atk.setDb(7.5f); // mid-travel proportionality: 50 % of +/-15 dB == 7.5 dB
+    REQUIRE(atk.getDisplayValue() == "+50 %");
+    atk.setDb(-15.0f);
+    REQUIRE(atk.getDisplayValue() == "-100 %");
+    atk.setDb(0.0f); // neutral: no sign on zero
+    REQUIRE(atk.getDisplayValue() == "0 %");
+    sus.setDb(24.0f);
+    REQUIRE(sus.getDisplayValue() == "+100 %");
+    sus.setDb(-24.0f);
+    REQUIRE(sus.getDisplayValue() == "-100 %");
+    sus.setDb(12.0f); // 50 % of +/-24 dB == 12 dB
+    REQUIRE(sus.getDisplayValue() == "+50 %");
+
+    // (b) Typed commit round-trips through the same percent text function
+    //     (HoverTooltip value editor path): sign optional, spacing
+    //     optional; out-of-range hits the existing clamp, no new clamp.
+    //     (getDb is private — read back through the APVTS raw parameter.)
+    auto laneDb = [&](const juce::String& id) {
+        return proc.apvts.getRawParameterValue(id)->load();
+    };
+    atk.setDisplayText("50 %");
+    REQUIRE(std::fabs(laneDb(accent::params::ids::bandAttack(0)) - 7.5f) <= 1e-4f);
+    atk.setDisplayText("+50%");
+    REQUIRE(std::fabs(laneDb(accent::params::ids::bandAttack(0)) - 7.5f) <= 1e-4f);
+    atk.setDisplayText("-37 %");
+    REQUIRE(std::fabs(laneDb(accent::params::ids::bandAttack(0)) + 5.55f) <= 1e-4f); // -37 % = -5.55 dB
+    atk.setDisplayText("-37%");
+    REQUIRE(std::fabs(laneDb(accent::params::ids::bandAttack(0)) + 5.55f) <= 1e-4f);
+    atk.setDisplayText("300 %"); // out-of-range -> existing 0..1 clamp
+    REQUIRE(std::fabs(laneDb(accent::params::ids::bandAttack(0)) - 15.0f) <= 1e-4f);
+    sus.setDisplayText("100 %");
+    REQUIRE(std::fabs(laneDb(accent::params::ids::bandSustain(0)) - 24.0f) <= 1e-4f);
+    sus.setDisplayText("-100 %");
+    REQUIRE(std::fabs(laneDb(accent::params::ids::bandSustain(0)) + 24.0f) <= 1e-4f);
+
+    // (c) Change A on the GR readout: explicit sign follows the effective
+    //     value (legacy per-module procDb here — signed), text stays dB.
+    atk.setDb(12.0f);            // non-neutral: the lane shapes
+    sus.setDb(12.0f);
+    proc.shared.attackProcDb.store(-10.0f, std::memory_order_release);
+    proc.shared.sustainProcDb.store(8.0f, std::memory_order_release);
+    cycle(atk);
+    cycle(sus);
+    REQUIRE(atk.bandReadoutVisible());
+    REQUIRE(std::fabs(atk.bandGrDbShown() - 10.0f) <= 1.0f);
+    REQUIRE(atk.bandGrDbShownSign() < 0.0f); // reduction shows "-"
+    REQUIRE(sus.bandReadoutVisible());
+    REQUIRE(std::fabs(sus.bandGrDbShown() - 8.0f) <= 1.0f);
+    REQUIRE(sus.bandGrDbShownSign() > 0.0f); // gain shows "+"
+    // Captured before the (d) topology rebuild: the old lane references
+    // dangle once the strips rebuild (4E ownership).
+    const float legacyAtkShown = atk.bandGrDbShown();
+    const float legacyAtkSign = atk.bandGrDbShownSign();
+    const float legacySusShown = sus.bandGrDbShown();
+    const float legacySusSign = sus.bandGrDbShownSign();
+
+    // (d) Multiband: the bandGainDb source publishes magnitude (>= 0), so
+    //     the signed display reads "+" by construction (deviation
+    //     documented: per-band signed meters would need new DSP state).
+    REQUIRE(accent::params::insertCrossoverNode(proc.apvts, 150.0f));
+    area.pollBandTopology();
+    REQUIRE(area.stripCount() == 2);
+    auto* st0 = area.strip(0);
+    auto& atk0 = st0->attackBox();
+    proc.shared.attackProcDb.store(0.0f, std::memory_order_release);
+    proc.shared.sustainProcDb.store(0.0f, std::memory_order_release);
+    proc.shared.bandGainDb[0].store(8.0f, std::memory_order_release);
+    cycle(atk0);
+    REQUIRE(atk0.bandReadoutVisible());
+    REQUIRE(std::fabs(atk0.bandGrDbShown() - 4.0f) <= 1.0f); // 8 x 12/24 share
+    REQUIRE(atk0.bandGrDbShownSign() > 0.0f);
+
+    // (e) 4N19 gating untouched: neutral lane never paints (hidden, not
+    //     "0.0 dB"), and the readout path opens no gestures.
+    atk0.setDb(0.0f);
+    for (int i = 0; i < 160; ++i) // hold+fade fully elapses
+        atk0.timerCallback();
+    REQUIRE(!atk0.bandReadoutVisible());
+    REQUIRE(gestures.events.empty());
+    proc.removeListener(&gestures);
+
+    std::printf("4n22-done | atk %.1f sign %.0f, sus %.1f sign %.0f, "
+                "atk0 %.1f sign %.0f\n",
+                legacyAtkShown, legacyAtkSign,
+                legacySusShown, legacySusSign,
+                atk0.bandGrDbShown(), atk0.bandGrDbShownSign());
 }
 
 TEST_CASE("4m3: aggressive toggle flips only its band flag", "[proc][4m3]") {
@@ -1628,12 +1917,13 @@ TEST_CASE("4n8: Normal and Solo share artwork, Mute adds strike", "[proc][4n8]")
 }
 
 // ---------------------------------------------------------------------------
-// Step 4N12: band-icon refinements. Headless production-path renders
-// (SoftwareImageType, 30x26, 4N8 pattern) + live strip layout.
-// Structural quantities only, no goldens: Bypass stroke topology (stub
-// through an open gap, ring, slash tips alone), same glyph geometry in
-// both bypass states, bolt tight == 23 px design, speaker pinned +1 px,
-// column side padding 1 + 2 px (literals 32.8/1.4, round of 2.8).
+// Step 4N12: band-icon refinements (4N15: slash removed — plain power).
+// Headless production-path renders (SoftwareImageType, 30x26, 4N8
+// pattern) + live strip layout. Structural quantities only, no goldens:
+// Bypass stroke topology (stub through an open gap, ring, NO diagonal),
+// same glyph geometry in both bypass states, bolt tight == 23 px design,
+// speaker pinned +1 px, column side padding 1 + 2 px (literals 32.8/1.4,
+// round of 2.8).
 // ---------------------------------------------------------------------------
 
 namespace {
@@ -1702,9 +1992,10 @@ TEST_CASE("4n12: icon refinements — bypass topology, bolt 23px, speaker +1, pa
     REQUIRE(spk.getHeight() == H);
     REQUIRE(aggr.getWidth() == W);
     REQUIRE(aggr.getHeight() == H);
-    // --- Bypass topology (OFF render): stub shaft above the ring and
-    // through the open gap, ring present left/right/bottom, slash tips
-    // alone at both corners (2.3+ design px clear of ring and stub).
+    // --- Bypass topology (OFF render, 4N15 plain power): stub shaft above
+    // the ring and through the open gap, ring present left/right/bottom,
+    // NO diagonal (both mid-slash pixels sit 2+ design px clear of ring
+    // and stub — the 4N12 slash painted them).
     byp.setBypassed(false);
     const auto off = renderButton4n12(byp);
     REQUIRE(paintedAt4n12(off, 15, 5)); // stub above ring
@@ -1716,8 +2007,8 @@ TEST_CASE("4n12: icon refinements — bypass topology, bolt 23px, speaker +1, pa
     REQUIRE(paintedAt4n12(off, 8, 13)); // ring left
     REQUIRE(paintedAt4n12(off, 21, 13)); // ring right
     REQUIRE(paintedAt4n12(off, 15, 20)); // ring bottom
-    REQUIRE(paintedAt4n12(off, 9, 18)); // slash lower tip, alone
-    REQUIRE(paintedAt4n12(off, 20, 7)); // slash upper tip, alone
+    REQUIRE(!paintedAt4n12(off, 12, 16)); // slash gone: lower diagonal clean
+    REQUIRE(!paintedAt4n12(off, 16, 12)); // slash gone: upper diagonal clean
     // Same geometry both states: dim-grey glyph tight (OFF) vs dark
     // glyph tight (ON), within +-1 px — the ON glyph's soft edges blend
     // with the near-white chip and fall outside the dark band (core
@@ -1777,7 +2068,7 @@ TEST_CASE("4n12: icon refinements — bypass topology, bolt 23px, speaker +1, pa
         REQUIRE(colX + 33 - (byp.getX() + 30) == 2);
         REQUIRE(strip.sustainBox().getX() - colX == 36);
     }
-    std::printf("4n12-icons | bypass gap+stub+slash, bolt 23px, speaker +1, pad 1+2\n");
+    std::printf("4n12-icons | bypass gap+stub (slash removed 4N15), bolt 23px, speaker +1, pad 1+2\n");
 }
 
 // ---------------------------------------------------------------------------
@@ -1901,6 +2192,358 @@ TEST_CASE("4n13: bypass veil regions, hit-through, topology updates", "[proc][4n
     std::printf("4n13-veil | full/interval rects, hit-through, drag+remove live\n");
 }
 
+// ---------------------------------------------------------------------------
+// Step 4N16: double-click on the CURRENT expanded box body resets (it must
+// not add a crossover). Root cause: lanes grow their live bounds on
+// expansion but the fixed strip cards don't — points in the overflow
+// reach the fullscreen spectrum behind (background) instead of the lane.
+// The analyzer now consults the owner's live body table first and runs
+// the lane's existing reset once, consumed (no add/remove fall-through).
+// Headless scope: handler-level production dispatch (getComponentAt +
+// real mouseDoubleClick overrides — the OS peer hop is Reaper-only).
+// ---------------------------------------------------------------------------
+
+namespace {
+
+struct CountWrites4n16 : public juce::AudioProcessorValueTreeState::Listener {
+    int count = 0;
+    void parameterChanged(const juce::String&, float) override { ++count; }
+};
+
+// Full production dispatch for a double-click at area coords: deepest
+// component via hit-testing, then its real mouseDoubleClick override.
+void dblclickAt4n16(accent::gui::BandArea& area, juce::Point<int> pt) {
+    auto* target = area.getComponentAt(pt.x, pt.y);
+    REQUIRE(target != nullptr);
+    const auto lp = target->getLocalPoint(&area, pt);
+    static_cast<juce::Component&>(*target).mouseDoubleClick(
+        makePress(*target, lp.x, lp.y));
+}
+
+void snapBands4n16(accent::AudioProcessor& proc, float* a, float* s) {
+    for (int b = 0; b < 6; ++b) {
+        a[b] = procBandAtk(proc, b);
+        s[b] = procBandSus(proc, b);
+    }
+}
+
+} // namespace
+
+TEST_CASE("4n16: expanded body double-click resets, no crossover", "[proc][4n16]") {
+    juceInit();
+    // ---- 1 band: attack up, sustain down, mixed, shrink-back, gaps.
+    accent::AudioProcessor proc;
+    GestureLog gestures;
+    proc.addListener(&gestures);
+    CountWrites4n16 atkWrites;
+    proc.apvts.addParameterListener(accent::params::ids::bandAttack(0), &atkWrites);
+    accent::gui::BandArea area(proc.apvts, proc.shared);
+    area.setSize(1000, 612);
+    area.setVisible(true); // headless default is invisible (no peer)
+    area.pollBandTopology();
+    REQUIRE(area.stripCount() == 1);
+    REQUIRE(area.spectrum() != nullptr);
+    auto* strip = area.strip(0);
+    REQUIRE(strip != nullptr);
+    auto& atk = strip->attackBox();
+    auto& sus = strip->sustainBox();
+    const auto laneCentreX = [&](accent::gui::TransientBox& box) {
+        return strip->getX() + box.getX() + box.getWidth() / 2;
+    };
+    // Base-area reset (pre-task behavior, unchanged): direct lane path.
+    atk.setDb(9.0f);
+    {
+        const juce::Point<int> pt(laneCentreX(atk),
+                                  strip->getY() + atk.getHeight() / 2);
+        REQUIRE(area.getComponentAt(pt.x, pt.y) == &atk); // direct delivery
+        REQUIRE(area.transientBoxAt(pt) == &atk);
+        dblclickAt4n16(area, pt);
+        REQUIRE(procBandAtk(proc, 0) == 0.0f);
+    }
+    // Attack +15 (max up): probe 15 px above the strip — inside the live
+    // body, outside the card and the neutral region.
+    atk.setDb(15.0f);
+    const juce::Point<int> upPt(laneCentreX(atk), strip->getY() - 15);
+    REQUIRE(area.transientBoxAt(upPt) == &atk); // live body covers it
+    REQUIRE(area.getComponentAt(upPt.x, upPt.y) == area.spectrum()); // background receives
+    {
+        float a[6]{}, s[6]{};
+        snapBands4n16(proc, a, s);
+        const int writesBefore = atkWrites.count;
+        dblclickAt4n16(area, upPt);
+        REQUIRE(procBandAtk(proc, 0) == 0.0f); // reset once...
+        REQUIRE(atkWrites.count == writesBefore + 1); // ...exactly one write
+        REQUIRE(accent::params::enabledXoverCount(proc.apvts) == 0); // ...no node
+        for (int b = 1; b < 6; ++b) {
+            REQUIRE(procBandAtk(proc, b) == a[b]);
+            REQUIRE(procBandSus(proc, b) == s[b]);
+        }
+        REQUIRE(procBandSus(proc, 0) == s[0]); // other module untouched
+        REQUIRE(gestures.events.empty()); // no gestures opened/imbalanced
+    }
+    // Sustain -24 (max down): probe 15 px below the strip.
+    sus.setDb(-24.0f);
+    const juce::Point<int> dnPt(laneCentreX(sus), strip->getBottom() + 15);
+    REQUIRE(area.transientBoxAt(dnPt) == &sus);
+    REQUIRE(area.getComponentAt(dnPt.x, dnPt.y) == area.spectrum());
+    dblclickAt4n16(area, dnPt);
+    REQUIRE(procBandSus(proc, 0) == 0.0f);
+    REQUIRE(accent::params::enabledXoverCount(proc.apvts) == 0);
+    // Mixed-sign: both expanded — each resets from its own body only.
+    atk.setDb(15.0f);
+    sus.setDb(-24.0f);
+    dblclickAt4n16(area, juce::Point<int>(laneCentreX(atk), strip->getY() - 15));
+    REQUIRE(procBandAtk(proc, 0) == 0.0f);
+    REQUIRE(procBandSus(proc, 0) == -24.0f);
+    REQUIRE(accent::params::enabledXoverCount(proc.apvts) == 0);
+    dblclickAt4n16(area, juce::Point<int>(laneCentreX(sus), strip->getBottom() + 15));
+    REQUIRE(procBandSus(proc, 0) == 0.0f);
+    REQUIRE(accent::params::enabledXoverCount(proc.apvts) == 0);
+    REQUIRE(gestures.events.empty());
+    // Shrink-back: the same points are ordinary background again — the
+    // analyzer adds a node when allowed (no stale invisible hit area).
+    REQUIRE(area.transientBoxAt(upPt) == nullptr);
+    REQUIRE(area.transientBoxAt(dnPt) == nullptr);
+    dblclickAt4n16(area, upPt);
+    REQUIRE(accent::params::enabledXoverCount(proc.apvts) == 1);
+    // Gap between cards + just-outside-strip decorative zone: analyzer
+    // behavior (add while slots remain), never a reset.
+    {
+        float a[6]{}, s[6]{};
+        snapBands4n16(proc, a, s);
+        const juce::Point<int> haloPt(laneCentreX(atk), strip->getY() - 2);
+        REQUIRE(area.transientBoxAt(haloPt) == nullptr); // spill is not a body
+        dblclickAt4n16(area, haloPt);
+        REQUIRE(accent::params::enabledXoverCount(proc.apvts) == 2);
+        for (int b = 0; b < 6; ++b) {
+            REQUIRE(procBandAtk(proc, b) == a[b]);
+            REQUIRE(procBandSus(proc, b) == s[b]);
+        }
+    }
+    REQUIRE(gestures.events.empty());
+    proc.apvts.removeParameterListener(accent::params::ids::bandAttack(0), &atkWrites);
+    proc.removeListener(&gestures);
+    std::printf("4n16-1band | base+expanded reset once, mixed, shrink adds, halo adds\n");
+}
+
+TEST_CASE("4n16: expanded reset on edge bands, bypassed, resized", "[proc][4n16]") {
+    juceInit();
+    accent::AudioProcessor proc;
+    GestureLog gestures;
+    proc.addListener(&gestures);
+    accent::gui::BandArea area(proc.apvts, proc.shared);
+    area.setSize(1000, 612);
+    area.setVisible(true);
+    REQUIRE(accent::params::insertCrossoverNode(proc.apvts, 150.0f));
+    REQUIRE(accent::params::insertCrossoverNode(proc.apvts, 2500.0f));
+    area.pollBandTopology();
+    REQUIRE(area.stripCount() == 3);
+    auto bodyProbeUp = [&](accent::gui::BandStrip* st) {
+        auto& box = st->attackBox();
+        return juce::Point<int>(st->getX() + box.getX() + box.getWidth() / 2,
+                                st->getY() - 15);
+    };
+    // First edge band (0) expanded up.
+    {
+        auto* st = area.strip(0);
+        st->attackBox().setDb(15.0f);
+        const auto pt = bodyProbeUp(st);
+        REQUIRE(area.transientBoxAt(pt) == &st->attackBox());
+        REQUIRE(area.getComponentAt(pt.x, pt.y) == area.spectrum());
+        dblclickAt4n16(area, pt);
+        REQUIRE(procBandAtk(proc, 0) == 0.0f);
+        REQUIRE(procBandSus(proc, 0) == 0.0f);
+        REQUIRE(accent::params::enabledXoverCount(proc.apvts) == 2);
+    }
+    // Last edge band (2) expanded up.
+    {
+        auto* st = area.strip(2);
+        st->attackBox().setDb(15.0f);
+        const auto pt = bodyProbeUp(st);
+        REQUIRE(area.transientBoxAt(pt) == &st->attackBox());
+        dblclickAt4n16(area, pt);
+        REQUIRE(procBandAtk(proc, 2) == 0.0f);
+        REQUIRE(accent::params::enabledXoverCount(proc.apvts) == 2);
+    }
+    // Bypassed middle band (veil is mouse-transparent by 4N13 construction —
+    // no veil in this hierarchy): reset works, Enabled stays bypassed.
+    {
+        auto* st = area.strip(1);
+        st->attackBox().setDb(12.0f); // expand first: setDb re-enables...
+        setBandBool(proc, accent::params::ids::bandEnabled(1), false); // ...then bypass
+        REQUIRE(!procBandEnabled(proc, 1));
+        const auto pt = bodyProbeUp(st);
+        REQUIRE(area.transientBoxAt(pt) == &st->attackBox());
+        dblclickAt4n16(area, pt);
+        REQUIRE(procBandAtk(proc, 1) == 0.0f);
+        REQUIRE(!procBandEnabled(proc, 1)); // existing behavior: reset keeps bypass
+        REQUIRE(procBandAtk(proc, 0) == 0.0f);
+        REQUIRE(procBandAtk(proc, 2) == 0.0f);
+        REQUIRE(accent::params::enabledXoverCount(proc.apvts) == 2);
+        setBandBool(proc, accent::params::ids::bandEnabled(1), true);
+    }
+    // Resized editor: live geometry re-read, same behavior.
+    area.setSize(800, 540);
+    {
+        auto* st = area.strip(0);
+        st->sustainBox().setDb(-24.0f);
+        auto& box = st->sustainBox();
+        const juce::Point<int> pt(st->getX() + box.getX() + box.getWidth() / 2,
+                                  st->getBottom() + 15);
+        REQUIRE(area.transientBoxAt(pt) == &box);
+        dblclickAt4n16(area, pt);
+        REQUIRE(procBandSus(proc, 0) == 0.0f);
+        REQUIRE(accent::params::enabledXoverCount(proc.apvts) == 2);
+    }
+    REQUIRE(gestures.events.empty());
+    proc.removeListener(&gestures);
+    std::printf("4n16-edges | first/last/bypassed/resized expanded reset\n");
+}
+
+// ---------------------------------------------------------------------------
+// Step 4N20: drag initiation over the LIVE expanded lane body. Points the
+// background receives (expanded overflow beyond the strip card) resolve
+// against live lane bounds first and forward through the lane's own drag
+// path (one gesture, no parallel state); neutral bodies revert the region
+// to analyzer behavior automatically.
+// ---------------------------------------------------------------------------
+
+TEST_CASE("4n20: background drag starts on expanded lane body", "[proc][4n20]") {
+    juceInit();
+    accent::AudioProcessor proc;
+    GestureLog gestures;
+    proc.addListener(&gestures);
+    accent::gui::BandArea area(proc.apvts, proc.shared);
+    area.setSize(1000, 612);
+    area.setVisible(true);
+    area.pollBandTopology();
+    REQUIRE(area.stripCount() == 1);
+    auto* strip = area.strip(0);
+    auto& atk = strip->attackBox();
+    auto& sus = strip->sustainBox();
+    auto* an = area.spectrum();
+    const int idxA0 = procParamIndex(proc, accent::params::ids::bandAttack(0));
+    const int idxS0 = procParamIndex(proc, accent::params::ids::bandSustain(0));
+    REQUIRE(idxA0 >= 0);
+    REQUIRE(idxS0 >= 0);
+    // Headless driver: synth dispatch on the background component — the
+    // production route for overflow points (equality asserted before each
+    // drag). Positions are consistent local==screen (makePress pattern).
+    auto bgDrag = [&](int x, int y, int dyTo) {
+        an->mouseDown(makePress(*an, x, y));
+        an->mouseDrag(makePress(*an, x, dyTo));
+        an->mouseUp(makePress(*an, x, dyTo));
+    };
+
+    // 1) Attack expanded to ceiling: drag DOWN 50 px from the overflow
+    //    region = -6 dB => 9.0 dB committed.
+    atk.setDb(15.0f);
+    const int ax = strip->getX() + atk.getX() + atk.getWidth() / 2;
+    const juce::Point<int> upPt(ax, strip->getY() - 15);
+    REQUIRE(area.transientBoxAt(upPt) == &atk);       // live body covers it
+    REQUIRE(area.getComponentAt(upPt.x, upPt.y) == an); // background receives
+    float aSnap[6]{}, sSnap[6]{};
+    snapBands4n16(proc, aSnap, sSnap);
+    bgDrag(upPt.x, upPt.y, upPt.y + 50);
+    REQUIRE(procBandAtk(proc, 0) == 9.0f);
+    REQUIRE(gestures.events.size() == 2); // one begin + one end
+    REQUIRE(gestures.events[0].begin == true);
+    REQUIRE(gestures.events[0].index == idxA0);
+    REQUIRE(gestures.events[1].begin == false);
+    REQUIRE(gestures.events[1].index == idxA0);
+    for (int b = 0; b < 6; ++b) {
+        if (b != 0) {
+            REQUIRE(procBandAtk(proc, b) == aSnap[b]);
+            REQUIRE(procBandSus(proc, b) == sSnap[b]);
+        }
+    }
+    REQUIRE(procBandSus(proc, 0) == sSnap[0]); // sustain untouched (no cross-feed)
+    REQUIRE(accent::params::enabledXoverCount(proc.apvts) == 0); // no add/remove
+    std::printf("4n20-atk | overflow drag = one gesture, own param only\n");
+
+    // 2) Sustain expanded to floor: drag UP 125 px from below the card
+    //    => +24 dB (half the 48 dB span, exact) => lands on neutral 0 dB.
+    sus.setDb(-24.0f);
+    const int sx = strip->getX() + sus.getX() + sus.getWidth() / 2;
+    const juce::Point<int> dnPt(sx, strip->getBottom() + 15);
+    REQUIRE(area.transientBoxAt(dnPt) == &sus);
+    REQUIRE(area.getComponentAt(dnPt.x, dnPt.y) == an);
+    aSnap[0] = procBandAtk(proc, 0);
+    snapBands4n16(proc, aSnap, sSnap);
+    bgDrag(dnPt.x, dnPt.y, dnPt.y - 125);
+    REQUIRE(procBandSus(proc, 0) == 0.0f);
+    REQUIRE(gestures.events.size() == 4); // then a balanced second gesture
+    REQUIRE(gestures.events[2].begin == true);
+    REQUIRE(gestures.events[2].index == idxS0);
+    REQUIRE(gestures.events[3].begin == false);
+    REQUIRE(gestures.events[3].index == idxS0);
+    REQUIRE(procBandAtk(proc, 0) == aSnap[0]); // attack untouched
+    std::printf("4n20-sus | mirrored direction, own param only\n");
+
+    // 3) Shrink-back: neutral body leaves the region to the analyzer.
+    atk.setDb(0.0f);
+    sus.setDb(0.0f);
+    REQUIRE(area.transientBoxAt(upPt) == nullptr); // reverted (4n16 parity)
+    bgDrag(upPt.x, upPt.y, upPt.y);               // plain click, no move
+    REQUIRE(an->getSelectedBand() == 0); // analyzer click action, no drag
+    REQUIRE(gestures.events.size() == 4); // no new gesture
+    REQUIRE(procBandAtk(proc, 0) == 0.0f);
+    REQUIRE(procBandSus(proc, 0) == 0.0f);
+    std::printf("4n20-shrink | neutral region returns to analyzer action\n");
+    proc.removeListener(&gestures);
+}
+
+TEST_CASE("4n16: four bands (capped max), node deny preserved", "[proc][4n16]") {
+    juceInit();
+    accent::AudioProcessor proc;
+    GestureLog gestures;
+    proc.addListener(&gestures);
+    accent::gui::BandArea area(proc.apvts, proc.shared);
+    area.setSize(1000, 612);
+    area.setVisible(true);
+    for (float f : { 150.0f, 500.0f, 1500.0f })
+        REQUIRE(accent::params::insertCrossoverNode(proc.apvts, f));
+    area.pollBandTopology();
+    REQUIRE(area.stripCount() == 4); // 4N17 capped max
+    // Edge bands expanded: body probes reset, topology untouched.
+    for (int k : { 0, 3 }) {
+        auto* st = area.strip(k);
+        REQUIRE(st != nullptr);
+        st->attackBox().setDb(15.0f);
+        auto& box = st->attackBox();
+        const juce::Point<int> pt(st->getX() + box.getX() + box.getWidth() / 2,
+                                  st->getY() - 15);
+        REQUIRE(area.transientBoxAt(pt) == &box);
+        REQUIRE(area.getComponentAt(pt.x, pt.y) == area.spectrum());
+        dblclickAt4n16(area, pt);
+        REQUIRE(procBandAtk(proc, k) == 0.0f);
+        REQUIRE(accent::params::enabledXoverCount(proc.apvts) == 3);
+    }
+    // Node positions outside bodies never reset: full house (3 nodes), so
+    // the analyzer takes the deny path. Headless limit (documented): the
+    // node-marker cache fills only while showing (peer-gated timer), so a
+    // headless hitNode always misses — live node REMOVE stays Reaper-only.
+    // What this pins: no forward misfire on node points (values, topology
+    // and gestures all unchanged, no crash).
+    {
+        float a[6]{}, s[6]{};
+        snapBands4n16(proc, a, s);
+        const int nodeX = (int)(accent::dsp::freqToNorm(500.0) * 1000.0);
+        const juce::Point<int> pt(nodeX, 8); // top edge: outside all bodies
+        REQUIRE(area.transientBoxAt(pt) == nullptr);
+        REQUIRE(area.getComponentAt(pt.x, pt.y) == area.spectrum());
+        dblclickAt4n16(area, pt);
+        for (int b = 0; b < 6; ++b) {
+            REQUIRE(procBandAtk(proc, b) == a[b]);
+            REQUIRE(procBandSus(proc, b) == s[b]);
+        }
+        REQUIRE(accent::params::enabledXoverCount(proc.apvts) == 3);
+    }
+    REQUIRE(gestures.events.empty());
+    proc.removeListener(&gestures);
+    std::printf("4n16-four | edge resets, node points never reset\n");
+}
+
 
 
 // ---------------------------------------------------------------------------
@@ -1946,11 +2589,11 @@ void requireFullBand(accent::AudioProcessor& proc, int b,
 TEST_CASE("4n9: bypass touches only its band Enabled, values stored", "[proc][4n9]") {
     juceInit();
     accent::AudioProcessor proc;
-    for (float f : { 150.0f, 500.0f, 1500.0f, 5000.0f, 12000.0f })
+    for (float f : { 150.0f, 500.0f, 1500.0f })
         REQUIRE(accent::params::insertCrossoverNode(proc.apvts, f));
     accent::gui::BandArea area(proc.apvts, proc.shared);
     area.pollBandTopology();
-    REQUIRE(area.stripCount() == 6);
+    REQUIRE(area.stripCount() == 4); // 4N17 capped max
     GestureLog log;
     proc.addListener(&log);
     // Distinct values everywhere (stored-vs-touched distinguishable).
@@ -1959,7 +2602,7 @@ TEST_CASE("4n9: bypass touches only its band Enabled, values stored", "[proc][4n
                                                -(1.0f + (float)b), true,
                                                b == 1, b == 2, b == 3);
     log.events.clear();
-    for (int k = 0; k <= 5; ++k) {
+    for (int k = 0; k <= 3; ++k) {
         auto* strip = area.strip(k);
         REQUIRE(strip != nullptr);
         FullBandVals before[6]{};
@@ -2001,7 +2644,7 @@ TEST_CASE("4n9: bypass touches only its band Enabled, values stored", "[proc][4n
     REQUIRE(procBandEnabled(dst, 4) == false);
     proc.removeListener(&log);
     dst.releaseResources();
-    std::printf("4n9-cycle | 6 bands bypass own Enabled only, values stored, sync all paths\n");
+    std::printf("4n9-cycle | 4 bands bypass own Enabled only, values stored, sync all paths\n");
 }
 
 TEST_CASE("4n9: knob commit re-enables a bypassed band (kept behaviour)", "[proc][4n9]") {
@@ -2425,13 +3068,12 @@ void setXoverHz4n3(accent::AudioProcessor& proc, int slot, float hz) {
 
 } // namespace
 
-TEST_CASE("4n3: cards sit on log-band centres, topologies 1..6", "[proc][4n3]") {
+TEST_CASE("4n3: cards sit on log-band centres, topologies 1..4", "[proc][4n3]") {
     juceInit();
     constexpr int W = 1000, H = 612; // default editor size
+    // 4N17: at most 3 nodes (4 bands) — 4+/5-node configs refused by policy.
     const std::vector<std::vector<float>> cfgs = {
-        {}, { 150.0f }, { 150.0f, 2500.0f }, { 150.0f, 600.0f, 2500.0f }, { 150.0f, 500.0f, 1500.0f, 5000.0f },
-        { 150.0f, 400.0f, 1000.0f, 3000.0f, 9000.0f },
-        { 60.0f, 200.0f, 800.0f, 3200.0f, 12000.0f },
+        {}, { 150.0f }, { 150.0f, 2500.0f }, { 150.0f, 600.0f, 2500.0f },
     };
     for (const auto& nodes : cfgs) {
         accent::AudioProcessor proc;
@@ -2478,13 +3120,11 @@ TEST_CASE("4n3: cards sit on log-band centres, topologies 1..6", "[proc][4n3]") 
 }
 
 TEST_CASE("4n3: no card overlap on standard spacings", "[proc][4n3]") {
-    // The dense 6-band config is excluded (documented min-clamp touch of
-    // the edge-clamped top card — covered by centres/bounds above).
+    // 4N17: 4+/5-node configs refused by policy (1..4 bands only).
     juceInit();
     constexpr int W = 1000, H = 612;
     const std::vector<std::vector<float>> cfgs = {
-        {}, { 150.0f }, { 150.0f, 2500.0f }, { 150.0f, 600.0f, 2500.0f }, { 150.0f, 500.0f, 1500.0f, 5000.0f },
-        { 150.0f, 400.0f, 1000.0f, 3000.0f, 9000.0f },
+        {}, { 150.0f }, { 150.0f, 2500.0f }, { 150.0f, 600.0f, 2500.0f },
     };
     for (const auto& nodes : cfgs) {
         accent::AudioProcessor proc;
@@ -2596,3 +3236,454 @@ TEST_CASE("4a: node state survives real save/load", "[proc][4a]") {
     src.releaseResources();
     dst.releaseResources();
 }
+
+// ---------------------------------------------------------------------------
+// Step 4N18: band controls stay inside their frequency region. Card
+// containment from live layout; drag/insert limits through the production
+// analyzer path (dragOrderIndexTo seam + real mouseDoubleClick). The OS
+// peer hop is Reaper-only; clamp composition and writes are fully
+// exercised here. Pure window math lives in [dsp][spectrum][4n18].
+// ---------------------------------------------------------------------------
+
+namespace {
+
+void requireCardsContained4n18(accent::AudioProcessor& proc,
+                                accent::gui::BandArea& area, int W) {
+    // Every card rect inside its own mapped interval (all bands live).
+    float fxs[5]{};
+    const int m = accent::params::orderedXoverFreqs(proc.apvts, fxs);
+    REQUIRE(m + 1 == area.stripCount());
+    for (int k = 0; k < area.stripCount(); ++k) {
+        const double lo = (k == 0) ? 20.0 : (double)fxs[k - 1];
+        const double hi = (k == area.stripCount() - 1) ? 20000.0 : (double)fxs[k];
+        const int x0 = (int)(accent::dsp::freqToNorm(lo) * (double)W);
+        const int x1 = (int)(accent::dsp::freqToNorm(hi) * (double)W);
+        const auto b = area.strip(k)->getBounds();
+        REQUIRE(b.getX() >= x0);
+        REQUIRE(b.getRight() <= x1);
+    }
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// Step 4N17: four-band cap — GUI deny, DSP ignore, state-load clamp.
+// The helper-level policy (counts/refuse/remove-add) lives in
+// [params][4n17]; here: production GUI path, signal proof that a forced
+// fourth node changes nothing, and deterministic load truncation.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+void setXoverDirect4n17(accent::AudioProcessor& proc, int n, bool enabled, float hz) {
+    if (auto* p = dynamic_cast<juce::AudioParameterBool*>(
+            proc.apvts.getParameter(accent::params::ids::xoverEnabled(n))))
+        p->setValueNotifyingHost(enabled ? 1.0f : 0.0f);
+    if (auto* q = dynamic_cast<juce::AudioParameterFloat*>(
+            proc.apvts.getParameter(accent::params::ids::xoverHz(n)))) {
+        const auto& r = q->getNormalisableRange();
+        q->setValueNotifyingHost(r.convertTo0to1(juce::jlimit(r.start, r.end, hz)));
+    }
+}
+
+} // namespace
+
+TEST_CASE("4n17: GUI add denied at full house, silent", "[proc][4n17]") {
+    juceInit();
+    accent::AudioProcessor proc;
+    GestureLog gestures;
+    proc.addListener(&gestures);
+    accent::gui::BandArea area(proc.apvts, proc.shared);
+    area.setSize(1000, 612);
+    area.setVisible(true);
+    // Fresh instance reaches band counts 1, 2, 3, 4 through the row.
+    area.pollBandTopology();
+    REQUIRE(area.stripCount() == 1);
+    REQUIRE(accent::params::insertCrossoverNode(proc.apvts, 150.0f));
+    area.pollBandTopology();
+    REQUIRE(area.stripCount() == 2);
+    REQUIRE(accent::params::insertCrossoverNode(proc.apvts, 500.0f));
+    area.pollBandTopology();
+    REQUIRE(area.stripCount() == 3);
+    REQUIRE(accent::params::insertCrossoverNode(proc.apvts, 1500.0f));
+    area.pollBandTopology();
+    REQUIRE(area.stripCount() == 4);
+    // Fourth crossover refused through the helper AND the GUI add path:
+    // deny feedback mechanics, no writes, no gestures, no state change.
+    REQUIRE(!accent::params::insertCrossoverNode(proc.apvts, 5000.0f));
+    auto* analyzer = area.spectrum();
+    REQUIRE(analyzer != nullptr);
+    const juce::Point<int> emptyPt(500, 100); // background, outside all bodies
+    REQUIRE(area.transientBoxAt(emptyPt) == nullptr);
+    REQUIRE(area.getComponentAt(emptyPt.x, emptyPt.y)
+            == static_cast<juce::Component*>(analyzer));
+    static_cast<juce::Component&>(*analyzer).mouseDoubleClick(
+        makePress(*analyzer, emptyPt.x, emptyPt.y));
+    REQUIRE(accent::params::enabledXoverCount(proc.apvts) == 3);
+    REQUIRE(area.stripCount() == 4);
+    REQUIRE(gestures.events.empty());
+    proc.removeListener(&gestures);
+    std::printf("4n17-deny | 1..4 bands, 4th refused helper+GUI, silent\n");
+}
+
+TEST_CASE("4n17: forced fourth node ignored by DSP, slots intact", "[proc][4n17]") {
+    juceInit();
+    constexpr double sr = 48000.0;
+    auto setup = [&](accent::AudioProcessor& proc, bool forceFourth) {
+        REQUIRE(accent::params::insertCrossoverNode(proc.apvts, 150.0f));
+        REQUIRE(accent::params::insertCrossoverNode(proc.apvts, 500.0f));
+        REQUIRE(accent::params::insertCrossoverNode(proc.apvts, 1500.0f));
+        for (int b = 0; b <= 3; ++b)
+            accent::params::detail::setBandTriplet(proc.apvts, b, 12.0f, 0.0f,
+                                                   true, false, false, false);
+        if (forceFourth) {
+            // Host-style direct writes past the cap (helper would refuse).
+            setXoverDirect4n17(proc, 3, true, 5000.0f);
+            accent::params::detail::setBandTriplet(proc.apvts, 4, 12.0f, 0.0f,
+                                                   true, false, false, false);
+        }
+    };
+    // Previous slots byte-identical before/after forcing the fourth node.
+    {
+        accent::AudioProcessor proc;
+        setup(proc, false);
+        float atkBefore[4]{}, susBefore[4]{};
+        for (int b = 0; b <= 3; ++b) {
+            atkBefore[b] = procBandAtk(proc, b);
+            susBefore[b] = procBandSus(proc, b);
+        }
+        setXoverDirect4n17(proc, 3, true, 5000.0f);
+        accent::params::detail::setBandTriplet(proc.apvts, 4, 12.0f, 0.0f,
+                                               true, false, false, false);
+        for (int b = 0; b <= 3; ++b) {
+            REQUIRE(procBandAtk(proc, b) == atkBefore[b]);
+            REQUIRE(procBandSus(proc, b) == susBefore[b]);
+        }
+        REQUIRE(accent::params::enabledXoverCount(proc.apvts) == 3); // read capped
+    }
+    // Signal proof: the would-be fifth band processes as the capped four.
+    const int nOn = (int)(sr * 0.25);
+    std::vector<float> onset((std::size_t)nOn);
+    for (int i = 0; i < nOn; ++i) {
+        const float t = (float)i / (float)sr;
+        onset[(std::size_t)i] = 0.9f * std::exp(-t / 0.08f)
+            * std::sin(2.0f * 3.14159265f * 110.0f * (float)i / (float)sr);
+    }
+    auto runFeed = [&](accent::AudioProcessor& proc) {
+        proc.prepareToPlay(sr, 512);
+        juce::AudioBuffer<float> silence(2, 512 * 20); // settle ramps
+        silence.clear();
+        runProc(proc, silence);
+        juce::AudioBuffer<float> buf(2, nOn);
+        for (int i = 0; i < nOn; ++i) {
+            buf.setSample(0, i, onset[(std::size_t)i]);
+            buf.setSample(1, i, onset[(std::size_t)i]);
+        }
+        runProc(proc, buf);
+        proc.releaseResources();
+        std::vector<float> out((std::size_t)nOn);
+        for (int i = 0; i < nOn; ++i) {
+            REQUIRE(std::isfinite(buf.getSample(0, i)));
+            out[(std::size_t)i] = buf.getSample(0, i);
+        }
+        return out;
+    };
+    accent::AudioProcessor capped;
+    setup(capped, false);
+    accent::AudioProcessor forced;
+    setup(forced, true);
+    const auto outC = runFeed(capped);
+    const auto outF = runFeed(forced);
+    REQUIRE(outC.size() == outF.size());
+    for (std::size_t i = 0; i < outC.size(); ++i)
+        REQUIRE(outC[i] == outF[i]); // bit-comparable: fifth band unprocessed
+    std::printf("4n17-dsp | forced 4th node bit-identical, slots intact\n");
+}
+
+TEST_CASE("4n18: cards contained 1..4 bands, min width up", "[proc][4n18]") {
+    juceInit();
+    // Four minimum footprints fit the minimum width (4x110 <= 800) —
+    // measured here, not assumed; STOP condition otherwise.
+    REQUIRE(4 * accent::dsp::kMinBandFootprintPx <= 800);
+    const std::vector<std::vector<float>> cfgs = {
+        {}, { 150.0f }, { 150.0f, 2500.0f }, { 150.0f, 600.0f, 2500.0f },
+    };
+    for (int W : { 800, 1000 }) {
+        for (const auto& nodes : cfgs) {
+            accent::AudioProcessor proc;
+            for (float f : nodes)
+                REQUIRE(accent::params::insertCrossoverNode(proc.apvts, f));
+            accent::gui::BandArea area(proc.apvts, proc.shared);
+            area.setSize(W, 612);
+            area.pollBandTopology();
+            REQUIRE(area.stripCount() == (int)nodes.size() + 1);
+            requireCardsContained4n18(proc, area, W);
+            for (int k = 0; k < area.stripCount(); ++k)
+                REQUIRE(area.strip(k)->getRight() <= W); // on-screen too
+        }
+    }
+    std::printf("4n18-fit | 1..4 bands contained at 800 + 1000\n");
+}
+
+TEST_CASE("4n18: drag keeps footprints, resumes, no jitter/push", "[proc][4n18]") {
+    juceInit();
+    accent::AudioProcessor proc;
+    GestureLog gestures;
+    proc.addListener(&gestures);
+    accent::gui::BandArea area(proc.apvts, proc.shared);
+    constexpr int W = 1000;
+    area.setSize(W, 612);
+    area.setVisible(true);
+    REQUIRE(accent::params::insertCrossoverNode(proc.apvts, 150.0f));
+    REQUIRE(accent::params::insertCrossoverNode(proc.apvts, 2500.0f));
+    area.pollBandTopology();
+    REQUIRE(area.stripCount() == 3);
+    auto* analyzer = area.spectrum();
+    REQUIRE(analyzer != nullptr);
+    auto nodePx = [&](int order) {
+        float fxs[5]{};
+        accent::params::orderedXoverFreqs(proc.apvts, fxs);
+        return accent::dsp::freqToNorm((double)fxs[order]) * (double)W;
+    };
+    auto rawHz = [&](int slot) {
+        return proc.apvts.getRawParameterValue(accent::params::ids::xoverHz(slot))->load();
+    };
+    // Drag node 0 toward the low edge: footprint bound stops it above the
+    // ratio floor (span [0,699] -> [110,589] px).
+    analyzer->dragOrderIndexTo(0, 50.0f);
+    {
+        const double px = nodePx(0);
+        REQUIRE(px >= 110.0 - 1.5);
+        REQUIRE(px <= 589.0 + 1.5);
+        REQUIRE(rawHz(1) == 2500.0f); // neighbour never pushed
+    }
+    // Move away: tracks the request inside the feasible window.
+    analyzer->dragOrderIndexTo(0, 400.0f);
+    REQUIRE(std::abs(nodePx(0) - 400.0) <= 1.5);
+    REQUIRE(rawHz(1) == 2500.0f);
+    // Rapid identical requests: no jitter, no accumulation.
+    for (int i = 0; i < 5; ++i) {
+        analyzer->dragOrderIndexTo(0, 400.0f);
+        REQUIRE(std::abs(nodePx(0) - 400.0) <= 1.5);
+    }
+    // Drag node 1 toward its high neighbour: stops with 110 px each side
+    // (left bound follows the moved node 0 — relative assert, no drift).
+    analyzer->dragOrderIndexTo(1, 950.0f);
+    {
+        const double px = nodePx(1);
+        REQUIRE(px >= nodePx(0) + 110.0 - 2.0);
+        REQUIRE(px <= 890.0 + 1.5); // right: plot edge - 110
+        REQUIRE(std::abs(rawHz(0) - (float)accent::dsp::normToFreq(0.4)) < 2.0f);
+    }
+    REQUIRE(gestures.events.empty()); // clamp writes open no gestures
+    area.pollBandTopology(); // relayout on the moved nodes...
+    requireCardsContained4n18(proc, area, W); // ...still contained
+    proc.removeListener(&gestures);
+    std::printf("4n18-drag | clamps hold, resume+jitter clean, neighbour fixed\n");
+}
+
+TEST_CASE("4n18: insert feasible adds, narrow denies cleanly", "[proc][4n18]") {
+    juceInit();
+    accent::AudioProcessor proc;
+    GestureLog gestures;
+    proc.addListener(&gestures);
+    accent::gui::BandArea area(proc.apvts, proc.shared);
+    constexpr int W = 1000;
+    area.setSize(W, 612);
+    area.setVisible(true);
+    auto* analyzer = area.spectrum();
+    REQUIRE(analyzer != nullptr);
+    auto dblclickEmpty = [&](int x, int y) {
+        const juce::Point<int> pt(x, y);
+        REQUIRE(area.transientBoxAt(pt) == nullptr);
+        REQUIRE(area.getComponentAt(pt.x, pt.y)
+                == static_cast<juce::Component*>(analyzer));
+        static_cast<juce::Component&>(*analyzer).mouseDoubleClick(
+            makePress(*analyzer, x, y));
+    };
+    // Feasible span [291,699]: pre-clamped want inserts, both resulting
+    // intervals fit full cards.
+    REQUIRE(accent::params::insertCrossoverNode(proc.apvts, 150.0f));
+    REQUIRE(accent::params::insertCrossoverNode(proc.apvts, 2500.0f));
+    dblclickEmpty(650, 100);
+    REQUIRE(accent::params::enabledXoverCount(proc.apvts) == 3);
+    {
+        float fxs[5]{};
+        REQUIRE(accent::params::orderedXoverFreqs(proc.apvts, fxs) == 3);
+        const double i0 = accent::dsp::freqToNorm((double)fxs[0]) * W;
+        const double i1 = accent::dsp::freqToNorm((double)fxs[1]) * W;
+        const double i2 = accent::dsp::freqToNorm((double)fxs[2]) * W;
+        REQUIRE(i1 - i0 >= 110.0 - 1.5);
+        REQUIRE(i2 - i1 >= 110.0 - 1.5);
+        REQUIRE((double)W - i2 >= 110.0 - 1.5);
+    }
+    // Narrow span via direct writes ([150,300] -> 100 px < 220): deny with
+    // no writes, no gestures, values untouched.
+    {
+        accent::AudioProcessor narrow;
+        accent::gui::BandArea narrowArea(narrow.apvts, narrow.shared);
+        narrowArea.setSize(W, 612);
+        narrowArea.setVisible(true);
+        setXoverDirect4n17(narrow, 0, true, 150.0f);
+        setXoverDirect4n17(narrow, 1, true, 300.0f);
+        float na[6]{}, ns[6]{};
+        snapBands4n16(narrow, na, ns);
+        auto* narrowAn = narrowArea.spectrum();
+        const juce::Point<int> pt(340, 100);
+        REQUIRE(narrowArea.transientBoxAt(pt) == nullptr);
+        REQUIRE(narrowArea.getComponentAt(pt.x, pt.y)
+                == static_cast<juce::Component*>(narrowAn));
+        static_cast<juce::Component&>(*narrowAn).mouseDoubleClick(
+            makePress(*narrowAn, pt.x, pt.y));
+        REQUIRE(accent::params::enabledXoverCount(narrow.apvts) == 2);
+        for (int b = 0; b < 6; ++b) {
+            REQUIRE(procBandAtk(narrow, b) == na[b]);
+            REQUIRE(procBandSus(narrow, b) == ns[b]);
+        }
+    }
+    REQUIRE(gestures.events.empty());
+    proc.removeListener(&gestures);
+    std::printf("4n18-insert | feasible adds with room, narrow denies silent\n");
+}
+
+TEST_CASE("4n18: resize keeps params, narrow recalls stay contained", "[proc][4n18]") {
+    juceInit();
+    accent::AudioProcessor proc;
+    REQUIRE(accent::params::insertCrossoverNode(proc.apvts, 150.0f));
+    REQUIRE(accent::params::insertCrossoverNode(proc.apvts, 2500.0f));
+    accent::gui::BandArea area(proc.apvts, proc.shared);
+    area.setSize(1000, 612);
+    area.pollBandTopology();
+    auto snapshot = [&]() {
+        juce::MemoryBlock mb;
+        proc.getStateInformation(mb);
+        return mb;
+    };
+    // Resize writes no APVTS frequency parameters (layout only).
+    {
+        const auto before = snapshot();
+        area.setSize(800, 540);
+        area.setSize(1000, 612);
+        const auto after = snapshot();
+        REQUIRE(after.getSize() == before.getSize());
+        REQUIRE(std::memcmp(after.getData(), before.getData(), after.getSize()) == 0);
+    }
+    requireCardsContained4n18(proc, area, 1000);
+    area.setSize(800, 540);
+    // Host-recalled narrow interval ([150,300] -> ~100 px at 1000 wide):
+    // card fits its interval (cramped, params preserved), lanes usable.
+    setXoverDirect4n17(proc, 1, true, 300.0f);
+    area.pollBandTopology();
+    REQUIRE(area.stripCount() == 3);
+    requireCardsContained4n18(proc, area, 800);
+    {
+        float fxs[5]{};
+        REQUIRE(accent::params::orderedXoverFreqs(proc.apvts, fxs) == 2);
+        REQUIRE(fxs[0] == 150.0f);
+        REQUIRE(fxs[1] == 300.0f); // stored frequency preserved, not rewritten
+        auto* mid = area.strip(1);
+        REQUIRE(mid->attackBox().getWidth() >= 20); // tree lane floor holds
+        REQUIRE(mid->sustainBox().getWidth() >= 20);
+    }
+    std::printf("4n18-resize | params stable, narrow recalls contained+usable\n");
+}
+
+TEST_CASE("4n17: state load clamps four nodes deterministically", "[proc][4n17]") {
+    juceInit();
+    accent::AudioProcessor src;
+    // Synthetic 4-node state via direct writes (the helper would refuse).
+    setXoverDirect4n17(src, 0, true, 150.0f);
+    setXoverDirect4n17(src, 1, true, 500.0f);
+    setXoverDirect4n17(src, 2, true, 1500.0f);
+    setXoverDirect4n17(src, 3, true, 5000.0f);
+    accent::params::detail::setBandTriplet(src.apvts, 3, 7.0f, -7.0f,
+                                           true, false, false, false);
+    accent::AudioProcessor dst;
+    saveTo(src, dst);
+    // Highest node (5000, slot 3) dropped; lowest three kept; values kept.
+    auto* e3 = dynamic_cast<juce::AudioParameterBool*>(
+        dst.apvts.getParameter(accent::params::ids::xoverEnabled(3)));
+    REQUIRE(e3 != nullptr);
+    REQUIRE(e3->get() == false);
+    for (int n = 0; n < 3; ++n)
+        REQUIRE(dynamic_cast<juce::AudioParameterBool*>(
+            dst.apvts.getParameter(accent::params::ids::xoverEnabled(n)))->get()
+                == true);
+    REQUIRE(accent::params::enabledXoverCount(dst.apvts) == 3);
+    float f[5]{};
+    REQUIRE(accent::params::orderedXoverFreqs(dst.apvts, f) == 3);
+    REQUIRE(f[0] == 150.0f);
+    REQUIRE(f[1] == 500.0f);
+    REQUIRE(f[2] == 1500.0f);
+    REQUIRE(procBandAtk(dst, 3) == 7.0f); // triplet untouched by the clamp
+    REQUIRE(procBandSus(dst, 3) == -7.0f);
+    std::printf("4n17-load | 4-node state truncated to lowest 3, values kept\n");
+}
+
+TEST_CASE("4n20: dense layout isolation + double-click parity", "[proc][4n20]") {
+    juceInit();
+    accent::AudioProcessor proc;
+    GestureLog gestures;
+    proc.addListener(&gestures);
+    // Host-style background writes: dense capped layout (4 bands, 3 nodes,
+    // near-min card widths at 800 px).
+    setXoverDirect4n17(proc, 0, true, 150.0f);
+    setXoverDirect4n17(proc, 1, true, 500.0f);
+    setXoverDirect4n17(proc, 2, true, 2500.0f);
+    accent::gui::BandArea area(proc.apvts, proc.shared);
+    area.setSize(800, 612);
+    area.setVisible(true);
+    area.pollBandTopology();
+    REQUIRE(area.stripCount() == 4);
+    auto* strip0 = area.strip(0);
+    auto* strip1 = area.strip(1);
+    auto& atk0 = strip0->attackBox();
+    auto& sus1 = strip1->sustainBox();
+    auto* an = area.spectrum();
+
+    // Neighbors: band-1 lane expanded never covers band-0 columns —
+    // overflow point above strip 0 stays attack-0's (strips are x-disjoint;
+    // lane bounds never span columns after 4N10/4N11/4N18).
+    atk0.setDb(15.0f);
+    sus1.setDb(-24.0f);
+    const int ax = strip0->getX() + atk0.getX() + atk0.getWidth() / 2;
+    const juce::Point<int> upPt(ax, strip0->getY() - 15);
+    REQUIRE(area.transientBoxAt(upPt) == &atk0);
+    // Neighbor isolation: a point inside band-1's expanded sustain body
+    // resolves to sus-1 even right next to band-0's column.
+    const int sx1 = strip1->getX() + sus1.getX() + sus1.getWidth() / 2;
+    const juce::Point<int> dnPt1(sx1, strip1->getBottom() + 15);
+    REQUIRE(area.transientBoxAt(dnPt1) == &sus1);
+    float aSnap[6]{}, sSnap[6]{};
+    snapBands4n16(proc, aSnap, sSnap);
+    an->mouseDown(makePress(*an, upPt.x, upPt.y));
+    an->mouseDrag(makePress(*an, upPt.x, upPt.y - 40)); // up = +40/250*30
+    an->mouseUp(makePress(*an, upPt.x, upPt.y - 40));
+    REQUIRE(procBandAtk(proc, 0) == 15.0f); // attack +15 is the ceiling
+    snapBands4n16(proc, aSnap, sSnap);
+    for (int b = 1; b < 4; ++b) {
+        REQUIRE(procBandAtk(proc, b) == aSnap[b]);
+        REQUIRE(procBandSus(proc, b) == sSnap[b]);
+    }
+    std::printf("4n20-dense | 4-strip row: overflow drag hits own column only\n");
+
+    // Combined 4N16: double-click in the same overflow pixel still resets
+    // once while the drag gesture is open (parity with the in-card path).
+    {
+        auto* target = area.getComponentAt(upPt.x, upPt.y);
+        REQUIRE(target == an);
+        const auto lp = target->getLocalPoint(&area, upPt);
+        an->mouseDown(makePress(*an, upPt.x, upPt.y)); // gesture opens
+        const int before = (int)gestures.events.size(); // includes the begin
+        an->mouseDoubleClick(makePress(*an, lp.x, lp.y));
+        REQUIRE(procBandAtk(proc, 0) == 0.0f); // lane reset once
+        an->mouseUp(makePress(*an, lp.x, lp.y));   // gesture closes
+        REQUIRE((int)gestures.events.size() == before + 1); // only the end
+        REQUIRE(gestures.events[(std::size_t)before].begin == false);
+        REQUIRE(gestures.events[(std::size_t)before].index
+                    == procParamIndex(proc, accent::params::ids::bandAttack(0)));
+    }
+    std::printf("4n20-dblclick | reset while gesture open, balanced close\n");
+    proc.removeListener(&gestures);
+}
+

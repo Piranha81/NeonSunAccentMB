@@ -186,6 +186,45 @@ inline constexpr int kDisplayMapBins = 512;
          * std::pow(kDisplayMapMaxHz / kDisplayMapMinHz, norm);
 }
 
+/// Minimum usable horizontal footprint of one band card, px (Step 4N18):
+/// == the existing min card width, decomposed (not invented): 2 x ~31 px
+/// lanes + 32.8 px icon column + 2 x 3 px lane gaps + 2 x 4 px strip padding
+/// = 108.8 -> 110. Lanes stay above their 20 px tree floor with margin.
+/// Display-geometry only (viewport px); frequency mapping stays in
+/// freqToNorm/normToFreq. UI drag/insert limits derive from this; layout
+/// never places a card wider than its interval.
+constexpr int kMinBandFootprintPx = 110;
+
+/// Legal crossover window in Hz (Step 4N18): keeps kMinBandFootprintPx
+/// inside BOTH adjacent bands of the span [spanLoPx, spanHiPx] (neighbour
+/// nodes or plot edges, viewport px, stable caller-side geometry — never
+/// the dragged node's own candidate, so no feedback/jitter). Returns
+/// feasible=false when even the minimum footprints don't fit (callers deny
+/// without writes); loHz/hiHz then read the full display range so a missed
+/// check degrades to the old ratio-only behaviour instead of jumping.
+/// Pure: unit-tested headless.
+struct FootprintWindowHz {
+    double loHz = kDisplayMapMinHz;
+    double hiHz = kDisplayMapMaxHz;
+    bool feasible = false;
+};
+
+[[nodiscard]] inline FootprintWindowHz footprintWindowHz(double spanLoPx,
+                                                        double spanHiPx,
+                                                        double plotW) noexcept {
+    FootprintWindowHz r;
+    if (!(plotW > 0.0))
+        return r;
+    const double lo = spanLoPx + (double)kMinBandFootprintPx;
+    const double hi = spanHiPx - (double)kMinBandFootprintPx;
+    if (!(hi >= lo))
+        return r;
+    r.loHz = normToFreq(lo / plotW);
+    r.hiHz = normToFreq(hi / plotW);
+    r.feasible = true;
+    return r;
+}
+
 /// Drag constraint solver for crossover nodes (Step 4I): clamps a wanted
 /// frequency to [25, 20000] Hz and to min-ratio 2.0 against the sounding
 /// neighbours (0 = no neighbour on that side). Never reorders: with both

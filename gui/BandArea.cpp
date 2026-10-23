@@ -47,7 +47,7 @@ BypassVeil::~BypassVeil() {
 }
 
 int BypassVeil::bandCount() const {
-    return juce::jlimit(1, dsp::kMaxBands,
+    return juce::jlimit(1, params::kMaxActiveBands,
                         params::enabledXoverCount(apvts_) + 1);
 }
 
@@ -124,7 +124,9 @@ void BandArea::pollBandTopology() {
     // Enabled-node count + 1 sounding band, clamped to the table. Always
     // relayouts afterwards: node drags move frequencies (card centres)
     // with no count change, and the cards must track them.
-    const int bands = juce::jlimit(1, dsp::kMaxBands,
+    // 4N17 dev-build cap: at most kMaxActiveBands sounding cards (the
+    // helper count is already capped; the ceiling states it explicitly).
+    const int bands = juce::jlimit(1, params::kMaxActiveBands,
                                    params::enabledXoverCount(apvts_) + 1);
     if (bands == (int)strips_.size()) {
         layoutStrips();
@@ -152,9 +154,10 @@ void BandArea::layoutStrips() {
     // band's log-frequency midpoint, mapped with the analyzer's shared
     // freqToNorm (no second mapping — same helper, same fullscreen
     // bounds, so cards sit over their spectrum regions by construction).
-    // Card width follows the band's pixel width (min clamp for narrow
-    // bands, documented); centres clamp in-bounds. Vertical footprint
-    // unchanged (4M4 owns height).
+    // Card width follows the band's pixel width, contained in its own
+    // interval (4N18 — never wider, positioned inside); centres clamp to
+    // the interval, not just the screen. Vertical footprint unchanged
+    // (4M4 owns height). Pure layout: reads params, never writes them.
     const int n = (int)strips_.size();
     if (n <= 0)
         return;
@@ -168,7 +171,8 @@ void BandArea::layoutStrips() {
     if (m + 1 != n) {
         // Defensive (rebuild keeps them in sync — should not happen):
         // equal centered row, previous behaviour, never crash.
-        const int stripW = juce::jlimit(110, 440, (getWidth() - (n - 1) * gap) / n);
+        const int stripW = juce::jlimit(dsp::kMinBandFootprintPx, 440,
+                                        (getWidth() - (n - 1) * gap) / n);
         const int totalW = n * stripW + (n - 1) * gap;
         int x = (getWidth() - totalW) / 2;
         for (auto& s : strips_) {
@@ -186,26 +190,42 @@ void BandArea::layoutStrips() {
         const double n0 = dsp::freqToNorm(lo);
         const double n1 = dsp::freqToNorm(hi);
         const double mid = 0.5 * (n0 + n1); // log-centre (NOT raw-Hz midpoint)
-        const int iw = juce::jmax(0, (int)(n1 * W) - (int)(n0 * W));
-        // Width responsive to the band's pixel width; narrow bands take
-        // the 110 px min clamp (documented below). Centre at the mapped
-        // midpoint, clamped in-bounds (first/last bands with wide cards
-        // shift; everything stays on-screen — never clipped).
-        const int stripW = juce::jlimit(110, 440, iw - gap);
+        const int x0 = (int)(n0 * W);
+        const int x1 = (int)(n1 * W);
+        const int iw = juce::jmax(0, x1 - x0);
+        // Step 4N18 containment: width responsive to the band's pixel
+        // width, but NEVER wider than its own interval (card rect stays
+        // inside [x0, x1], positioned within it — no neighbour spill, no
+        // screen-edge cascade). UI drag/insert constraints keep intervals
+        // >= kMinBandFootprintPx, so UI states always lay out full-size;
+        // externally recalled narrower intervals render cramped-but-
+        // contained (params never rewritten by layout).
+        int stripW = juce::jlimit(dsp::kMinBandFootprintPx, 440, iw - gap);
+        if (stripW > iw)
+            stripW = iw;
         int x = (int)(mid * (double)getWidth()) - stripW / 2;
-        x = juce::jlimit(0, juce::jmax(0, getWidth() - stripW), x);
+        x = juce::jlimit(x0, juce::jmax(x0, x1 - stripW), x);
         strips_[(std::size_t)k]->setBounds(x, y0, stripW, stripH);
     }
-    // Documented overlap case: min-clamped (110 px) cards on narrow bands
-    // can cover a neighbour's edge (e.g. a sub-octave top band whose card
-    // also takes the right-edge clamp). Only min-clamp inflation causes
-    // this — standard spacings stay clear, and nothing ever leaves the
-    // screen (area clamp above).
 }
 
 void BandArea::resized() {
     spectrum_->setBounds(getLocalBounds());
     layoutStrips();
+}
+
+TransientBox* BandArea::transientBoxAt(juce::Point<int> areaPos) noexcept {
+    for (int i = (int)strips_.size() - 1; i >= 0; --i) {
+        auto& s = strips_[(std::size_t)i];
+        if (s == nullptr)
+            continue;
+        const auto sp = s->getPosition();
+        for (auto* box : { &s->attackBox(), &s->sustainBox() }) {
+            if (box->getBounds().translated(sp.x, sp.y).contains(areaPos))
+                return box;
+        }
+    }
+    return nullptr;
 }
 
 void BandArea::paint(juce::Graphics& g) {

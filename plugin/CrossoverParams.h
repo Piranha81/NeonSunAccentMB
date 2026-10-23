@@ -15,7 +15,23 @@
 
 namespace accent::params {
 
-// Number of currently enabled crossover nodes (frequency order irrelevant).
+// Step 4N17 dev-build product limit (editing-only configuration — no
+// parameter, no automation, no settings entry): at most 4 sounding bands
+// / 3 crossover nodes. Storage stays six-band (dsp::kMaxBands /
+// dsp::kMaxXovers, census 58, schema 5 untouched) so raising this later
+// needs no schema work; anything above the cap is ignored-and-clamped.
+// Nodes beyond the cap drop in ascending frequency order (the normalized
+// order): the three lowest sound. No backward compatibility with 5-node
+// states: accepted dev-build policy, the plugin never shipped.
+constexpr int kMaxActiveBands = 4;
+constexpr int kMaxActiveXovers = kMaxActiveBands - 1; // 3, never hardcoded
+static_assert(kMaxActiveBands <= dsp::kMaxBands,
+              "active bands must fit six-band storage");
+static_assert(kMaxActiveXovers <= dsp::kMaxXovers,
+              "active crossovers must fit five-node storage");
+
+// Number of currently ACTIVE crossover nodes (capped; frequency order
+// irrelevant). Raw slot flags beyond the cap read as inactive.
 inline int enabledXoverCount(juce::AudioProcessorValueTreeState& apvts) {
     int n = 0;
     for (int i = 0; i < dsp::kMaxXovers; ++i)
@@ -23,10 +39,11 @@ inline int enabledXoverCount(juce::AudioProcessorValueTreeState& apvts) {
                 apvts.getParameter(ids::xoverEnabled(i))))
             if (p->get())
                 ++n;
-    return n;
+    return juce::jmin(n, kMaxActiveXovers);
 }
 
-// Enabled node frequencies in ascending order (for tests; DSP coerces again).
+// ACTIVE node frequencies in ascending order, truncated to the cap (for
+// GUI row, veil, markers and tests; DSP coerces again on its own path).
 inline int orderedXoverFreqs(juce::AudioProcessorValueTreeState& apvts,
                              float* outHz) {
     bool en[dsp::kMaxXovers]{};
@@ -40,9 +57,10 @@ inline int orderedXoverFreqs(juce::AudioProcessorValueTreeState& apvts,
             hz[i] = q->get();
     }
     const dsp::XoverTarget t = dsp::normalizeXoverNodes(en, hz);
-    for (int i = 0; i < t.count; ++i)
+    const int keep = juce::jmin(t.count, kMaxActiveXovers);
+    for (int i = 0; i < keep; ++i)
         outHz[i] = t.hz[i];
-    return t.count;
+    return keep;
 }
 
 // Step 4I: storing-slot index of the orderIndex-th enabled node in
@@ -172,8 +190,8 @@ inline bool insertCrossoverNode(juce::AudioProcessorValueTreeState& apvts,
             hz[i] = q->get();
     }
     const dsp::XoverTarget t = dsp::normalizeXoverNodes(en, hz);
-    if (t.count >= dsp::kMaxXovers)
-        return false;
+    if (t.count >= kMaxActiveXovers)
+        return false; // 4N17: fourth crossover refused (documented no-op)
     // Insertion position: first enabled freq above the new one (append if none).
     int pos = t.count;
     for (int i = 0; i < t.count; ++i) {

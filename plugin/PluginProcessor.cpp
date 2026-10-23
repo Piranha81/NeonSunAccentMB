@@ -5,6 +5,7 @@
 
 #include <juce_core/juce_core.h>
 
+#include "CrossoverParams.h"
 #include "../gui/AccentEditor.h"
 
 namespace accent {
@@ -102,6 +103,10 @@ void AudioProcessor::fillControls(dsp::Controls& c) const noexcept {
     // control, coerced to ascending + min-ratio here on the audio thread
     // (no allocation: fixed local arrays, insertion sort in the helper).
     // Zero enabled nodes => bypassed, bit-identical to the previous path.
+    // Step 4N17 dev-build cap: at most kMaxActiveXovers nodes sound (the
+    // lowest in frequency order); the DSP never sees a fifth band. The
+    // trailing hz entries still copy (fixed-size array) but are never
+    // read past numXovers — RT-safe: one constexpr min, no branches.
     {
         bool en[dsp::kMaxXovers]{};
         float hz[dsp::kMaxXovers]{};
@@ -110,7 +115,7 @@ void AudioProcessor::fillControls(dsp::Controls& c) const noexcept {
             hz[n] = apvts.getRawParameterValue(params::ids::xoverHz(n))->load();
         }
         const dsp::XoverTarget t = dsp::normalizeXoverNodes(en, hz);
-        c.numXovers = t.count;
+        c.numXovers = juce::jmin(t.count, params::kMaxActiveXovers);
         c.xoverHz = t.hz;
     }
 }
@@ -213,6 +218,34 @@ void AudioProcessor::setStateInformation(const void* data, int sizeInBytes) {
     if (version > params::kSchemaVersion || version < 1)
         return;
     apvts.replaceState(juce::ValueTree::fromXml(*xml));
+    // Step 4N17 dev-build cap: a saved state with more than kMaxActiveXovers
+    // enabled nodes is truncated deterministically on load — nodes beyond
+    // the third in ascending frequency order are disabled (no warning;
+    // accepted dev-build policy, the plugin never shipped). Band triplets
+    // are untouched (storage stays six-band).
+    {
+        bool en[dsp::kMaxXovers]{};
+        float hz[dsp::kMaxXovers]{};
+        for (int n = 0; n < dsp::kMaxXovers; ++n) {
+            if (auto* p = dynamic_cast<juce::AudioParameterBool*>(
+                    apvts.getParameter(params::ids::xoverEnabled(n))))
+                en[n] = p->get();
+            if (auto* q = dynamic_cast<juce::AudioParameterFloat*>(
+                    apvts.getParameter(params::ids::xoverHz(n))))
+                hz[n] = q->get();
+        }
+        const dsp::XoverTarget t = dsp::normalizeXoverNodes(en, hz);
+        // Descending: disabling a node never reorders the ones below it,
+        // so each resolution sees current state and nothing is skipped.
+        for (int o = t.count - 1; o >= params::kMaxActiveXovers; --o) {
+            const int victim = params::xoverSlotForOrderIndex(apvts, o);
+            if (victim < 0)
+                continue;
+            if (auto* p = dynamic_cast<juce::AudioParameterBool*>(
+                    apvts.getParameter(params::ids::xoverEnabled(victim))))
+                p->setValueNotifyingHost(0.0f);
+        }
+    }
 }
 
 } // namespace accent

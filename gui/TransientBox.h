@@ -46,6 +46,13 @@ public:
     [[nodiscard]] int band() const noexcept { return bandIndex_; }
     // Band GR readout introspection (held magnitude, dB) for tests.
     [[nodiscard]] float bandGrDbShown() const noexcept { return bandShownDb_; }
+    // 4N22 Test seam: sign (+1/-1) of the effective value at the last
+    // commit (what the painted "+"/"-" prefix follows).
+    [[nodiscard]] float bandGrDbShownSign() const noexcept { return bandShownSign_; }
+    // True while the band readout is visibly shown (hold/fade inclusive).
+    [[nodiscard]] bool bandReadoutVisible() const noexcept {
+        return bandReadoutAlpha_ > 0.01f && bandShownDb_ >= 0.05f;
+    }
 
     // Knob commit path (what mouseDrag/mouseWheel call per step): clamp +
     // setValueNotifyingHost on the lane's param + geometry. Public so tests
@@ -67,7 +74,18 @@ public:
     // never lose its end.
     void cancelDrag();
 
+    // Step 4N20: presses that land on this lane's LIVE body while it
+    // extends past the strip card reach the background (SpectrumAnalyzer),
+    // which forwards them here. Same path/gesture discipline as the mouse
+    // handlers (no parallel state), all coordinates screen-space.
+    void beginExternalDrag(const juce::Point<int>& screenPos);
+    void updateExternalDrag(const juce::Point<int>& screenPos);
+    void endExternalDrag();
+
 private:
+    void beginDrag(const juce::Point<int>& screenPos);
+    void updateDrag(const juce::Point<int>& screenPos);
+    void finishDrag();
     void parameterChanged(const juce::String& parameterID, float newValue) override;
 
     [[nodiscard]] juce::Colour accent() const; // bandAccent(bandIndex_)
@@ -77,8 +95,9 @@ private:
     float getProcDb() const;
     void updateMeterSmoothing();
     float smoothedProcDb_ = 0.0f;
-    // Band GR readout state (magnitude path — see bandGrDb; the halo keeps
-    // the global signed path by design). Same hold/fade shape as before.
+    // Band GR readout state (magnitude path — see bandGrDb; the paint adds
+    // the 4N22 explicit sign; the halo keeps the global signed path).
+    // Same hold/fade shape as before.
     static constexpr int kReadoutHoldTicks = 30;
     static constexpr int kReadoutFadeTicks = 9;
     // 1-second peak-pick window (30 Hz timer): maxima of the smoothed band
@@ -100,13 +119,16 @@ private:
     juce::RangedAudioParameter* param_ = nullptr;
     juce::RangedAudioParameter* enabledParam_ = nullptr;
     juce::String paramId_;
-    // Band GR readout: measured applied-gain magnitude of the lane's band
-    // (SharedState, same hold/fade shape as before). Halo and glow stay on
-    // the global signed path by design (direction needs a sign, magnitudes
+    // Band GR readout: measured applied gain of the lane's band (Shared-
+    // State, same hold/fade shape as before). 4N22: the displayed text is
+    // signed (sign of the effective value at commit); bandShownDb_ stays
+    // the magnitude (hold window max). Halo and glow stay on the global
+    // signed path by design (4N19 — direction needs a sign, magnitudes
     // have none — documented in the handoff).
     float bandSmDb_ = 0.0f;
     float bandIntervalMax_ = -1.0e9f;
     float bandShownDb_ = 0.0f;
+    float bandShownSign_ = 1.0f;
     int bandHoldTicks_ = 0;
     int bandFadeTicks_ = 0;
     float bandReadoutAlpha_ = 0.0f;

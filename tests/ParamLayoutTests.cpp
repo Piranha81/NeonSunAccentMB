@@ -175,64 +175,58 @@ TEST_CASE("4a crossover dormant layout", "[params][4a]") {
 
 TEST_CASE("4a slot insert/remove semantics", "[params][4a]") {
     StubProcessor proc;
-    // Known 3-node set with distinct per-slot band params.
+    // Known 2-node set with distinct per-slot band params (4N17: the 4th
+    // node is refused, so insert/remove scenarios run at the 3-node max).
     setXover(proc.apvts, 0, true, 200.0f);
     setXover(proc.apvts, 1, true, 1000.0f);
-    setXover(proc.apvts, 2, true, 5000.0f);
     setBandAtkSus(proc.apvts, 0, 1.0f, -1.0f);
     setBandAtkSus(proc.apvts, 1, 2.0f, -2.0f);
     setBandAtkSus(proc.apvts, 2, 3.0f, -3.0f);
-    setBandAtkSus(proc.apvts, 3, 4.0f, -4.0f);
     float f[5]{};
-    REQUIRE(params::orderedXoverFreqs(proc.apvts, f) == 3);
+    REQUIRE(params::orderedXoverFreqs(proc.apvts, f) == 2);
     REQUIRE(f[0] == 200.0f);
     REQUIRE(f[1] == 1000.0f);
-    REQUIRE(f[2] == 5000.0f);
 
-    // Insert 450 Hz between bands 1 and 2 (the feasible window between 200
+    // Insert 450 Hz between bands 0 and 1 (the feasible window between 200
     // and 1000 Hz under the 2.0 ratio rule is [400, 500]): bands above shift
     // one slot right with values preserved; the new upper band starts at
     // schema defaults (4N4: zeroed, no longer inherits the split band).
     REQUIRE(params::insertCrossoverNode(proc.apvts, 450.0f));
-    REQUIRE(params::enabledXoverCount(proc.apvts) == 4);
-    REQUIRE(params::orderedXoverFreqs(proc.apvts, f) == 4);
-    REQUIRE(f[0] == 200.0f);
-    REQUIRE(f[1] == 450.0f);
-    REQUIRE(f[2] == 1000.0f);
-    REQUIRE(f[3] == 5000.0f);
-    REQUIRE(getBandAtk(proc.apvts, 0) == 1.0f);
-    REQUIRE(getBandAtk(proc.apvts, 1) == 2.0f);
-    REQUIRE(getBandAtk(proc.apvts, 2) == 0.0f); // 4N4: new band zeroed
-    REQUIRE(getBandAtk(proc.apvts, 3) == 3.0f); // shifted right
-    REQUIRE(getBandAtk(proc.apvts, 4) == 4.0f); // shifted right
-    REQUIRE(getBandSus(proc.apvts, 2) == 0.0f);
-    REQUIRE(getBandSus(proc.apvts, 3) == -3.0f);
-
-    // Remove the 1000 Hz node (order index 2): merged band keeps the LOWER
-    // neighbour's params (band 2 == the zeroed 0.0 dB), higher bands shift
-    // left (removal semantics unchanged by 4N4).
-    REQUIRE(params::removeCrossoverNode(proc.apvts, 2));
     REQUIRE(params::enabledXoverCount(proc.apvts) == 3);
     REQUIRE(params::orderedXoverFreqs(proc.apvts, f) == 3);
     REQUIRE(f[0] == 200.0f);
     REQUIRE(f[1] == 450.0f);
-    REQUIRE(f[2] == 5000.0f);
-    REQUIRE(getBandAtk(proc.apvts, 2) == 0.0f); // lower neighbour kept
-    REQUIRE(getBandAtk(proc.apvts, 3) == 4.0f); // shifted left
+    REQUIRE(f[2] == 1000.0f);
+    REQUIRE(getBandAtk(proc.apvts, 0) == 1.0f);
+    REQUIRE(getBandAtk(proc.apvts, 1) == 2.0f);
+    REQUIRE(getBandAtk(proc.apvts, 2) == 0.0f); // 4N4: new band zeroed
+    REQUIRE(getBandAtk(proc.apvts, 3) == 3.0f); // shifted right
     REQUIRE(getBandSus(proc.apvts, 2) == 0.0f);
-    REQUIRE(getBandSus(proc.apvts, 3) == -4.0f);
+    REQUIRE(getBandSus(proc.apvts, 3) == -3.0f);
+
+    // Remove the 450 Hz node (order index 1): merged band keeps the LOWER
+    // neighbour's params (band 1 == 2.0 dB), higher bands shift left
+    // (removal semantics unchanged by 4N4).
+    REQUIRE(params::removeCrossoverNode(proc.apvts, 1));
+    REQUIRE(params::enabledXoverCount(proc.apvts) == 2);
+    REQUIRE(params::orderedXoverFreqs(proc.apvts, f) == 2);
+    REQUIRE(f[0] == 200.0f);
+    REQUIRE(f[1] == 1000.0f);
+    REQUIRE(getBandAtk(proc.apvts, 1) == 2.0f); // lower neighbour kept
+    REQUIRE(getBandAtk(proc.apvts, 2) == 3.0f); // shifted left
+    REQUIRE(getBandSus(proc.apvts, 1) == -2.0f);
+    REQUIRE(getBandSus(proc.apvts, 2) == -3.0f);
 
     // Removal never errors: out-of-range indices are no-ops.
-    REQUIRE(!params::removeCrossoverNode(proc.apvts, 3));
+    REQUIRE(!params::removeCrossoverNode(proc.apvts, 2));
     REQUIRE(!params::removeCrossoverNode(proc.apvts, -1));
-    REQUIRE(params::enabledXoverCount(proc.apvts) == 3);
+    REQUIRE(params::enabledXoverCount(proc.apvts) == 2);
 
-    // Insertion at the 5-node maximum is a no-op.
+    // Insertion at the 3-node maximum is a no-op (4N17: fourth refused).
     REQUIRE(params::insertCrossoverNode(proc.apvts, 8000.0f));
-    REQUIRE(params::insertCrossoverNode(proc.apvts, 9000.0f));
-    REQUIRE(params::enabledXoverCount(proc.apvts) == 5);
-    REQUIRE(!params::insertCrossoverNode(proc.apvts, 10000.0f));
-    REQUIRE(params::enabledXoverCount(proc.apvts) == 5);
+    REQUIRE(params::enabledXoverCount(proc.apvts) == 3);
+    REQUIRE(!params::insertCrossoverNode(proc.apvts, 9000.0f));
+    REQUIRE(params::enabledXoverCount(proc.apvts) == 3);
 
     // Infeasible insertion coerces instead of erroring: 600 Hz cannot sit
     // between 200 and 1000 Hz (feasible window [400, 500]), so it clamps.
@@ -244,6 +238,60 @@ TEST_CASE("4a slot insert/remove semantics", "[params][4a]") {
     REQUIRE(f[0] == 200.0f);
     REQUIRE(f[1] == 500.0f);
     REQUIRE(f[2] == 1000.0f);
+}
+
+TEST_CASE("4n17: four-band cap — counts, refuse, remove-add, raw reads", "[params][4n17]") {
+    // Single configuration value drives the product limit (editing-only,
+    // no parameter): 4 bands, crossovers derived - 1 (never a literal 3
+    // in product code; the literal below pins the dev-build value only).
+    static_assert(accent::params::kMaxActiveBands == 4, "dev-build cap");
+    static_assert(accent::params::kMaxActiveXovers == 3, "derived cap value");
+    StubProcessor proc;
+    float f[5]{};
+    // Fresh instance reaches band counts 1..4 (0..3 nodes).
+    REQUIRE(params::enabledXoverCount(proc.apvts) == 0);
+    REQUIRE(params::insertCrossoverNode(proc.apvts, 150.0f));
+    REQUIRE(params::enabledXoverCount(proc.apvts) == 1);
+    REQUIRE(params::insertCrossoverNode(proc.apvts, 500.0f));
+    REQUIRE(params::insertCrossoverNode(proc.apvts, 1500.0f));
+    REQUIRE(params::enabledXoverCount(proc.apvts) == 3);
+    REQUIRE(params::orderedXoverFreqs(proc.apvts, f) == 3);
+    REQUIRE(f[0] == 150.0f);
+    REQUIRE(f[1] == 500.0f);
+    REQUIRE(f[2] == 1500.0f);
+    // Fourth refused: clean no-op (documented false, state untouched).
+    REQUIRE(!params::insertCrossoverNode(proc.apvts, 5000.0f));
+    REQUIRE(params::enabledXoverCount(proc.apvts) == 3);
+    REQUIRE(params::orderedXoverFreqs(proc.apvts, f) == 3);
+    REQUIRE(f[2] == 1500.0f);
+    // Remove-then-add on a full instance re-enables insertion correctly.
+    REQUIRE(params::removeCrossoverNode(proc.apvts, 0));
+    REQUIRE(params::enabledXoverCount(proc.apvts) == 2);
+    REQUIRE(params::insertCrossoverNode(proc.apvts, 5000.0f));
+    REQUIRE(params::enabledXoverCount(proc.apvts) == 3);
+    REQUIRE(params::orderedXoverFreqs(proc.apvts, f) == 3);
+    REQUIRE(f[2] == 5000.0f);
+    // Direct host-style writes beyond the cap: the read path treats the
+    // highest node as inactive (drops beyond third in frequency order).
+    StubProcessor raw;
+    setXover(raw.apvts, 0, true, 150.0f);
+    setXover(raw.apvts, 1, true, 500.0f);
+    setXover(raw.apvts, 2, true, 1500.0f);
+    setXover(raw.apvts, 3, true, 5000.0f);
+    setXover(raw.apvts, 4, true, 12000.0f);
+    REQUIRE(params::enabledXoverCount(raw.apvts) == 3);
+    REQUIRE(params::orderedXoverFreqs(raw.apvts, f) == 3);
+    REQUIRE(f[0] == 150.0f);
+    REQUIRE(f[1] == 500.0f);
+    REQUIRE(f[2] == 1500.0f);
+    // Storage untouched: all five slots still exist with values intact.
+    auto* h3 = dynamic_cast<juce::AudioParameterFloat*>(
+        raw.apvts.getParameter(params::ids::xoverHz(3)));
+    auto* h4 = dynamic_cast<juce::AudioParameterFloat*>(
+        raw.apvts.getParameter(params::ids::xoverHz(4)));
+    REQUIRE(h3->get() == 5000.0f);
+    REQUIRE(h4->get() == 12000.0f);
+    std::printf("4n17-cap | 1..4 bands, 4th refused, remove-add, raw reads capped\n");
 }
 
 TEST_CASE("4a crossover persistence and upgrade", "[params][4a]") {
@@ -548,10 +596,15 @@ TEST_CASE("4m1 aggressive flag layout and defaults", "[params][4m1]") {
 }
 
 // ---------------------------------------------------------------------------
-// Step 4F (micro): percent-style labels for attack/sustain. DISPLAY ONLY:
-// parameter label "%" + exponent-percent text (value/6*100, signed integer
-// + " %" suffix). IDs, ranges, defaults, normalised mappings, automation,
-// schema, DSP: all byte-identical (pinned below).
+// Step 4F (micro) + Step 4N22 Change B: percent-style labels for
+// attack/sustain, DISPLAY ONLY. 4N22 re-normalization: the end of travel is
+// 100 % — attack scales by |kAttackDbCeil| (15 dB), sustain by
+// |kSustainDbCeil| (24 dB); the previous absolute "6 dB == 100 %" law
+// (attack +250 % / sustain +400 % at full travel) is retired. Signed
+// integer + explicit sign, zero never signs. Typed forms: sign/spacing
+// optional ("+50 %", "50 %", "-37%"); bare dB was never supported.
+// IDs, ranges, defaults, normalised mappings, automation, schema, DSP: all
+// byte-identical (pinned below).
 // ---------------------------------------------------------------------------
 
 TEST_CASE("4f attack/sustain percent display", "[params][4f]") {
@@ -582,17 +635,23 @@ TEST_CASE("4f attack/sustain percent display", "[params][4f]") {
     const auto& atk0id = params::ids::bandAttack(0);
     const auto& sus0id = params::ids::bandSustain(0);
 
-    // Anchors: 0 -> "0 %", +1.3 -> "+22 %" (21.67), -6 -> "-100 %",
-    // +15 -> "+250 %", -24 sustain -> "-400 %".
+    // Anchors (4N22 full travel = 100 %): 0 -> "0 %", +1.3 -> "+9 %"
+    // (8.667), -6 -> "-40 %", +15 -> "+100 %", -24 sustain -> "-100 %",
+    // +6 sustain -> "+25 %".
     REQUIRE(textOf(atk0id, 0.0f) == "0 %");
-    REQUIRE(textOf(atk0id, 1.3f) == "+22 %");
-    REQUIRE(textOf(atk0id, -6.0f) == "-100 %");
-    REQUIRE(textOf(atk0id, 15.0f) == "+250 %");
-    REQUIRE(textOf(atk0id, -15.0f) == "-250 %");
+    REQUIRE(textOf(atk0id, 1.3f) == "+9 %");
+    REQUIRE(textOf(atk0id, -6.0f) == "-40 %");
+    REQUIRE(textOf(atk0id, 15.0f) == "+100 %");
+    REQUIRE(textOf(atk0id, -15.0f) == "-100 %");
     REQUIRE(textOf(sus0id, 0.0f) == "0 %");
-    REQUIRE(textOf(sus0id, 24.0f) == "+400 %");
-    REQUIRE(textOf(sus0id, -24.0f) == "-400 %");
-    REQUIRE(textOf(sus0id, 6.0f) == "+100 %");
+    REQUIRE(textOf(sus0id, 24.0f) == "+100 %");
+    REQUIRE(textOf(sus0id, -24.0f) == "-100 %");
+    REQUIRE(textOf(sus0id, 6.0f) == "+25 %");
+
+    // Mid-travel proportionality (4N22): attack +50 % display == half of
+    // the +/-15 dB travel == 7.5 dB; sustain +50 % == 12 dB.
+    REQUIRE(textOf(atk0id, 7.5f) == "+50 %");
+    REQUIRE(textOf(sus0id, 12.0f) == "+50 %");
 
     // Label "%" + identical rule on all 12 (public band_0 and dormant 1..5).
     for (int b = 0; b <= 5; ++b) {
@@ -602,15 +661,15 @@ TEST_CASE("4f attack/sustain percent display", "[params][4f]") {
         REQUIRE(s != nullptr);
         REQUIRE(a->getLabel() == "%");
         REQUIRE(s->getLabel() == "%");
-        REQUIRE(textOf(params::ids::bandAttack(b), 1.3f) == "+22 %");
-        REQUIRE(textOf(params::ids::bandSustain(b), -6.0f) == "-100 %");
+        REQUIRE(textOf(params::ids::bandAttack(b), 1.3f) == "+9 %");
+        REQUIRE(textOf(params::ids::bandSustain(b), -6.0f) == "-25 %");
     }
 
     // Textual round-trip within display resolution. JUCE 8 getValueForText
     // returns the NORMALISED value (hosts feed it to setValue), so the
-    // round-trip compares normalised: 1 % display step = 0.06 units =
-    // 0.002 normalised (attack) / 0.00125 (sustain); rounding error <=
-    // half a step. Boundaries incl.
+    // round-trip compares normalised: 1 % display step = 0.15 units
+    // (attack) / 0.24 units (sustain) = 0.005 normalised on both (0.15/30,
+    // 0.24/48); rounding error <= half a step. Boundaries incl.
     auto normOf = [&](const juce::String& id, float denormalisedV) {
         auto* p = dynamic_cast<juce::AudioParameterFloat*>(
             proc.apvts.getParameter(id));
@@ -619,17 +678,23 @@ TEST_CASE("4f attack/sustain percent display", "[params][4f]") {
     };
     for (float v : { -15.0f, -6.0f, -1.3f, 0.0f, 1.3f, 6.0f, 15.0f }) {
         const float back = valueOf(atk0id, textOf(atk0id, v));
-        REQUIRE(std::fabs(back - normOf(atk0id, v)) <= 0.002f);
+        REQUIRE(std::fabs(back - normOf(atk0id, v)) <= 0.003f);
     }
     for (float v : { -24.0f, -6.0f, 0.0f, 6.0f, 24.0f }) {
         const float back = valueOf(sus0id, textOf(sus0id, v));
-        REQUIRE(std::fabs(back - normOf(sus0id, v)) <= 0.002f);
+        REQUIRE(std::fabs(back - normOf(sus0id, v)) <= 0.003f);
     }
-    // Generic-editor spellings parse back with the same rule ("+20 %" ->
-    // 1.2 units -> normalised; "20%" and "-100 %" likewise).
-    REQUIRE(std::fabs(valueOf(atk0id, "+20 %") - normOf(atk0id, 1.2f)) <= 1e-6f);
-    REQUIRE(std::fabs(valueOf(atk0id, "20%") - normOf(atk0id, 1.2f)) <= 1e-6f);
-    REQUIRE(std::fabs(valueOf(sus0id, "-100 %") - normOf(sus0id, -6.0f)) <= 1e-6f);
+
+    // 4N22 typed forms: explicit sign, sign-optional, spacing both ways.
+    // "+50 %" lands exactly mid-travel (attack 7.5 dB, sustain 12 dB);
+    // "-37 %" without whitespace parses the same.
+    REQUIRE(std::fabs(valueOf(atk0id, "+50 %") - normOf(atk0id, 7.5f)) <= 1e-6f);
+    REQUIRE(std::fabs(valueOf(atk0id, "50 %") - normOf(atk0id, 7.5f)) <= 1e-6f);
+    REQUIRE(std::fabs(valueOf(atk0id, "50%") - normOf(atk0id, 7.5f)) <= 1e-6f);
+    REQUIRE(std::fabs(valueOf(atk0id, "-37 %") - normOf(atk0id, -5.55f)) <= 1e-6f);
+    REQUIRE(std::fabs(valueOf(atk0id, "-37%") - normOf(atk0id, -5.55f)) <= 1e-6f);
+    REQUIRE(std::fabs(valueOf(sus0id, "+50 %") - normOf(sus0id, 12.0f)) <= 1e-6f);
+    REQUIRE(std::fabs(valueOf(sus0id, "-100 %") - normOf(sus0id, -24.0f)) <= 1e-6f);
 
     // Compatibility pin (Step 4H: census 58, schema 5 — the only two
     // intentional moves; ranges/defaults/order otherwise untouched).

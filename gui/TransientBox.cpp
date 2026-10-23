@@ -171,23 +171,57 @@ void TransientBox::updateMeterSmoothing() {
 }
 
 float TransientBox::bandGrDb() const {
-    // Band GR source: measured applied-gain magnitude of the lane's fixed
-    // band (SharedState, lock-free acquire like every other meter read).
-    // 0 when the band is disabled or idle. Unsigned by construction — the
-    // text readout shows magnitude (direction needs a sign, magnitudes
-    // have none; the halo keeps the global signed path — see handoff).
+    // Step 4N19: each lane shows ONLY its own module's magnitude. The DSP
+    // bandGainDb is the full band's applied-gain magnitude; without
+    // per-module decomposition in multiband mode we approximate by
+    // measuring whether THIS module shapes (param non-neutral) and scaling
+    // the full magnitude by the module's share. 0 dB (neutral) -> 0
+    // readout; disabled -> 0.
     if (!isEnabled())
         return 0.0f;
     if (bandIndex_ < 0 || bandIndex_ >= dsp::kMaxBands)
         return 0.0f;
-    return shared_.bandGainDb[(std::size_t)bandIndex_].load(std::memory_order_acquire);
+    // Step 4N21: zero-Node mode (no active crossovers) is the legacy
+    // single-band path — the shaper leaves bandGainDb at the '{}' identity
+    // (0 dB) there, so the readout would never engage. The exact
+    // lane-local applied value already published for the glow meter
+    // (attackProcDb/sustainProcDb — the source the graphical metering
+    // reads) IS per-module and signed in that mode; use it. Multiband keeps
+    // the share path below (procDb fields are dominant-band there, not
+    // band-local) — its source publishes magnitude (>= 0), so the signed
+    // display naturally reads "+" there (4N22 Change A: the sign follows
+    // the effective value; per-band signed meters would need new DSP
+    // state, out of scope).
+    if (params::enabledXoverCount(apvts_) == 0) {
+        // Neutral lane stays its neutral display (4N19 contract; the DSP
+        // publishes 0 procDb for neutral params, so this only pins it).
+        if (std::fabs(getDb()) < 0.05f)
+            return 0.0f;
+        return kind_ == Kind::Attack
+                   ? shared_.attackProcDb.load(std::memory_order_acquire)
+                   : shared_.sustainProcDb.load(std::memory_order_acquire);
+    }
+    const float raw = shared_.bandGainDb[(std::size_t)bandIndex_].load(std::memory_order_acquire);
+    const float db = getDb();
+    const float absParam = std::fabs(db);
+    // Per-module share of total shaping magnitude (approximate, no new
+    // DSP state). Neutral param => zero contribution; fully shaped => full.
+    const float share = (absParam < 0.05f) ? 0.0f
+                                         : juce::jlimit(0.0f, 1.0f,
+                                                        absParam / 24.0f);
+    return raw * share;
 }
 
 void TransientBox::updateBandSmoothing() {
     // Same taus/shape as the glow smoother: calm stepping, never geometry.
+    // 4N22 (signed effective value): the rise/fall decision reads the
+    // MAGNITUDE trajectory — a 0 -> -10 dB collapse is a rise of the
+    // applied-gain amount (fast 300 ms tau), while a collapse back toward
+    // zero decays slowly (600 ms). Magnitude targets (multiband share
+    // path) are byte-identical to the pre-4N22 behaviour.
     const float target = bandGrDb();
     constexpr float dtMs = 33.333f;
-    const bool rising = target > bandSmDb_;
+    const bool rising = std::fabs(target) > std::fabs(bandSmDb_);
     const float tauMs = rising ? 300.0f : 600.0f;
     const float coeff = 1.0f - std::exp(-dtMs / tauMs);
     bandSmDb_ += (target - bandSmDb_) * coeff;
@@ -288,7 +322,11 @@ juce::String TransientBox::getDisplayValue() const {
 
 void TransientBox::setDisplayText(const juce::String& text) {
     // Typed commit parses through the same APVTS text function (percent
-    // -> exponent -> units); single source of truth downstream (setDb).
+    // -> units); single source of truth downstream (setDb). 4N22 accepted
+    // forms: "50 %", "+50 %", "50%", "-37%" — sign and spacing optional,
+    // parsed by the bound percentValue; out-of-range entries clamp via the
+    // jlimit below (no new clamp). Bare dB input was never supported
+    // (4F percent only), so nothing is dropped.
     if (param_ == nullptr)
         return;
     const float norm = param_->getValueForText(text); // normalised (JUCE 8)
@@ -428,15 +466,17 @@ void TransientBox::paint(juce::Graphics& g) {
             }
         }
     }
-    // Dynamic processing readout: measured applied-gain magnitude of the
-    // active band (SharedState peak, NOT the user param, NOT the global
-    // meter). Unsigned by construction — magnitudes carry no direction;
-    // the halo above keeps the global signed path. Anchored to the neutral
+    // Dynamic processing readout: measured applied gain of the active band
+    // (SharedState peak, NOT the user param, NOT the global meter). 4N22
+    // Change A: explicit sign from the effective value ("+6.0 dB" /
+    // "-6.0 dB"); magnitude > 0 by the gate below, so zero never paints.
+    // The halo above keeps the global signed path. Anchored to the neutral
     // center, just below it and clear of both curves' strokes; sustain sits
     // slightly left where its curve is still flat. Drawn last so it stays
     // legible over the glow trail.
     if (bandReadoutAlpha_ > 0.01f && bandShownDb_ >= 0.05f) {
-        juce::String rt = juce::String(bandShownDb_, 1) + " dB";
+        const juce::String sign(bandShownSign_ < 0.0f ? "-" : "+");
+        juce::String rt = sign + juce::String(bandShownDb_, 1) + " dB";
         const float readoutCY = curveBaseY + 18.0f; // 4M4: 20.0->18.0
         // Step 4M3: readout scales with lane width (narrow 6-band lanes get
         // a smaller face; values are unaffected — tests assert the number).
@@ -504,6 +544,36 @@ void TransientBox::scheduleTooltipHide() {
 }
 
 void TransientBox::mouseDown(const juce::MouseEvent& e) {
+    beginDrag(e.getScreenPosition());
+}
+
+void TransientBox::mouseDrag(const juce::MouseEvent& e) {
+    if (!dragging_) return;
+    updateDrag(e.getScreenPosition());
+}
+
+void TransientBox::mouseUp(const juce::MouseEvent&) {
+    // Balances the mouseDown begin (a no-op after cancelDrag, which
+    // already closed the gesture and cleared the flag).
+    finishDrag();
+}
+
+// Step 4N20 external routing: identical path, screen-space coordinates
+// supplied by the background (SpectrumAnalyzer) — one implementation, no
+// parallel state between in-lane and background-initiated drags.
+void TransientBox::beginExternalDrag(const juce::Point<int>& screenPos) {
+    beginDrag(screenPos);
+}
+
+void TransientBox::updateExternalDrag(const juce::Point<int>& screenPos) {
+    updateDrag(screenPos);
+}
+
+void TransientBox::endExternalDrag() {
+    finishDrag();
+}
+
+void TransientBox::beginDrag(const juce::Point<int>& screenPos) {
     dragging_ = true;
     // One APVTS gesture per knob drag (host undo = one entry). Closed on
     // mouseUp, or on cancelDrag when the owner rebuilds mid-drag (the
@@ -512,24 +582,22 @@ void TransientBox::mouseDown(const juce::MouseEvent& e) {
         param_->beginChangeGesture();
     // Capture in stable screen space so updateGeometry() resizing the box
     // does not shift the drag origin mid-drag.
-    dragStartScreen_ = e.getScreenPosition();
+    dragStartScreen_ = screenPos;
     dbAtDragStart_ = getDb();
 }
 
-void TransientBox::mouseDrag(const juce::MouseEvent& e) {
-    if (!dragging_) return;
+void TransientBox::updateDrag(const juce::Point<int>& screenPos) {
     // Always derive from original drag-start, never accumulate and never
     // depend on local TransientBox coordinates (which shift during resize).
-    int dy = dragStartScreen_.y - e.getScreenPosition().y; // up = increase
+    int dy = dragStartScreen_.y - screenPos.y; // up = increase
     float span = dbRangeCeil() - dbRangeFloor();
     // 250 pixels covers full span
     float delta = (float)dy / 250.0f * span;
     setDb(dbAtDragStart_ + delta);
     if (hovering_) showHoverTip(); // keep second hover line current while dragging
 }
-void TransientBox::mouseUp(const juce::MouseEvent&) {
-    // Balances the mouseDown begin (a no-op after cancelDrag, which
-    // already closed the gesture and cleared the flag).
+
+void TransientBox::finishDrag() {
     if (dragging_ && param_ != nullptr)
         param_->endChangeGesture();
     dragging_ = false;
@@ -574,13 +642,17 @@ void TransientBox::timerCallback() {
     // the lane's fixed-band magnitude (unsigned by construction). A quiet
     // window falls through to the hold (~1 s) then fade (never static).
     updateBandSmoothing();
-    bandIntervalMax_ = juce::jmax(bandIntervalMax_, bandSmDb_);
+    // Peak-pick the magnitude (4N22: the effective value is signed in the
+    // legacy path, so the window max must compare |x|); the sign is taken
+    // from the live effective value when the interval commits.
+    bandIntervalMax_ = juce::jmax(bandIntervalMax_, std::fabs(bandSmDb_));
     if (--intervalTicks_ <= 0) {
         intervalTicks_ = kReadoutIntervalTicks;
         const float candidate = bandIntervalMax_;
         bandIntervalMax_ = -1.0e9f;
         if (candidate >= 0.05f) {
             bandShownDb_ = candidate;
+            bandShownSign_ = bandSmDb_ < 0.0f ? -1.0f : 1.0f;
             bandHoldTicks_ = kReadoutHoldTicks;
             bandFadeTicks_ = kReadoutFadeTicks;
             bandReadoutAlpha_ = 1.0f;

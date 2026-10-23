@@ -433,6 +433,45 @@ TEST_CASE("4i drag clamp holds range, ratio and order", "[dsp][spectrum][4i]") {
     REQUIRE(dsp::dragClampHz(1300.0, 1000.0, 1500.0) == Catch::Approx(750.0).margin(1e-9));
 }
 
+TEST_CASE("4n18 footprint window keeps both bands usable", "[dsp][spectrum][4n18]") {
+    // Authoritative minimum: the existing min card, decomposed.
+    REQUIRE(dsp::kMinBandFootprintPx == 110);
+    // Full plot: 110 px margins on both sides, mapped through normToFreq.
+    {
+        const auto w = dsp::footprintWindowHz(0.0, 1000.0, 1000.0);
+        REQUIRE(w.feasible);
+        REQUIRE(w.loHz == Catch::Approx(dsp::normToFreq(0.11)).margin(1e-9));
+        REQUIRE(w.hiHz == Catch::Approx(dsp::normToFreq(0.89)).margin(1e-9));
+    }
+    // Asymmetric span honours both neighbours, not just its own width.
+    {
+        const auto w = dsp::footprintWindowHz(291.0, 699.0, 1000.0);
+        REQUIRE(w.feasible);
+        REQUIRE(w.loHz == Catch::Approx(dsp::normToFreq(0.401)).margin(1e-9));
+        REQUIRE(w.hiHz == Catch::Approx(dsp::normToFreq(0.589)).margin(1e-9));
+    }
+    // Exactly two footprints: single-point window, still feasible.
+    {
+        const auto w = dsp::footprintWindowHz(100.0, 320.0, 1000.0);
+        REQUIRE(w.feasible);
+        REQUIRE(w.loHz == Catch::Approx(w.hiHz).margin(1e-12));
+    }
+    // Narrower spans are infeasible (no writes downstream); bounds read
+    // the full display range so a missed check degrades safely.
+    {
+        const auto w = dsp::footprintWindowHz(292.0, 392.0, 1000.0);
+        REQUIRE(!w.feasible);
+        REQUIRE(w.loHz == Catch::Approx(20.0).margin(1e-12));
+        REQUIRE(w.hiHz == Catch::Approx(20000.0).margin(1e-12));
+    }
+    // Degenerate viewport never divides or claims feasibility.
+    {
+        const auto w = dsp::footprintWindowHz(0.0, 0.0, 0.0);
+        REQUIRE(!w.feasible);
+    }
+    std::printf("4n18-foot | min 110, full/asym/exact/narrow/zero spans\n");
+}
+
 TEST_CASE("4h crossover labels format Hz and kilo readably", "[dsp][spectrum][4h]") {
     REQUIRE(dsp::formatXoverLabelHz(150.0) == "150");
     REQUIRE(dsp::formatXoverLabelHz(500.0) == "500");

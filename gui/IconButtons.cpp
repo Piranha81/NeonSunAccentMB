@@ -53,15 +53,13 @@ juce::Path muteCross() {
     return p;
 }
 
-// Power mark (Steps 4N9/4N12, canonical geometry, documented): open ring
+// Power mark (Steps 4N9/4N12, simplified 4N15, documented): open ring
 // (14 px box, top gap half-angle 0.55 rad — U+23FB style, never a full
 // circle) + vertical stub centred on the gap, starting above the ring
-// (y 2.5) and running 1.5 px past the centre so the slash crosses its
-// shaft — the 4N9 stub ended exactly ON the slash (12,12), merging the
-// two strokes into one blob. One diagonal slash at 45°, symmetric about
-// the centre (12,12), passing through ring and stub alike. Same artwork
-// in both states; state shows only in brightness/inversion. Stroke
-// 2.0*s like the speaker — one family.
+// (y 2.5) and running to just past the centre. The 4N12 diagonal slash
+// is gone (4N15: plain power symbol — still a BYPASS control, tooltips
+// unchanged). Same artwork in both states; state shows only in
+// brightness/inversion. Stroke 2.0*s like the speaker — one family.
 juce::Path powerMark() {
     juce::Path p;
     constexpr float pi = 3.14159265358979323846f;
@@ -71,9 +69,7 @@ juce::Path powerMark() {
     p.addArc(5.0f, 6.0f, 14.0f, 14.0f, 0.55f, -0.55f + 2.0f * pi,
              true); // ring, gap at top
     p.startNewSubPath(12.0f, 2.5f);
-    p.lineTo(12.0f, 14.5f); // stub: above ring, past centre (was 12.0)
-    p.startNewSubPath(6.0f, 18.0f);
-    p.lineTo(18.0f, 6.0f); // slash: 45°, centred (was 5.5/18.5-18.5/5.5)
+    p.lineTo(12.0f, 14.5f); // stub: above ring, just past centre
     return p;
 }
 

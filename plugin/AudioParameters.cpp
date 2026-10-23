@@ -11,26 +11,30 @@ using namespace juce;
 
 namespace {
 
-// Step 4F: exponent-percent display for attack/sustain (DISPLAY ONLY —
-// ranges, values, mappings, automation, state chunks all unchanged).
-// The gain law divides the parameter by the standard exponent divisor
-// (target = param/divisor * contrast), so the number is an exponent, not
-// a dB ceiling. Percent restores TC-compatible reading: 100 % = exponent
-// 1.0. Always uses the AGGRESSIVE divisor (Standard mode divides by 10
-// internally — a separate DSP mode; labels reflect aggressive mode, see
-// the handoff doc). Signed integer percent + "%" suffix: 0 -> "0 %",
-// +1.3 -> "+22 %", -6 -> "-100 %". The sign follows the rounded integer
-// (no "-0 %" ever). Single helper shared by all 12 parameters.
-juce::String exponentPercentText(float v, int /*maxLen*/) {
-    constexpr double kDiv = (double)dsp::DetectorConfig{}.aggressiveExponentDiv;
-    const int pct = (int)std::lround((double)v / kDiv * 100.0);
+// Step 4F: percent display for attack/sustain (DISPLAY ONLY — ranges,
+// values, automation, state chunks all unchanged).
+// Step 4N22 (Change B): full-travel normalization. The end of travel is
+// 100 %: attack scales by |kAttackDbCeil| (+/-15 dB), sustain by
+// |kSustainDbCeil| (+/-24 dB) — the previous absolute "6 dB == 100 %"
+// reading (attack +250 % / sustain +400 % at full travel) is gone. The
+// maxima come from the existing DSP range constants; no new tuning
+// constant. Signed integer percent + "%" suffix with an explicit sign:
+// +50 % shows "+50 %", reduction "-37 %", zero never signs (rounding
+// makes "-0 %" impossible). One helper shared by all 12 parameters; each
+// parameter binds its own module maximum at creation (the text functions
+// receive no ID). The gain law itself (aggressiveExponentDiv) is DSP
+// territory and stays untouched.
+juce::String percentText(float v, float maxAbs, int /*maxLen*/) {
+    const int pct = juce::roundToInt((double)v / (double)maxAbs * 100.0);
     return (pct > 0 ? juce::String("+") : juce::String()) + juce::String(pct)
            + " %";
 }
-float exponentPercentValue(const juce::String& s) {
-    constexpr double kDiv = (double)dsp::DetectorConfig{}.aggressiveExponentDiv;
-    // getFloatValue parses the leading number ("+20 %" -> 20.0).
-    return (float)(s.getFloatValue() / 100.0 * kDiv);
+float percentValue(const juce::String& s, float maxAbs) {
+    // Accepted typed forms (4N22): "50 %", "+50 %", "-37 %", "50%" and
+    // "-37%" — sign and spacing optional (getFloatValue parses the leading
+    // signed number); bare dB values were never supported (4F percent
+    // only). Out-of-range entries clamp through the consuming paths.
+    return (float)((double)s.getFloatValue() / 100.0 * (double)maxAbs);
 }
 
 } // namespace
@@ -59,8 +63,14 @@ juce::AudioProcessorValueTreeState::ParameterLayout createLayout() {
             0.0f,
             dormFloat(juce::AudioParameterFloatAttributes{}
                 .withLabel("%")
-                .withStringFromValueFunction(exponentPercentText)
-                .withValueFromStringFunction(exponentPercentValue))));
+                .withStringFromValueFunction(
+                    [maxAbs = std::fabs(dsp::kAttackDbCeil)](float v, int ml) {
+                        return percentText(v, maxAbs, ml);
+                    })
+                .withValueFromStringFunction(
+                    [maxAbs = std::fabs(dsp::kAttackDbCeil)](const juce::String& s) {
+                        return percentValue(s, maxAbs);
+                    }))));
 
         layout.add(std::make_unique<juce::AudioParameterFloat>(
             ids::bandSustain(b), "Band " + juce::String(b + 1) + " Sustain",
@@ -69,8 +79,14 @@ juce::AudioProcessorValueTreeState::ParameterLayout createLayout() {
             0.0f,
             dormFloat(juce::AudioParameterFloatAttributes{}
                 .withLabel("%")
-                .withStringFromValueFunction(exponentPercentText)
-                .withValueFromStringFunction(exponentPercentValue))));
+                .withStringFromValueFunction(
+                    [maxAbs = std::fabs(dsp::kSustainDbCeil)](float v, int ml) {
+                        return percentText(v, maxAbs, ml);
+                    })
+                .withValueFromStringFunction(
+                    [maxAbs = std::fabs(dsp::kSustainDbCeil)](const juce::String& s) {
+                        return percentValue(s, maxAbs);
+                    }))));
 
         // Double-click reset flag: when false the band is neutral & meter frozen.
         if (dormant) {

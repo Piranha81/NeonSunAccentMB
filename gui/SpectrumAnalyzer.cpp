@@ -6,6 +6,9 @@
 #include "SpectrumAnalyzer.h"
 #include "AccentLookAndFeel.h"
 #include "BandAccentPalette.h"
+#include "BandArea.h"
+#include "BandStrip.h"
+#include "TransientBox.h"
 #include "../plugin/AudioParameters.h"
 #include "../plugin/CrossoverParams.h"
 
@@ -115,12 +118,17 @@ void SpectrumAnalyzer::pollXoverOverlay() {
     // Step 4H: read-only crossover markers. Fresh atomic reads like every
     // other control (fillControls convention); cached here so paint only
     // touches plain floats. Deliberately polled — no listener storms for
-    // five slow-moving display values.
+    // slow-moving display values. Step 4N17: at most kMaxActiveXovers
+    // markers (ascending frequency order) via the shared capped helper —
+    // cache slots are positional (paint/hit/order only), storage identity
+    // resolves live through xoverSlotForOrderIndex on gestures.
+    float fxs[5]{};
+    const int m = params::orderedXoverFreqs(apvts_, fxs);
     bool changed = false;
     int enabled = 0;
     for (int n = 0; n < 5; ++n) {
-        const bool en = apvts_.getRawParameterValue(params::ids::xoverEnabled(n))->load() >= 0.5f;
-        const float hz = apvts_.getRawParameterValue(params::ids::xoverHz(n))->load();
+        const bool en = n < m;
+        const float hz = en ? fxs[n] : 0.0f;
         if (en != xoverEn_[n] || (en && hz != xoverHz_[n])) {
             xoverEn_[n] = en;
             xoverHz_[n] = hz;
@@ -202,12 +210,27 @@ double SpectrumAnalyzer::freqAtX(float xPos, juce::Rectangle<float> bounds) cons
 }
 
 void SpectrumAnalyzer::mouseDown(const juce::MouseEvent& e) {
+    laneDrag_ = nullptr;
     pressLeft_ = e.mods.isLeftButtonDown();
     pressOnNode_ = false;
     grabbedSlot_ = -1;
     dragOrder_ = -1;
     if (!pressLeft_)
         return; // left-button gestures only
+    // Step 4N20: expanded lane bodies overflow their fixed strip cards, so
+    // JUCE delivers those points here (background) — same routing as the
+    // 4N16 double-click, LIVE body geometry only (bounds grow/shrink with
+    // the param, neutral regions return to analyzer behavior
+    // automatically). Body priority over nodes/add: one gesture, hovered
+    // icon column and card interiors never reach this path.
+    if (auto* area = findParentComponentOfClass<BandArea>()) {
+        const auto at = area->getLocalPoint(this, e.getPosition());
+        if (auto* box = area->transientBoxAt(at)) {
+            box->beginExternalDrag(e.getScreenPosition());
+            laneDrag_ = box;
+            return;
+        }
+    }
     pressX_ = e.x;
     pressY_ = e.y;
     const int hit = hitNode((float)e.x, getLocalBounds().toFloat());
@@ -256,11 +279,47 @@ void SpectrumAnalyzer::dragNodeTo(float xPos, juce::Rectangle<float> bounds) {
         (dragOrder_ < m - 1) ? (double)fxs[dragOrder_ + 1] : 0.0;
     const double clamped =
         dsp::dragClampHz(freqAtX(xPos, bounds), prev, next);
+    // Step 4N18 footprint: intersect with the window keeping the minimum
+    // footprint inside BOTH adjacent bands. Span from the OTHER nodes +
+    // viewport only (never this node's own candidate — no feedback, no
+    // retreating boundary); blocked drags resume by nearest-bound mapping.
+    // Infeasible spans (external narrow states) keep the ratio clamp only.
+    double f = clamped;
+    const double plotW = (double)bounds.getWidth();
+    if (plotW > 0.0) {
+        const double spanLo = (dragOrder_ > 0)
+            ? dsp::freqToNorm((double)fxs[dragOrder_ - 1]) * plotW
+            : 0.0;
+        const double spanHi = (dragOrder_ < m - 1)
+            ? dsp::freqToNorm((double)fxs[dragOrder_ + 1]) * plotW
+            : plotW;
+        const auto win = dsp::footprintWindowHz(spanLo, spanHi, plotW);
+        if (win.feasible)
+            f = juce::jlimit(win.loHz, win.hiHz, clamped);
+    }
     const auto& r = p->getNormalisableRange();
     // Mouse-event rate IS the coalescing (standard JUCE drag pattern):
     // the DSP slew limiter (10 oct/s) + blend keep audio click-free.
     p->setValueNotifyingHost(
-        r.convertTo0to1(juce::jlimit(r.start, r.end, (float)clamped)));
+        r.convertTo0to1(juce::jlimit(r.start, r.end, (float)f)));
+}
+
+void SpectrumAnalyzer::dragOrderIndexTo(int orderIndex, float xPos) {
+    // Test seam (Step 4N18): drives the exact node-drag commit path
+    // headless (slot resolution + both clamps + param write, no gesture),
+    // bypassing only the peer-gated marker cache that mouseDown would
+    // normally fill. Slot resolution mirrors mouseDown via the same live
+    // helper; state cleared afterwards like mouseUp.
+    const int slot = params::xoverSlotForOrderIndex(apvts_, orderIndex);
+    if (slot < 0)
+        return;
+    grabbedSlot_ = slot;
+    dragOrder_ = orderIndex;
+    pressOnNode_ = true;
+    dragNodeTo(xPos, getLocalBounds().toFloat());
+    grabbedSlot_ = -1;
+    dragOrder_ = -1;
+    pressOnNode_ = false;
 }
 
 void SpectrumAnalyzer::endNodeDrag() {
@@ -273,7 +332,35 @@ void SpectrumAnalyzer::endNodeDrag() {
     dragOrder_ = -1;
 }
 
+TransientBox* SpectrumAnalyzer::laneDragTarget() {
+    // Validate against the live topology: the box pointer is only
+    // COMPARED (never dereferenced before this), so a topology rebuild
+    // mid-gesture neutralizes the drag instead of dangling.
+    if (laneDrag_ == nullptr)
+        return nullptr;
+    auto* area = findParentComponentOfClass<BandArea>();
+    if (area == nullptr)
+        return nullptr;
+    for (int i = 0; i < area->stripCount(); ++i) {
+        auto* s = area->strip(i);
+        if (s == nullptr)
+            continue;
+        if (laneDrag_ == &s->attackBox() || laneDrag_ == &s->sustainBox())
+            return laneDrag_;
+    }
+    return nullptr;
+}
+
 void SpectrumAnalyzer::mouseDrag(const juce::MouseEvent& e) {
+    if (laneDrag_ != nullptr) {
+        // Step 4N20: forward background-initiated lane drags through the
+        // lane's own path (screen-space, same commit code).
+        if (auto* box = laneDragTarget())
+            box->updateExternalDrag(e.getScreenPosition());
+        else
+            laneDrag_ = nullptr; // owner rebuilt mid-gesture
+        return;
+    }
     if (!pressLeft_ || !pressOnNode_ || grabbedSlot_ < 0)
         return;
     if (!gestureOpen_) {
@@ -293,6 +380,17 @@ void SpectrumAnalyzer::mouseUp(const juce::MouseEvent& e) {
         return;
     }
     pressLeft_ = false;
+    if (laneDrag_ != nullptr) {
+        // Step 4N20: close the forwarded lane gesture (validated; a lane
+        // rebuilt mid-gesture already ended its gesture via cancelDrag).
+        if (auto* box = laneDragTarget())
+            box->endExternalDrag();
+        laneDrag_ = nullptr;
+        pressOnNode_ = false;
+        grabbedSlot_ = -1;
+        dragOrder_ = -1;
+        return;
+    }
     if (gestureOpen_) {
         endNodeDrag(); // a drag happened: no click interpretation
     } else if (pressOnNode_) {
@@ -319,6 +417,21 @@ void SpectrumAnalyzer::mouseMove(const juce::MouseEvent& e) {
 void SpectrumAnalyzer::mouseDoubleClick(const juce::MouseEvent& e) {
     if (!e.mods.isLeftButtonDown())
         return; // double-click fires on the second press (button down)
+    // Step 4N16: expanded lane bodies overflow their fixed strip cards,
+    // so JUCE delivers those points here (background) instead of to the
+    // lane. The current body keeps priority over add/remove: run the
+    // lane's existing reset action once and consume (return — no
+    // fall-through, no redispatch into the newly exposed area). Live
+    // geometry only: shrunk regions resume analyzer behavior below.
+    // Events the owner routed elsewhere (buttons, lanes in-card, header,
+    // footer) never reach this path — z-priority preserved.
+    if (auto* area = findParentComponentOfClass<BandArea>()) {
+        const auto at = area->getLocalPoint(this, e.getPosition());
+        if (auto* box = area->transientBoxAt(at)) {
+            box->mouseDoubleClick(e); // existing reset, body ignores coords
+            return;
+        }
+    }
     const auto bounds = getLocalBounds().toFloat();
     const int hit = hitNode((float)e.x, bounds);
     if (hit >= 0) {
@@ -334,11 +447,13 @@ void SpectrumAnalyzer::mouseDoubleClick(const juce::MouseEvent& e) {
         return;
     }
     // Add on empty area via the existing insert helper (clamps into the
-    // feasible window; infeasible/full-house returns false).
+    // feasible window; infeasible/full-house returns false). 4N17: the
+    // house is full at kMaxActiveXovers (capped count) — the fourth
+    // crossover takes the existing deny path (no writes, no gesture).
     float fxs[5]{};
     const int m = params::orderedXoverFreqs(apvts_, fxs);
     const double want = freqAtX((float)e.x, bounds);
-    if (m >= 5) {
+    if (m >= params::kMaxActiveXovers) {
         denyRelX_ =
             (bounds.getWidth() > 0.0f)
                 ? ((float)e.x - bounds.getX()) / bounds.getWidth()
@@ -355,7 +470,35 @@ void SpectrumAnalyzer::mouseDoubleClick(const juce::MouseEvent& e) {
             break;
         }
     }
-    if (params::insertCrossoverNode(apvts_, (float)want)) {
+    // Step 4N18: the new node must leave room for BOTH resulting cards.
+    // Span from the neighbours at the insertion position (or plot edges);
+    // deny (existing feedback, no writes) when even the minimum
+    // footprints don't fit. Otherwise pre-clamp want into the footprint
+    // window so the helper's ratio clamp starts from a feasible candidate
+    // (a ratio clamp can still shave below it in edge cases — layout
+    // containment backstops that without overlap or node moves).
+    double wantF = want;
+    {
+        const double plotW = (double)bounds.getWidth();
+        if (plotW > 0.0) {
+            const double spanLo = (pos > 0)
+                ? dsp::freqToNorm((double)fxs[pos - 1]) * plotW
+                : 0.0;
+            const double spanHi = (pos < m)
+                ? dsp::freqToNorm((double)fxs[pos]) * plotW
+                : plotW;
+            const auto win = dsp::footprintWindowHz(spanLo, spanHi, plotW);
+            if (!win.feasible) {
+                denyRelX_ = ((float)e.x - bounds.getX()) / plotW;
+                denyUntil_ = juce::Time::getMillisecondCounter() + 300;
+                gridDirty_ = true;
+                repaint();
+                return;
+            }
+            wantF = juce::jlimit(win.loHz, win.hiHz, want);
+        }
+    }
+    if (params::insertCrossoverNode(apvts_, (float)wantF)) {
         // Selection follows slot semantics: bands above the insertion
         // point shift right (the split band keeps its lower slot).
         if (selectedBand_ > pos)

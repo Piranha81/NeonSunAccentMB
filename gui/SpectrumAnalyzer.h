@@ -14,6 +14,8 @@
 
 namespace accent::gui {
 
+class TransientBox;
+
 class SpectrumAnalyzer final : public juce::Component,
                                private juce::Timer,
                                private juce::AudioProcessorValueTreeState::Listener {
@@ -33,6 +35,9 @@ public:
     // Step 4J: selection source of truth (4I slot model, -1 = none).
     // Polled by the owner at timer cadence — no new classes, no callbacks.
     [[nodiscard]] int getSelectedBand() const noexcept { return selectedBand_; }
+    // Test seam (Step 4N18): drives the exact node-drag commit path
+    // headless — see the .cpp note. Production code never calls this.
+    void dragOrderIndexTo(int orderIndex, float xPos);
 
 private:
     void timerCallback() override;
@@ -50,6 +55,11 @@ private:
     void beginNodeDrag();
     void dragNodeTo(float xPos, juce::Rectangle<float> bounds);
     void endNodeDrag();
+    // Step 4N20: re-validates the captured background lane drag against
+    // the live strip topology (comparison only — never dereferences a
+    // disposed lane) so a mid-gesture rebuild can't dangle.
+    TransientBox* laneDragTarget();
+    TransientBox* laneDrag_ = nullptr; // external lane drag, null = none
 
     juce::AudioProcessorValueTreeState& apvts_;
     SpectrumEngine engine_;

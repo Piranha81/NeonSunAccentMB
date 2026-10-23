@@ -10,6 +10,7 @@
 namespace accent::gui {
 class SpectrumAnalyzer;
 class BandStrip;
+class TransientBox;
 
 // BypassVeil — editor-level translucent overlay (Step 4N13): dims the
 // full-height frequency segment of each bypassed (Enabled=false) band so
@@ -71,6 +72,19 @@ public:
         return (k >= 0 && k < (int)strips_.size()) ? strips_[(std::size_t)k].get()
                                                    : nullptr;
     }
+    [[nodiscard]] SpectrumAnalyzer* spectrum() noexcept { return spectrum_.get(); }
+
+    // Step 4N16 live body hit-routing: the lane whose CURRENT expanded
+    // body (value-driven bounds, strip coords -> area coords) contains
+    // the point, or nullptr. Expanded lanes overflow their fixed strip
+    // cards, so JUCE delivers those points to the fullscreen spectrum
+    // behind — the analyzer consults this before its add/remove path so
+    // the body keeps priority (reset once, consumed). Frontmost strip
+    // first (reverse add order = z-order); attack before sustain
+    // (disjoint columns — order never matters). Body == lane bounds
+    // (the filled panel); halo spill, frame pads and gaps are NOT
+    // bodies. Live only: shrunk regions instantly stop matching.
+    [[nodiscard]] TransientBox* transientBoxAt(juce::Point<int> areaPos) noexcept;
 
 private:
     void timerCallback() override;

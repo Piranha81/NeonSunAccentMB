@@ -48,9 +48,9 @@ protected:
                      bool shouldDrawButtonAsDown) override;
 };
 
-// Bypass toggle (Step 4N9): per-band processing bypass (band stays audible
-// through the crossover sum, shaping off). Power-style icon with diagonal
-// slash — same artwork both states (4N8 discipline), dim when inactive,
+// Bypass toggle (Step 4N9, artwork 4N15): per-band processing bypass (band
+// stays audible through the crossover sum, shaping off). Plain power
+// symbol — same artwork both states (4N8 discipline), dim when inactive,
 // inverted neutral chip when active. The owner cycles the inverted param
 // (Bypass ON = Enabled OFF); paint reads bypassed_ only.
 class BypassButton final : public juce::Button {
