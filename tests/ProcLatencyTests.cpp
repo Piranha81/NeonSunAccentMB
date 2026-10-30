@@ -1647,6 +1647,100 @@ TEST_CASE("4n22: explicit sign + 100%-full-travel display", "[proc][4n22]") {
                 atk0.bandGrDbShown(), atk0.bandGrDbShownSign());
 }
 
+TEST_CASE("4n23: halo direction follows the lane's own sign", "[proc][4n23]") {
+    juceInit();
+    accent::AudioProcessor proc;
+    GestureLog gestures;
+    proc.addListener(&gestures);
+    accent::gui::BandArea area(proc.apvts, proc.shared);
+    area.setSize(1000, 612);
+    area.setVisible(true);
+    area.pollBandTopology(); // zero nodes: single strip, band 0
+    REQUIRE(area.stripCount() == 1);
+    auto* strip = area.strip(0);
+    auto& atk = strip->attackBox();
+    auto& sus = strip->sustainBox();
+
+    auto cycle = [](accent::gui::TransientBox& b) {
+        for (int i = 0; i < 32; ++i)
+            b.timerCallback();
+    };
+
+    // (a) Legacy single-band: the smoothed value is the exact per-module
+    //     signed amount — the halo direction follows its sign, unchanged.
+    atk.setDb(12.0f);
+    sus.setDb(0.0f);
+    proc.shared.attackProcDb.store(6.0f, std::memory_order_release);
+    proc.shared.sustainProcDb.store(0.0f, std::memory_order_release);
+    cycle(atk);
+    cycle(sus);
+    REQUIRE(atk.bandHaloVisible());
+    REQUIRE(atk.bandHaloIncrease()); // positive amount -> trail above curve
+    REQUIRE(!sus.bandHaloVisible());  // neutral lane stays visually neutral
+    proc.shared.attackProcDb.store(-6.0f, std::memory_order_release);
+    cycle(atk);
+    REQUIRE(atk.bandHaloVisible());
+    REQUIRE(!atk.bandHaloIncrease()); // negative amount -> trail below curve
+    std::printf("4n23-legacy | signed directions exact, neutral lane clean\n");
+
+    // (b) Multiband (2 bands): the report reproduction. Attack mildly
+    //     positive, Sustain fully negative; dominant-band meter pollution
+    //     flips the procDb sign while the lane's numeric readout (4N19
+    //     share path) stays correctly positive. The halo must NOT borrow
+    //     that polarity: direction follows the lane's own parameter sign.
+    REQUIRE(accent::params::insertCrossoverNode(proc.apvts, 150.0f));
+    area.pollBandTopology();
+    REQUIRE(area.stripCount() == 2);
+    auto* st0 = area.strip(0);
+    auto& atk0 = st0->attackBox();
+    auto& sus0 = st0->sustainBox();
+    atk0.setDb(0.45f);  // == +3 % on Attack (0.15 dB per percentage)
+    sus0.setDb(-24.0f); // == -100 % on Sustain
+    // Worst-case pollution: score-picked dominant terms carry the OTHER
+    // module's/band's polarity.
+    proc.shared.attackProcDb.store(-20.0f, std::memory_order_release);
+    proc.shared.sustainProcDb.store(6.0f, std::memory_order_release);
+    proc.shared.bandGainDb[0].store(8.0f, std::memory_order_release);
+    cycle(atk0);
+    cycle(sus0);
+    REQUIRE(atk0.bandHaloVisible());           // lane active: gates pass
+    REQUIRE(atk0.bandHaloIncrease());          // FIX: own sign is +, even with
+                                               // the polluted -20 procDb
+    REQUIRE(sus0.bandHaloVisible());
+    REQUIRE(!sus0.bandHaloIncrease());         // FIX: own sign is - (cut)
+    REQUIRE(atk0.bandReadoutVisible());        // numeric stays the share path
+    std::printf(
+        "4n23-mb | atk up (own +3%%) despite polluted sign, sus down (own -100%%)\n");
+
+    // (c) Mirrored: Attack negative, Sustain positive - same correctness.
+    atk0.setDb(-24.0f);
+    sus0.setDb(0.45f);
+    proc.shared.attackProcDb.store(+20.0f, std::memory_order_release);
+    proc.shared.sustainProcDb.store(-6.0f, std::memory_order_release);
+    cycle(atk0);
+    cycle(sus0);
+    REQUIRE(atk0.bandHaloVisible());
+    REQUIRE(!atk0.bandHaloIncrease()); // mirrored: own sign is - -> reduction
+    REQUIRE(sus0.bandHaloVisible());
+    REQUIRE(sus0.bandHaloIncrease());  // mirrored: own sign is + -> increase
+    std::printf("4n23-mirror | opposite signs -> opposite halo directions\n");
+
+    // (d) 4N19 neutrality is untouched: a neutral lane renders nothing even
+    //     with maximum cross-module pollution, and stays hidden in numeric
+    //     after the hold+fade fully elapses (160 ticks, as in 4n21).
+    atk0.setDb(0.0f);
+    sus0.setDb(-24.0f);
+    proc.shared.attackProcDb.store(-20.0f, std::memory_order_release);
+    proc.shared.sustainProcDb.store(8.0f, std::memory_order_release);
+    for (int i = 0; i < 160; ++i)
+        atk0.timerCallback();
+    REQUIRE(!atk0.bandHaloVisible());      // neutral param fails the gate
+    REQUIRE(!atk0.bandReadoutVisible());   // 4N19 numeric gating preserved
+    std::printf("4n23-neutral | polluted meter, neutral lane dark\n");
+    REQUIRE(gestures.events.empty());      // render path opens no gestures
+    proc.removeListener(&gestures);
+}
+
 TEST_CASE("4m3: aggressive toggle flips only its band flag", "[proc][4m3]") {
     juceInit();
     accent::AudioProcessor proc;

@@ -3811,3 +3811,79 @@ lane-local gating + neutral invisible preserved; 4N20 drag routing,
 4N16 reset, 4N13 veil, 4N11 frames, 4N10 unclipped, palette/red rule,
 bypass semantics — no surface touched; graded: ctest 3/3 green twice,
 ASan 3/3 exit 0, artifacts fresh.
+
+## Step 4N23 — directional halo sign fix (graphics match the lane's own sign)
+
+User report: with two sounding bands, Attack +3 % and Sustain -100 %, the
+ATTACK box rendered its directional halo BELOW the curve (reduction look)
+while the box's numeric readout was correctly positive.
+
+### Root cause (traced; tree wins)
+The halo block in `gui/TransientBox.cpp` derives the trail direction from
+the smoothed glow-meter value: `isIncrease = smoothedProcDb_ > 0.0f`, and
+`getProcDb()` loads `SharedState::attackProcDb`/`sustainProcDb`. In
+MULTIBAND mode those two fields are NOT band-local (4N19 documented them
+as dominant-band): the DSP chooses, per module, the term with the best
+score across ALL sounding bands (`atkScore = absVal * |atkTerm|`,
+dsp/TransientShaper.cpp ~704-718) and publishes only that one value. A
+score-picked term can carry the dominant band's/module's polarity, so the
+ATTACK halo followed a NEGATIVE dominant-band term while the lane's own
+numeric readout (4N19 share path: `bandGainDb * |param|/24`) stayed
+correctly positive. Zero sign-policy change on the DSP side in this scope;
+the renderer borrowed a polarity that did not belong to the lane.
+
+### Fix (rendering layer only)
+- `gui/TransientBox.h/cpp`: the halo's visibility predicate and direction
+  moved into two const seams `bandHaloVisible()` / `bandHaloIncrease()`
+  (same style as `bandReadoutVisible()`), called by paint() — the gates
+  are byte-identical (|smoothed| >= 0.05, enabled, |param| >= 0.05) and
+  the magnitude/reach math is untouched (still driven by `bandHaloVisible`
+  fail-early + `smoothedProcDb_` and the same `norm` formula).
+- Direction rule: single-band (zero-node) mode keeps the EXACT signed
+  mapping (`smoothedProcDb_ > 0`). Multiband mode follows the LANE'S OWN
+  signed intent: `getDb() >= 0` (the user parameter is the only per-lane
+  signed value available without new DSP meters). Result: Attack + ->
+  trail above, Attack - -> below, Sustain + -> above, Sustain - -> below,
+  each lane independently; a neutral lane stays neutral (its param fails
+  the shared gate regardless of the other lane's meter pollution).
+- No DSP, param, timer, capacity, census or 4N19 numeric-gating change:
+  `bandGrDb()`/`updateBandSmoothing()`/timers untouched; the numeric
+  readout and its 4N22 sign convention are unchanged.
+
+### Deliberate behavior note (pre-existing, still standing)
+In multiband the lane numeric readout stays the positive share magnitude
+(4N22 documented deviation: per-band signed meters would need new DSP
+state, forbidden here). The 4N23 fix aligns the GRAPHICS with the lane's
+own sign per the report; the multiband numeric sign limitation remains
+documented, untouched.
+
+### Tests
+- New `[proc][4n23]` (60th proc case): (a) legacy single-band directions
+  exact (+6 up, -6 down) and the neutral sustain lane stays hidden under
+  active attack metering; (b) report reproduction, 2 bands: Attack +3 %
+  (setDb 0.45) / Sustain -100 % with WORST-CASE pollution (attackProcDb
+  -20, sustainProcDb +6): attack halo UP (own + sign), sustain halo DOWN
+  (own - sign), numeric readout visible; (c) mirrored sign combination;
+  (d) neutrality: neutral attack lane stays halo-dark and readout-dark
+  (160-tick hold/fade elapsed) under maximum pollution; zero gestures.
+- Suite 3/3 green twice consecutively (dsp 709,765/41; param 942/22;
+  proc 5,517,416/60). Release zero warnings. ASan exit 0 on all three
+  binaries, first pass, no flakes. Artifacts rebuilt fresh: Standalone
+  `Accent.exe` 7,419,392 B (2026-10-29 15:33:53), VST3 8,043,008 B
+  (15:27:24), `moduleinfo.json` 1,022 B (17:18:38).
+
+### Manual checks (Reaper/Windows - USER-RUN, pending)
+- 2 bands, Attack +3 % / Sustain -100 % on band 0: attack halo renders
+  above the curve (positive look), matching its numeric readout; sustain
+  halo renders below the curve.
+- Mirror (Attack - / Sustain +): opposite directions per lane.
+- One lane neutral: no halo and no readout on that lane, regardless of
+  mix.
+- Single-band mode: signed halo direction still exact for both lanes.
+
+### Stop conditions (checked point by point)
+Scope: GUI/rendering only (files: gui/TransientBox.h, gui/TransientBox.cpp,
+tests/ProcLatencyTests.cpp). No DSP/param/range/audio/timer/capacity
+changes. Numeric readout untouched. 4N19 lane-local gating preserved and
+re-asserted by test (d). Census 58 params / schema 5 pinned by
+[params][4f]. Suite + ASan + fresh artifacts verified.

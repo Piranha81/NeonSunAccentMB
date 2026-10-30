@@ -354,6 +354,37 @@ float TransientBox::getProcDb() const {
     return db;
 }
 
+bool TransientBox::bandHaloVisible() const noexcept {
+    // Exact predicate the paint block gates the directional halo with:
+    // smoothed DSP activity + enabled + non-neutral lane parameter.
+    if (std::fabs(smoothedProcDb_) < 0.05f)
+        return false;
+    if (!isEnabled())
+        return false;
+    return std::fabs(getDb()) >= 0.05f;
+}
+
+bool TransientBox::bandHaloIncrease() const noexcept {
+    // Step 4N23 (rendering only): the halo direction source.
+    // Single-band (zero-node) mode: the smoothed value is the exact
+    // per-module signed applied amount — its sign is authoritative and the
+    // numeric readout is signed the same way.
+    // Multiband mode: the SharedState procDb fields publish the dominant
+    // band's terms picked by score across ALL sounding bands (dsp/
+    // TransientShaper.cpp starting at ~700) — not band-local — so their sign
+    // can carry another band's or module's polarity (the user report:
+    // Attack +3 %, Sustain -100 %, 2 bands: the ATTACK halo pulled down by
+    // the score-picked negative term while the lane's numeric readout — the
+    // 4N19 share path — was correctly positive). The renderer must not
+    // borrow that polarity: this lane's own signed intent is its user
+    // parameter, so the direction follows getDb(); magnitude and reach
+    // still come from the smoothed DSP value. 4N19 neutrality is untouched:
+    // a neutral lane fails the shared gates in bandHaloVisible().
+    if (params::enabledXoverCount(apvts_) == 0)
+        return smoothedProcDb_ > 0.0f;
+    return getDb() >= 0.0f;
+}
+
 void TransientBox::paint(juce::Graphics& g) {
     auto bounds = getLocalBounds().toFloat();
     const bool enabled = isEnabled();
@@ -413,54 +444,56 @@ void TransientBox::paint(juce::Graphics& g) {
     // Strictly above the curve for gain increase, strictly below for reduction.
     // Applied along the ENTIRE curve length; never clipped by the center line
     // (only by the box bounds). No GlowEffect / symmetric radial blur.
+    // Step 4N23: visibility predicate and DIRECTION live in bandHaloVisible()
+    // / bandHaloIncrease() (shared with the test seams); magnitude and reach
+    // still come from the smoothed DSP value, exactly as before.
     {
         const float meterDb = smoothedProcDb_;
-        if (std::fabs(meterDb) >= 0.05f) {
+        if (bandHaloVisible()) {
             const float paramDb = getDb(); // scale only — never the drive
-            if (std::fabs(paramDb) >= 0.05f) {
-                const bool isIncrease = meterDb > 0.0f;
-                // Reach normalized so proc == param drives the extreme point to
-                // the inner box edge. Direction always follows procDb.
-                const float norm = juce::jlimit(0.0f, 1.0f,
-                                                std::fabs(meterDb) / std::fabs(paramDb));
-                if (norm > 0.0f) {
-                    // Same per-kind contour as the painted curve (never drifts).
-                    const EnvelopeGeom eg = envelopeGeom(curveLeft, curveW, curveBaseY,
-                                                         bounds.getY() + 3.6f); // 4M4
-                    juce::Path contour;
-                    float extremeY = curveBaseY;
-                    if (kind_ == Kind::Attack) {
-                        buildAttackContour(contour, eg);
-                        extremeY = isIncrease ? eg.peakY : eg.startY;
-                    } else {
-                        buildSustainContour(contour, eg);
-                        extremeY = isIncrease ? eg.plateauY : eg.tailEndY;
-                    }
-                    const float innerTop = bounds.getY() + 1.0f;
-                    const float innerBottom = bounds.getBottom() - 1.0f;
-                    const float dist = isIncrease ? (extremeY - innerTop)
-                                                  : (innerBottom - extremeY);
-                    const float reach = juce::jmax(0.0f, dist + 8.0f) * norm;
-                    if (reach > 0.5f) {
-                        // Visible tapered trail: copies shifted ONLY in the
-                        // processing direction, slightly thinner with distance
-                        // and only slightly more transparent. Outer edge follows
-                        // the contour; clipped only by the box bounds.
-                        constexpr int steps = 16;
-                        const float baseAlpha = 0.34f + 0.14f * norm;
-                        for (int i = 1; i <= steps; ++i) {
-                            const float t = (float)i / (float)steps;
-                            const float offset = reach * t;
-                            const float alpha = baseAlpha * (1.0f - 0.22f * t);
-                            juce::Path shifted = contour;
-                            shifted.applyTransform(juce::AffineTransform::translation(
-                                0.0f, isIncrease ? -offset : offset));
-                            g.setColour(accent().withAlpha(
-                                juce::jlimit(0.0f, 0.50f, alpha)));
-                            g.strokePath(shifted, juce::PathStrokeType(
-                                3.4f - 2.0f * t, juce::PathStrokeType::curved,
-                                juce::PathStrokeType::rounded));
-                        }
+            const bool isIncrease = bandHaloIncrease();
+            // Reach normalized so proc == param drives the extreme point to
+            // the inner box edge. Magnitude still follows the smoothed DSP
+            // value; 4N23 fixes only the direction source.
+            const float norm = juce::jlimit(0.0f, 1.0f,
+                                            std::fabs(meterDb) / std::fabs(paramDb));
+            if (norm > 0.0f) {
+                // Same per-kind contour as the painted curve (never drifts).
+                const EnvelopeGeom eg = envelopeGeom(curveLeft, curveW, curveBaseY,
+                                                     bounds.getY() + 3.6f); // 4M4
+                juce::Path contour;
+                float extremeY = curveBaseY;
+                if (kind_ == Kind::Attack) {
+                    buildAttackContour(contour, eg);
+                    extremeY = isIncrease ? eg.peakY : eg.startY;
+                } else {
+                    buildSustainContour(contour, eg);
+                    extremeY = isIncrease ? eg.plateauY : eg.tailEndY;
+                }
+                const float innerTop = bounds.getY() + 1.0f;
+                const float innerBottom = bounds.getBottom() - 1.0f;
+                const float dist = isIncrease ? (extremeY - innerTop)
+                                              : (innerBottom - extremeY);
+                const float reach = juce::jmax(0.0f, dist + 8.0f) * norm;
+                if (reach > 0.5f) {
+                    // Visible tapered trail: copies shifted ONLY in the
+                    // processing direction, slightly thinner with distance
+                    // and only slightly more transparent. Outer edge follows
+                    // the contour; clipped only by the box bounds.
+                    constexpr int steps = 16;
+                    const float baseAlpha = 0.34f + 0.14f * norm;
+                    for (int i = 1; i <= steps; ++i) {
+                        const float t = (float)i / (float)steps;
+                        const float offset = reach * t;
+                        const float alpha = baseAlpha * (1.0f - 0.22f * t);
+                        juce::Path shifted = contour;
+                        shifted.applyTransform(juce::AffineTransform::translation(
+                            0.0f, isIncrease ? -offset : offset));
+                        g.setColour(accent().withAlpha(
+                            juce::jlimit(0.0f, 0.50f, alpha)));
+                        g.strokePath(shifted, juce::PathStrokeType(
+                            3.4f - 2.0f * t, juce::PathStrokeType::curved,
+                            juce::PathStrokeType::rounded));
                     }
                 }
             }

@@ -4184,3 +4184,371 @@ TEST_CASE("4g control-path artifact measurement campaign", "[dsp][measure4g]") {
     }
 }
 
+#ifdef ACCENT_DIAG
+// ============================================================================
+// 4N24 DIAGNOSTIC (compile-time flag ACCENT_DIAG; compiled out otherwise):
+// Distortion diagnosis for opposite Attack/Sustain directions. Generates a
+// deterministic burst train (180 Hz / 1.2 kHz / 5 kHz decaying tones + noise
+// onset every 125 ms), runs it through every sign quadrant at several band
+// topologies, and prints per-band applied-gain extremes, target clamping,
+// metered applied amounts, max per-sample gain slew and per-burst RMS
+// pumping vs the neutral reference. PRINT + REPORT only: no production
+// behavior is asserted. Remove with the flag.
+// ============================================================================
+namespace {
+
+struct DiagRun {
+    std::vector<float> out;
+    float maxSlewDbPerSample = 0.0f;
+    dsp::TransientShaper::Diag dg;
+};
+
+constexpr int kDiagSlot = 6000;   // 125 ms at 48 kHz
+constexpr int kDiagSlots = 24;    // 3 s total
+constexpr int kDiagLen = kDiagSlot * kDiagSlots;
+constexpr float kDiagFreqs[3] = { 180.0f, 1200.0f, 5000.0f };
+
+std::vector<float> diagBurstTrain() {
+    std::vector<float> v(kDiagLen, 0.0f);
+    std::uint32_t lcg = 1234567u;
+    for (int s = 0; s < kDiagSlots; ++s) {
+        const float f = kDiagFreqs[s % 3];
+        const int base = s * kDiagSlot;
+        for (int k = 0; k < 96; ++k) { // 2 ms noise onset (crest ~0.4)
+            lcg = lcg * 1664525u + 1013904223u;
+            const float r = (float)(lcg >> 9) * (2.0f / 8388608.0f) - 1.0f;
+            v[base + k] = 0.4f * r;
+        }
+        for (int k = 96; k < 2400; ++k) { // 50 ms decaying tone (45 ms tau)
+            const float t = (float)k / kSr;
+            v[base + k] = 0.5f * std::exp(-t / 0.045f)
+                          * std::sin(2.0f * kPi * f * (float)(base + k) / kSr);
+        }
+    }
+    return v;
+}
+
+dsp::Controls diagControls(float atkDb, float susDb, int nodes,
+                           const float* fx) {
+    dsp::Controls c;
+    for (int b = 0; b < 6; ++b) {
+        c.bands[b].attackDb = atkDb;
+        c.bands[b].sustainDb = susDb;
+    }
+    c.numXovers = nodes;
+    for (int i = 0; i < nodes; ++i)
+        c.xoverHz[i] = fx[i];
+    return c;
+}
+
+DiagRun diagRun(const std::vector<float>& in, const dsp::Controls& c) {
+    dsp::TransientShaper sh;
+    sh.prepare(kSr, kBlock, 1);
+    sh.diagReset();
+    DiagRun r;
+    r.out.assign(in.size(), 0.0f);
+    for (int pos = 0; pos < (int)in.size(); pos += kBlock) {
+        const int n = std::min(kBlock, (int)in.size() - pos);
+        const float* bi[1] = { in.data() + pos };
+        float* bo[1] = { r.out.data() + pos };
+        sh.process(bi, bo, n, 1, c);
+        r.maxSlewDbPerSample = std::max(r.maxSlewDbPerSample,
+                                       sh.meters().maxSlewDb);
+    }
+    r.dg = sh.diag;
+    return r;
+}
+
+// Median RMS ratio (out vs reference) in dB over the 8 occurrences of each
+// burst frequency, for a given window offset into the burst.
+float diagPumpDb(const std::vector<float>& out, const std::vector<float>& ref,
+                 int freqIdx, int winOff, int winLen) {
+    std::vector<double> ratios;
+    for (int s = freqIdx; s < kDiagSlots; s += 3) {
+        const int beg = s * kDiagSlot + winOff;
+        double po = 0.0, pr = 0.0;
+        for (int k = 0; k < winLen; ++k) {
+            const float a = out[(std::size_t)(beg + k)];
+            const float b = ref[(std::size_t)(beg + k)];
+            po += (double)a * a;
+            pr += (double)b * b;
+        }
+        ratios.push_back(pr > 1e-24 ? std::sqrt(po / pr) : 1.0);
+    }
+    std::sort(ratios.begin(), ratios.end());
+    const double med = ratios[ratios.size() / 2];
+    return 20.0f * (float)std::log10(std::max(med, 1e-9));
+}
+
+void diagRow(const DiagRun& r, int M, const char* tag, bool fullBand) {
+    std::printf("  %-9s", tag);
+    if (fullBand) {
+        std::printf(" fb[%+.1f..%+.1f]", r.dg.fbMinDb, r.dg.fbMaxDb);
+    } else {
+        for (int b = 0; b < M; ++b)
+            std::printf(" b%d[%+.1f..%+.1f]", b, r.dg.bandMinDb[b], r.dg.bandMaxDb[b]);
+    }
+    std::printf(" | tgt[%+.1f..%+.1f] clampL%d/H%d | atkProc[%+.1f,%+.1f] susProc[%+.1f,%+.1f] | slew %+.2f dB/ms",
+                r.dg.minTargetDb, r.dg.maxTargetSigDb, r.dg.clampLowCount,
+                r.dg.clampHighCount, r.dg.atkProcMinDb, r.dg.atkProcMaxDb,
+                r.dg.susProcMinDb, r.dg.susProcMaxDb,
+                r.maxSlewDbPerSample * 48.0f);
+    if (!fullBand)
+        for (int b = 0; b < M; ++b)
+            std::printf(" a%d%d", b, r.dg.bandActive[b] > 0 ? 1 : 0);
+    std::printf("\n");
+}
+
+} // namespace
+
+TEST_CASE("diag-distortion: opposite Attack/Sustain gain ranges (DIAGNOSTIC ONLY, ACCENT_DIAG builds)",
+          "[diag][4n24]") {
+    const std::vector<float> train = diagBurstTrain();
+    static const float kNodes1[1] = { 400.0f };
+    static const float kNodes3[3] = { 250.0f, 1000.0f, 4000.0f };
+    static const float kNodes5[5] = { 180.0f, 500.0f, 1500.0f, 4000.0f, 9000.0f };
+    struct Cfg { const char* tag; float atk, sus; };
+    static const Cfg cfgs[] = {
+        { "A op(+/-)", 0.45f, -24.0f },   // reported: Attack +3%, Sustain -100%
+        { "B both(+)", 0.45f, 24.0f },
+        { "C both(-)", -0.45f, -24.0f },
+        { "D atkonly", 0.45f, 0.0f },
+        { "E neutral", 0.0f, 0.0f },
+        { "F extreme", 15.0f, -24.0f },
+    };
+    const char* freqTags[3] = { "180", "1.2k", "5k" };
+    for (int topo = 0; topo < 4; ++topo) {
+        const int nodes = (topo == 0) ? 0 : (topo == 1) ? 1
+                        : (topo == 2) ? 3 : 5;
+        const float* fx = (topo == 1) ? kNodes1 : (topo == 2) ? kNodes3 : kNodes5;
+        const int M = nodes + 1;
+        std::printf("==== diag M=%d (%d nodes) ====\n", M, nodes);
+        DiagRun runs[6];
+        for (int i = 0; i < 6; ++i)
+            runs[i] = diagRun(train, diagControls(cfgs[i].atk, cfgs[i].sus, nodes, fx));
+        REQUIRE(std::isfinite(runs[4].out.back()));
+        for (int i = 0; i < 6; ++i) {
+            const DiagRun& r = runs[i];
+            diagRow(r, M, cfgs[i].tag, topo == 0);
+            std::printf("     pumpdB");
+            for (int fi = 0; fi < 3; ++fi) {
+                std::printf(" %s %+.1f/%+.1f", freqTags[fi],
+                            diagPumpDb(r.out, runs[4].out, fi, 0, 480),
+                            diagPumpDb(r.out, runs[4].out, fi, 480, 1920));
+            }
+            double dsum = 0.0, rsum = 0.0;
+            for (std::size_t k = 0; k < r.out.size(); ++k) {
+                const float d = r.out[k] - runs[4].out[k];
+                dsum += (double)d * d;
+                rsum += (double)runs[4].out[k] * runs[4].out[k];
+            }
+            const float residDb = 20.0f * (float)std::log10(
+                std::max(std::sqrt(dsum) / std::sqrt(std::max(rsum, 1e-24)), 1e-9));
+            std::printf(" | resid %+.1f dB\n", residDb);
+        }
+    }
+
+    // ---------------------------------------------------------------
+    // Phase probe (4N24 DIAG): a SINGLE 5 kHz burst through M=2 and M=6
+    // in the reported setting (A). Diag counters are zeroed before every
+    // 500-sample slice while the shaper state stays continuous, so the
+    // clamp/proc counts locate WHEN in the burst lifecycle the deep
+    // sustain cut engages (burst: noise 0-96, tone 96-2400, silence to
+    // 6000; 12 slices of 500 samples).
+    // ---------------------------------------------------------------
+    std::vector<float> one(kDiagSlot, 0.0f);
+    std::uint32_t lcg = 1234567u;
+    for (int k = 0; k < 96; ++k) {
+        lcg = lcg * 1664525u + 1013904223u;
+        const float r = (float)(lcg >> 9) * (2.0f / 8388608.0f) - 1.0f;
+        one[(std::size_t)k] = 0.4f * r;
+    }
+    for (int k = 96; k < 2400; ++k) {
+        const float t = (float)k / kSr;
+        one[(std::size_t)k] = 0.5f * std::exp(-t / 0.045f)
+                              * std::sin(2.0f * kPi * 5000.0f * (float)k / kSr);
+    }
+    const float* fx1 = kNodes1;
+    const float* fx5 = kNodes5;
+    const int probes[2] = { 1, 5 };
+    const float* probedFx[2] = { fx1, fx5 };
+    for (int p = 0; p < 2; ++p) {
+        std::printf("==== clamp-phase 5kHz burst, M=%d, cfg A ====\n", probes[p] + 1);
+        dsp::TransientShaper sh;
+        sh.prepare(kSr, kBlock, 1);
+        std::vector<float> ob(kDiagSlot, 0.0f);
+        const dsp::Controls c =
+            diagControls(0.45f, -24.0f, probes[p], probedFx[p]);
+        for (int slice = 0; slice < 12; ++slice) {
+            const int pos = slice * 500;
+            sh.diagReset();
+            const float* bi[1] = { one.data() + pos };
+            float* bo[1] = { ob.data() + pos };
+            sh.process(bi, bo, 500, 1, c);
+            std::printf("  [%4d-%4d] clampLow %5d | susProcMin %+.1f | tgt %+.1f\n",
+                        pos, pos + 500, sh.diag.clampLowCount,
+                        sh.diag.susProcMinDb, sh.diag.minTargetDb);
+        }
+    }
+}
+
+// ============================================================================
+// 4N25 DIAGNOSTIC (ACCENT_DIAG builds only; printed + report only, no
+// production behavior asserted): validates the real reproduction condition
+// for the opposite-sign artifact on OVERLAPPING material, per the
+// pre-implementation addendum:
+//  - percentage mapping resolved through the actual conversions
+//    (4N22 full-travel display): attack ±15 dB = ±100 % (13 % = 1.95 dB),
+//    sustain ±24 dB = ±100 % (13 % = 3.12 dB);
+//  - sweep of both opposite-sign orientations around the ~13 % onset,
+//    plus attack-only / sustain-only / same-sign controls;
+//  - two scenes: SILENCE (burst train, silent gaps) and BED (same train +
+//    continuous ~-35 dBFS noise bed, so the input is never absent and the
+//    reference never crashes to true silence);
+//  - per-slice time-aligned capture of the top band's detector state:
+//    ref/slow power-dB, both silence-window weights, sustain 4E ramp,
+//    attack hold term, sustain term, pre-gate combined target, post-gate
+//    pre-clamp target, clamp hits and per-slice max slew.
+// The user's drum-group excerpt has NOT been supplied; no claim is made
+// about reproducing that exact recording.
+// ============================================================================
+namespace {
+
+std::vector<float> diagBedTrain() {
+    std::vector<float> v = diagBurstTrain();
+    std::uint32_t lcg = 246801357u;
+    for (std::size_t i = 0; i < v.size(); ++i) {
+        lcg = lcg * 1664525u + 1013904223u;
+        const float r = (float)(lcg >> 9) * (2.0f / 8388608.0f) - 1.0f;
+        v[i] += 0.02f * r; // continuous bed ~= -35 dBFS RMS (never silent)
+    }
+    return v;
+}
+
+struct DiagSlice {
+    int pos = 0;
+    float inDb = 0.0f;
+    float slew = 0.0f;
+    int clampLow = 0;
+    dsp::DiagCapture cap;
+};
+
+// Runs `scene` through (nodes, fx) at (atkDb, susDb) in 500-sample slices;
+// zeroes the diag counters per slice while the shaper state stays
+// continuous; snapshots the TOP band's last-call capture per slice.
+std::vector<DiagSlice> diagProbe(const std::vector<float>& scene,
+                                 int nodes, const float* nodesFx,
+                                 float atkDb, float susDb, int M) {
+    dsp::TransientShaper sh;
+    sh.prepare(kSr, kBlock, 1);
+    const dsp::Controls c = diagControls(atkDb, susDb, nodes, nodesFx);
+    std::vector<DiagSlice> rows;
+    for (int pos = 0; pos < (int)scene.size(); pos += 500) {
+        const int n = std::min(500, (int)scene.size() - pos);
+        sh.diagReset();
+        const float* bi[1] = { scene.data() + pos };
+        std::vector<float> scratch((std::size_t)n, 0.0f);
+        float* bo[1] = { scratch.data() };
+        DiagSlice row;
+        row.pos = pos;
+        double sum = 0.0;
+        for (int i = 0; i < n; ++i) {
+            const float x = scene[(std::size_t)(pos + i)];
+            sum += (double)x * (double)x;
+        }
+        row.inDb = 20.0f * (float)std::log10(
+            std::max(std::sqrt(sum / (double)std::max(n, 1)), 1e-9));
+        sh.process(bi, bo, n, 1, c);
+        row.slew = sh.meters().maxSlewDb * 48.0f;
+        row.clampLow = sh.diag.clampLowCount;
+        row.cap = sh.diag.bandCap[M - 1];
+        rows.push_back(row);
+    }
+    return rows;
+}
+
+} // namespace
+
+TEST_CASE("diag4n25: opposite-sign reproduction sweep on overlapped material (DIAGNOSTIC ONLY, ACCENT_DIAG builds)",
+          "[diag][4n25]") {
+    struct Cfg { const char* tag; float atk, sus; };
+    // Displayed percentages resolved via 4N22 conversions:
+    // attack 1 % = 0.15 dB; sustain 1 % = 0.24 dB.
+    static const Cfg cfgs[] = {
+        { "C00 atk0/sus0            ", 0.0f, 0.0f },
+        { "C01 atk+3%/sus0 (inert)  ", 0.45f, 0.0f },
+        { "C02 atk0/sus-13%         ", 0.0f, -3.12f },
+        { "C03 atk0/sus-50%         ", 0.0f, -12.0f },
+        { "C04 atk0/sus-100%        ", 0.0f, -24.0f },
+        { "C05 atk+13%/sus-13%      ", 1.95f, -3.12f },
+        { "C06 atk+13%/sus-50%      ", 1.95f, -12.0f },
+        { "C07 atk+3%/sus-13%       ", 0.45f, -3.12f },
+        { "C08 atk+3%/sus-50%       ", 0.45f, -12.0f },
+        { "C09 atk+3%/sus-100%      ", 0.45f, -24.0f },
+        { "C10 atk+30%/sus-13%      ", 4.5f, -3.12f },
+        { "C11 atk+13%/sus+13% same ", 1.95f, 3.12f },
+        { "C12 atk-13%/sus-13% same ", -1.95f, -3.12f },
+    };
+    static const float kNodes1[1] = { 400.0f };
+    static const float kNodes3[3] = { 250.0f, 1000.0f, 4000.0f };
+    const std::vector<float> sil = diagBurstTrain();
+    const std::vector<float> bed = diagBedTrain();
+    const int topos[2] = { 1, 3 }; // nodes 1 -> M=2, nodes 3 -> M=4
+    for (int scen = 0; scen < 2; ++scen) {
+        const std::vector<float>& scene = scen == 0 ? sil : bed;
+        const char* sceneTag = scen == 0 ? "SIL" : "BED";
+        for (int t = 0; t < 2; ++t) {
+            const int nodes = topos[t];
+            const float* fx = nodes == 1 ? kNodes1 : kNodes3;
+            const int M = nodes + 1;
+            std::printf("==== 4n25 sweep %s M=%d ====\n", sceneTag, M);
+            for (const auto& cf : cfgs) {
+                const DiagRun r = diagRun(scene, diagControls(cf.atk, cf.sus, nodes, fx));
+                float parked = 0.0f, boost = 0.0f;
+                if (nodes == 0) { parked = r.dg.fbMinDb; boost = r.dg.fbMaxDb; }
+                else {
+                    for (int b = 0; b < M; ++b) {
+                        parked = std::fmin(parked, r.dg.bandMinDb[b]);
+                        boost = std::fmax(boost, r.dg.bandMaxDb[b]);
+                    }
+                }
+                std::printf("  %s parked %+.1f..%+.1f | clampL%d/H%d | slew %+.1f dB/ms | atkProc[%+.1f,%+.1f] susProc[%+.1f,%+.1f]\n",
+                            cf.tag, parked, boost, r.dg.clampLowCount,
+                            r.dg.clampHighCount, r.maxSlewDbPerSample * 48.0f,
+                            r.dg.atkProcMinDb, r.dg.atkProcMaxDb,
+                            r.dg.susProcMinDb, r.dg.susProcMaxDb);
+            }
+        }
+    }
+
+    // Deep dive: per-slice top-band trace around the decisive parameter
+    // set (reported baseline C09 and the 13 % edge C05), both scenes.
+    for (int scen = 0; scen < 2; ++scen) {
+        const std::vector<float>& scene = scen == 0 ? sil : bed;
+        const char* sceneTag = scen == 0 ? "SIL" : "BED";
+        for (int t = 0; t < 2; ++t) {
+            const int nodes = topos[t];
+            const float* fx = nodes == 1 ? kNodes1 : kNodes3;
+            const int M = nodes + 1;
+            for (int ci = 5; ci <= 9; ci += 4) { // C05 and C09
+                const auto& cf = cfgs[ci];
+                const auto rows = diagProbe(scene, nodes, fx, cf.atk, cf.sus, M);
+                std::printf("==== 4n25 deep %s M=%d %s ====\n",
+                            sceneTag, M, cf.tag);
+                std::printf("  [pos-end]  inDb refDb slowDb gSlow gRef | atkHold susTerm preTgt postTgt | clampLow slew\n");
+                for (int i = 6; i < (int)rows.size(); i += 2) {
+                    const auto& r = rows[(std::size_t)i];
+                    std::printf("  [%4d-%4d] %+6.1f %+6.1f %+6.1f %.2f %.2f | %+6.2f %+7.2f %+7.2f %+7.2f | %5d %+.2f\n",
+                                r.pos, r.pos + 500, r.inDb,
+                                r.cap.refDb, r.cap.slowDb,
+                                r.cap.gateSlow, r.cap.gateRef,
+                                r.cap.atkTermDb, r.cap.susTermDb,
+                                r.cap.preTargetDb, r.cap.postTargetDb,
+                                r.clampLow, r.slew);
+                }
+            }
+        }
+    }
+}
+#endif
+

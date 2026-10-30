@@ -45,7 +45,11 @@ float TransientShaper::detectorCore(const DetectorConfig& dc, float power,
                                     bool gainActive,
                                     int holdSamples, int& holdLeft,
                                     int susDelaySamples,
-                                    int& susSincePeak) noexcept {
+                                    int& susSincePeak
+#ifdef ACCENT_DIAG
+                                    , DiagCapture* cap
+#endif
+                                    ) noexcept {
     const float eps = dc.epsilon;
     fast += (power > fast ? ke.fastAtt : ke.fastRel) * (power - fast);
     ref  += (power > ref  ? ke.refAtt  : ke.refRel)  * (power - ref);
@@ -143,8 +147,29 @@ float TransientShaper::detectorCore(const DetectorConfig& dc, float power,
     // arrival is unaffected.
     const float slowDb = 10.0f * std::log10(slow + eps);
     const float refDb = 10.0f * std::log10(ref + eps);
+#ifdef ACCENT_DIAG
+    // 4N25 DIAG: named locals let the capture see the silence weights;
+    // same ops and order as the flag-off path (identity preserved).
+    const float gateSlow = smoothstep(dc.silenceFloorDb, dc.silenceFullDb, slowDb);
+    const float gateRef = smoothstep(dc.silenceFloorDb, dc.silenceFullDb, refDb);
+    const float preTargetDb = target;
+    target *= gateSlow;
+    target *= gateRef;
+    if (cap) {
+        cap->refDb = refDb;
+        cap->slowDb = slowDb;
+        cap->gateSlow = gateSlow;
+        cap->gateRef = gateRef;
+        cap->susGate = susGate;
+        cap->atkTermDb = hold;
+        cap->susTermDb = susExp * effS * susGate;
+        cap->preTargetDb = preTargetDb;
+        cap->postTargetDb = target;
+    }
+#else
     target *= smoothstep(dc.silenceFloorDb, dc.silenceFullDb, slowDb);
     target *= smoothstep(dc.silenceFloorDb, dc.silenceFullDb, refDb);
+#endif
 
     // Only the final target may be limited (existing safety clamp).
     target = std::clamp(target, dc.gainMinDb, dc.gainMaxDb);
@@ -165,6 +190,12 @@ void TransientShaper::resetBandDets() noexcept {
     for (auto& b : bandDet_)
         b = BandDet{};
 }
+
+#ifdef ACCENT_DIAG
+void TransientShaper::diagReset() noexcept {
+    diag = {};
+}
+#endif
 
 void TransientShaper::seedBandsFromFullBand(int chCount) noexcept {
     // 0->N continuity: live band gains start where the full-band path was,
@@ -564,7 +595,22 @@ void TransientShaper::process(const float* const* in, float* const* out,
                     true, // full-band always runs the complete core
                     // Step 4E neutral zeros: legacy decay + sustain x1.0
                     // (identical ops — the zero-node golden hashes prove it).
-                    0, ch.holdLeft4e, 0, ch.susSince4e);
+                    0, ch.holdLeft4e, 0, ch.susSince4e
+#ifdef ACCENT_DIAG
+                    , &diag.fbCap
+#endif
+                    );
+#ifdef ACCENT_DIAG
+                // 4N24 DIAG: full-band applied-gain/target extremes + clamp hits.
+                if (ch.dynGainDb != 0.0f) {
+                    diag.fbMinDb = std::fmin(diag.fbMinDb, ch.dynGainDb);
+                    diag.fbMaxDb = std::fmax(diag.fbMaxDb, ch.dynGainDb);
+                }
+                diag.minTargetDb = std::fmin(diag.minTargetDb, target);
+                diag.maxTargetSigDb = std::fmax(diag.maxTargetSigDb, target);
+                if (target <= dc.gainMinDb) ++diag.clampLowCount;
+                if (target >= dc.gainMaxDb) ++diag.clampHighCount;
+#endif
 
                 // Path alignment: the same gain hits the delayed sample and
                 // the direct sample; the align crossfade blends the two
@@ -694,7 +740,23 @@ void TransientShaper::process(const float* const* in, float* const* out,
                     bd.fastPower, bd.refPower, bd.slowPower,
                     bd.holdDb, bd.dynGainDb,
                     effA, effS, target, maxTargetDb, maxSlewDb, active,
-                    holdSmpsB[b], bd.holdLeft, susSmpsB[b], bd.susSincePeak);
+                    holdSmpsB[b], bd.holdLeft, susSmpsB[b], bd.susSincePeak
+#ifdef ACCENT_DIAG
+                    , &diag.bandCap[b]
+#endif
+                    );
+#ifdef ACCENT_DIAG
+                // 4N24 DIAG: per-band applied-gain extremes + clamp hits.
+                if (bd.dynGainDb != 0.0f) {
+                    diag.bandMinDb[b] = std::fmin(diag.bandMinDb[b], bd.dynGainDb);
+                    diag.bandMaxDb[b] = std::fmax(diag.bandMaxDb[b], bd.dynGainDb);
+                }
+                if (active) ++diag.bandActive[b];
+                diag.minTargetDb = std::fmin(diag.minTargetDb, target);
+                diag.maxTargetSigDb = std::fmax(diag.maxTargetSigDb, target);
+                if (target <= dc.gainMinDb) ++diag.clampLowCount;
+                if (target >= dc.gainMaxDb) ++diag.clampHighCount;
+#endif
                 // Step 4D per-band meter: peak |smoothed applied gain|.
                 bandDb[b] = std::max(bandDb[b], std::fabs(bd.dynGainDb));
                 // Metering: same per-term scoring as full-band; absVal is
@@ -808,6 +870,19 @@ void TransientShaper::process(const float* const* in, float* const* out,
     meters_.sustainProcDb = susProcDb;
     meters_.maxTargetDb = maxTargetDb;
     meters_.maxSlewDb = maxSlewDb;
+#ifdef ACCENT_DIAG
+    // 4N24 DIAG: metered actual applied amounts over the run (0 = none).
+    const bool aPro = std::fabs(atkProcDb) >= 0.05f;
+    const bool sPro = std::fabs(susProcDb) >= 0.05f;
+    if (aPro) {
+        diag.atkProcMinDb = std::fmin(diag.atkProcMinDb, atkProcDb);
+        diag.atkProcMaxDb = std::fmax(diag.atkProcMaxDb, atkProcDb);
+    }
+    if (sPro) {
+        diag.susProcMinDb = std::fmin(diag.susProcMinDb, susProcDb);
+        diag.susProcMaxDb = std::fmax(diag.susProcMaxDb, susProcDb);
+    }
+#endif
 }
 
 } // namespace neon::accent::dsp

@@ -210,6 +210,27 @@ struct Meters {
     std::array<float, kMaxBands> bandPeak{};
 };
 
+#ifdef ACCENT_DIAG
+// ============================================================================
+// 4N25 DIAGNOSTIC-ONLY per-detector-call snapshot (compile-time flag
+// ACCENT_DIAG). Filled by TransientShaper::detectorCore when the caller
+// passes a capture slot; read by the developer validation harness to trace
+// when deep gain cuts engage relative to signal presence. Compiled out of
+// every production preset; removed together with the flag.
+// ============================================================================
+struct DiagCapture {
+    float refDb = 0.0f;      // reference envelope power-dB at this sample
+    float slowDb = 0.0f;     // slow envelope power-dB
+    float gateSlow = 1.0f;   // silence-window weight, slow side (0..1)
+    float gateRef = 1.0f;    // silence-window weight, ref side (0..1)
+    float susGate = 1.0f;    // 4E sustain-onset ramp weight (0..1)
+    float atkTermDb = 0.0f;  // attack term dB pre-gates (hold trajectory)
+    float susTermDb = 0.0f;  // sustain term dB after 4E ramp, pre-gates
+    float preTargetDb = 0.0f;  // combined target BEFORE silence gates
+    float postTargetDb = 0.0f; // combined target AFTER gates, BEFORE clamp
+};
+#endif
+
 class TransientShaper {
 public:
     TransientShaper() = default;
@@ -381,10 +402,45 @@ private:
                               float& maxTargetDb, float& maxSlewDb,
                               bool gainActive,
                               int holdSamples, int& holdLeft,
-                              int susDelaySamples, int& susSincePeak) noexcept;
+                              int susDelaySamples, int& susSincePeak
+#ifdef ACCENT_DIAG
+                              , DiagCapture* cap = nullptr
+#endif
+                              ) noexcept;
     void resetBandDets() noexcept; // all linked states to neutral (unity)
     void seedBandsFromFullBand(int chCount) noexcept; // 0->N continuity
     void seedFullBandFromBand0(int chCount) noexcept; // N->0 continuity
+
+public:
+#ifdef ACCENT_DIAG
+    // ==================================================================
+    // 4N24 DIAGNOSTIC-ONLY capture (compile-time flag ACCENT_DIAG).
+    // Compiled out of every production preset; removed together with the
+    // flag. Never read by the plugin; public only so the developer
+    // validation harness can quantify band gain ranges, target clamping
+    // and metered applied amounts over a run (distortion diagnosis step).
+    // ==================================================================
+    struct Diag {
+        float fbMinDb = 0.0f, fbMaxDb = 0.0f; // full-band dyn gain run min/max
+        float bandMinDb[kMaxBands]{};         // per-band dyn gain run min/max
+        float bandMaxDb[kMaxBands]{};
+        int   bandActive[kMaxBands]{};        // per-band samples with active gain math
+        float minTargetDb = 0.0f;             // min/max combined target dB (0 = none)
+        float maxTargetSigDb = 0.0f;
+        int   clampLowCount = 0;              // samples whose target hit a clamp
+        int   clampHighCount = 0;
+        float atkProcMinDb = 0.0f;            // metered actual applied dB extremes
+        float atkProcMaxDb = 0.0f;
+        float susProcMinDb = 0.0f;
+        float susProcMaxDb = 0.0f;
+        DiagCapture fbCap;                    // last-call snapshots (4N25)
+        DiagCapture bandCap[kMaxBands]{};
+    };
+    Diag diag{};                      // aggregates over a run; diagReset()
+    void diagReset() noexcept;        // zeroes the aggregate before a run
+#endif
+
+private:
 };
 
 /// Flush a float value to zero if it fell below the denormal threshold.

@@ -53,6 +53,12 @@ public:
     [[nodiscard]] bool bandReadoutVisible() const noexcept {
         return bandReadoutAlpha_ > 0.01f && bandShownDb_ >= 0.05f;
     }
+    // Step 4N23 seams (mirror bandReadoutVisible style): the directional
+    // halo's visibility predicate and its direction mapping, exactly as the
+    // paint block computes them. bandHaloIncrease(): true = trail above the
+    // curve (increase), false = below (reduction).
+    [[nodiscard]] bool bandHaloVisible() const noexcept;
+    [[nodiscard]] bool bandHaloIncrease() const noexcept;
 
     // Knob commit path (what mouseDrag/mouseWheel call per step): clamp +
     // setValueNotifyingHost on the lane's param + geometry. Public so tests
