@@ -3887,3 +3887,113 @@ tests/ProcLatencyTests.cpp). No DSP/param/range/audio/timer/capacity
 changes. Numeric readout untouched. 4N19 lane-local gating preserved and
 re-asserted by test (d). Census 58 params / schema 5 pinned by
 [params][4f]. Suite + ASan + fresh artifacts verified.
+
+## Step 4N26 — sustain presence gate (DSP fix for the parked-sustain defect)
+
+Implements the fix chosen by the 4N25 decision gate: a **relative envelope
+presence gate** on the sustain term of the shared detector core. When the
+fast envelope falls far below the slow envelope (large positive contrast
+`slowDb − fastDb`), the sustain term is smoothly suppressed instead of
+diving the gain to its clamp while the program is gone (4N25 evidence:
+parked −18 dB in true silence and over a −35 dBFS bed, onset swings
+12–13 dB, thousands of target-clamp hits per run).
+
+### Fix (dsp/TransientShaper.h + cpp only)
+- `DetectorConfig` gains four compile-time constants (NO runtime params,
+  census stays 58, schema 5): `contrastGateDb = 14.0f` (deadband start),
+  `contrastGateWidthDb = 6.0f` (full suppression by 20 dB), `gateOpenMs =
+  gateCloseMs = 2.0f` (1-pole smoothing of the gate state).
+- New per-detector state `presenceGate` (starts 1.0) in the full-band
+  `Channel` and per-band `BandDet`; full-band `gateOpenC_/gateCloseC_`
+  members + per-band `BandCoeffs.gateOpen/gateClose`. Gate coefficients
+  are deliberately UNSCALED (contrast crossings are lane-local; scaled
+  times measured re-parking the −100 % extreme on M=4).
+- Core math (shared `detectorCore`): `presenceTarget = 1 −
+  smoothstep(contrastGateDb, contrastGateDb+width, slowDb − fastDb)`,
+  one-pole toward it (open/close coeff), then
+  `target = hold + susExp * effS * susGate * presenceGate`. Attack lane
+  (`hold`), ±18 clamps, signs, meter/share paths untouched. Neutral
+  settings (susExp = 0) are bit-identical: `[golden4c] sine0-0-ON`
+  and all attack-lane anchors unchanged.
+- Seeds: `seedBandsFromFullBand` channel-averages `presenceGate` into
+  band rows (gain-like continuity); `seedFullBandFromBand0` copies it
+  back. `diagReset` clears new diag fields (guarded by `ACCENT_DIAG`).
+
+### Tunable derivation (diagnostic evidence, `[diag][4n26]`)
+Contrast histograms per 500-sample slice, program = inDb ≥ −25 dBFS RMS:
+- **LOUD** (dense ~−16 dBFS bed): 100 % of program contrast ≤ 12 dB — the
+  gate never engages on continuous loud program (2 dB deadband margin).
+- **BED/MACRO program**: ≤ 24 dB (single bucket tail), gaps ≤ 24: the
+  parked deficit lives exactly in 14–24 dB of contrast (the slow-collapse
+  window after each tail; on the bed the contrast self-heals to ~0 as
+  slow reaches the bed — the deep-dive trace shows the gate suppresses
+  the mid-transition dive (contrast 16–20 → gate 0) and the target
+  recovers to ~0 while the gap persists, instead of riding −24 to the
+  −18 clamp).
+- **SIL gaps**: contrast to 78+ dB, fully gated.
+- Deep-dive trace (`fastDb contrast gateT gate` columns): tail dives are
+  transient (contrast-driven) and self-limiting; the pathological state
+  (persistent park until the next onset) is gone.
+
+### Before/after (regression grid, audio wet/dry block ratios, 48 kHz)
+Settings: edge = 13 % attack / 13 % sustain; hard = 3 % / 100 %.
+| row          | parked pre→post      | preOnsetFloor pre→post | swing pre→post |
+|--------------|----------------------|------------------------|----------------|
+| M=2 edge     | −4.86 → **−0.76**    | −4.86 → **−0.59**      | +8.60 → **+4.32** |
+| M=2 hard     | −16.74 → **−5.71**   | −16.55 → **−5.71**     | +18.64 → **+6.39** |
+| M=4 edge     | −4.03 → **−2.33**    | −4.03 → **−2.33**      | +9.49 → **+7.51** |
+| M=4 hard     | −16.54 → **−9.13**   | −16.54 → **−9.13**     | +20.46 → **+12.87** |
+Target-clamp counts (`clampLowCount`, C06-suite): SIL M=2 27,594 → 0;
+MACRO M=2 7,714 → 0; BED M=2 12,873 → 0. The clamp-ghost is gone.
+Residuals on the −100 % extreme are the setting's own tail-dive
+rebalance (low lanes carry the 4×-scaled slow release; documented in the
+per-grid bound rationale). LOUD rows are numerically IDENTICAL pre/post.
+
+### Tests
+- New permanent `[dsp][4n26]` (NOT flag-guarded): overlapped material
+  (burst train + continuous ~−35 dBFS bed), M=2/4 × the two settings,
+  three audio metrics (sustained-gap park, pre-onset floor, relative
+  onset swing) with per-grid bounds; verified to FAIL all rows on a
+  constants-disabled (pre-fix) build, pass post-fix.
+- New `[diag][4n26]` (ACCENT_DIAG only): distribution tables, 4-scene
+  acceptance sweep, deep dives with the presence-gate columns.
+- Golden re-records (4N26): `[golden4c]` kick+12+12-ON
+  0xDDAA3BFC57DD95C3 → 0x7D9977E7A6E95E8C, kick+12+12-OFF
+  0x1565067F64824091 → 0x3A3CE0FDC06C0315 (bypass row rides on its
+  click-free boundary crossfades over the wet path), kick+6-6-ON
+  0x9F80D68F0B3DBCA3 → 0x9346E46A9373566F (its mix tails touch the
+  14..20 dB contrast band); whole-file RMS deltas ≈ −0.05 dB. sine0-0-ON
+  0x6B465866753575CE unchanged. `[4e]` snare4b-allhot-OFF
+  0x42F3113B11140618 → 0x9DDE69F2E3888B93 (per-band sustains rode the
+  gate); attack-only rows unchanged. `sine`/`4m1` identities untouched.
+
+### Builds / suites / artifacts
+- Release: zero warnings. `ctest --preset release` 3/3 × 3 consecutive.
+  Counts: dsp 709,785 / 42 cases (+20 assertions, +1 case); param
+  942/22; proc 5,517,416/60 — both unchanged.
+- ASan: all three suites exit 0, first pass, no reports.
+- Artifacts rebuilt fresh: Standalone `Accent.exe` 7,420,928 B
+  (2026-11-03 10:59:33), VST3 8,044,544 B (10:59:57), `moduleinfo.json`
+  1,022 B.
+
+### Manual checks (Reaper/Windows — USER-RUN, pending)
+- Repro the original: hard sustain settings, material that decays into
+  silence or a quiet pad: the deep duck must visibly recover before the
+  next hit (no parked clamp-ghost).
+- Sustain-only deep tail ducking (C12-style, both lanes negative) must
+  still duck tails in dense/LOUD contexts as before (contrast < 14 dB
+  there — untouched by design).
+- Loud→quiet→loud sections: no slam at the re-entry hit.
+- Full-band vs multiband spot check (the fix lives in the shared core;
+  both paths were measured above).
+
+### Stop conditions (checked point by point)
+Scope: DSP detector core only + validation harness (files:
+dsp/TransientShaper.h, dsp/TransientShaper.cpp,
+tests/TransientValidationHarness.cpp). No parameter, GUI, plugin or
+tokenization changes; census 58 / schema 5 pinned; no new runtime
+parameters (constants only, `DetectorConfig`); attack lane, clamps,
+meter formulas and share paths untouched; neutral transparency and
+attack-lane anchors bit-identical; ASan zero findings; suites green;
+artifacts fresh. `build/diag` deleted after measurement; `build/asan`
+kept for reproducibility.

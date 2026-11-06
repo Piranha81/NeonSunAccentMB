@@ -2673,11 +2673,16 @@ TEST_CASE("4c zero-node golden bit-identity", "[dsp][golden4c]") {
         { "kick+6-6-ON", 6.0f, -6.0f, true },
         { "sine0-0-ON", 0.0f, 0.0f, true },
     };
-    // Hardcoded post-change (measured pre-change 2026-09-25, Release):
-    // any deviation = the 4C refactor touched the full-band path.
+    // Hardcoded post-change (re-measured 2026-11-02 for 4N26: the sustain
+    // presence gate re-recorded kick+12+12-ON, kick+6-6-ON (contrast
+    // touches the 14..20 dB band during its mix tails) and the bypass
+    // row's click-free boundary-crossfade bits — pre-gate 0xDDAA…/0x1565…/
+    // 0x9F80…, whole-file RMS 0.375154/0.405481/0.196606 ->
+    // 0.372408/0.402861/0.196671 (~-0.05/-0.06 dB); sine (neutral) and
+    // all attack-lane rows unchanged). Any deviation now = regression.
     const std::uint64_t kGolden[] = {
-        0xDDAA3BFC57DD95C3ULL, 0x1565067F64824091ULL,
-        0x9F80D68F0B3DBCA3ULL, 0x6B465866753575CEULL,
+        0x7D9977E7A6E95E8CULL, 0x3A3CE0FDC06C0315ULL,
+        0x9346E46A9373566FULL, 0x6B465866753575CEULL,
     };
     const bool kCheck = true; // binding: post-change tree must match bit-exactly
     for (std::size_t ci = 0; ci < 4; ++ci) {
@@ -3178,7 +3183,9 @@ TEST_CASE("4e hold, sustain-delay, relax (DSP only)", "[dsp][validation4e]") {
 
     // E0 REGRESSION (binding): zeroed hook (0,0) + aggressive=true
     // reproduces the 4D tree bit-exactly (4M1: the punchy set moved behind
-    // the opt-in flag; anchors recorded pre-4E 2026-09-28, Release).
+    // the opt-in flag; anchors recorded pre-4E 2026-09-28, Release;
+    // row 2 re-recorded for 4N26 — active band sustains rode the presence
+    // gate, pre-gate anchor 0x42F3113B11140618).
     // Sounding bands opt in explicitly — the helper defaults to standard.
     {
         const float sr = 48000.0f;
@@ -3186,7 +3193,8 @@ TEST_CASE("4e hold, sustain-delay, relax (DSP only)", "[dsp][validation4e]") {
         const auto snare = gSnareSr(sr);
         const auto hat = gHatSr(sr);
         const std::uint64_t kAnchor4e[] = {
-            0xCAAD27D71FD8C50CULL, 0x42F3113B11140618ULL, 0x917838F747CD2866ULL,
+            0xCAAD27D71FD8C50CULL, 0x9DDE69F2E3888B93ULL,
+            0x917838F747CD2866ULL,
         };
         {
             const float a[6] = { 12.0f, 0, 0, 0, 0, 0 }, s[6] = {};
@@ -4550,5 +4558,428 @@ TEST_CASE("diag4n25: opposite-sign reproduction sweep on overlapped material (DI
         }
     }
 }
+
+// ============================================================================
+// 4N26 DIAGNOSTIC (ACCENT_DIAG builds only): pre-implementation evidence and
+// acceptance tables for the sustain presence gate.
+//  - Distribution tables: per-sample slowDb - fastDb across all sounding
+//    detectors, classified per 500-sample slice as program (inDb >= -25 dBFS
+//    RMS) vs non-program, over four scenes: SIL (burst train, silent gaps),
+//    BED (same train + continuous ~-35 dBFS bed), LOUD (dense train at high
+//    average level, tails above ~-20 dBFS: continuous ~-16 dBFS bed), and
+//    MACRO (alternating loud/quiet 0.5-s sections). Feeds the deadband
+//    derivation (VALIDATION 2); controls are near-neutral so all detectors
+//    stay active every sample without shaping anything.
+//  - Acceptance sweep C0..C12 x M {1,2,4} x all four scenes: parked
+//    deficit, boost side, clamp counts, max slew, metered proc extremes
+//    (the before/after tables quoted in the report).
+//  - Deep dives C05/C09 x {SIL, BED, MACRO} x M {2,4} with the presence-gate
+//    columns (contrast, gateT, gate) added to the 4N25 trace.
+// ============================================================================
+namespace {
+
+std::vector<float> diagLoudTrain() {
+    std::vector<float> v = diagBurstTrain();
+    std::uint32_t lcg = 1928374655u;
+    for (std::size_t i = 0; i < v.size(); ++i) {
+        lcg = lcg * 1664525u + 1013904223u;
+        const float r = (float)(lcg >> 9) * (2.0f / 8388608.0f) - 1.0f;
+        v[i] += 0.16f * r; // continuous bed ~= -16 dBFS RMS (dense program)
+    }
+    return v;
+}
+
+std::vector<float> diagMacroTrain() {
+    std::vector<float> v = diagBurstTrain();
+    std::uint32_t lcg = 1029384756u;
+    for (int s = 0; s < kDiagSlots; ++s) {
+        const float bedAmp = ((s / 4) % 2 == 0) ? 0.16f : 0.02f; // 0.5 s halves
+        for (int k = 0; k < kDiagSlot; ++k) {
+            lcg = lcg * 1664525u + 1013904223u;
+            const float r = (float)(lcg >> 9) * (2.0f / 8388608.0f) - 1.0f;
+            v[(std::size_t)(s * kDiagSlot + k)] += bedAmp * r;
+        }
+    }
+    return v;
+}
+
+struct DiagDist {
+    static constexpr int kBins =
+        dsp::TransientShaper::Diag::kContrastBins;
+    long long prog[kBins] = {};
+    long long gap[kBins] = {};
+};
+
+// Per-slice contrast histogram classified by slice-level program presence.
+// Controls are near-neutral: shaped enough that every sounding detector
+// runs the gate every sample, small enough to shape ~nothing.
+DiagDist diagDist(const std::vector<float>& scene, int nodes,
+                  const float* fx) {
+    dsp::TransientShaper sh;
+    sh.prepare(kSr, kBlock, 1);
+    const dsp::Controls c = diagControls(-0.05f, -0.05f, nodes, fx);
+    DiagDist d;
+    for (int pos = 0; pos < (int)scene.size(); pos += 500) {
+        const int n = std::min(500, (int)scene.size() - pos);
+        sh.diagReset();
+        const float* bi[1] = { scene.data() + pos };
+        std::vector<float> scratch((std::size_t)n, 0.0f);
+        float* bo[1] = { scratch.data() };
+        sh.process(bi, bo, n, 1, c);
+        double sum = 0.0;
+        for (int i = 0; i < n; ++i) {
+            const float x = scene[(std::size_t)(pos + i)];
+            sum += (double)x * (double)x;
+        }
+        const float inDb = 20.0f * (float)std::log10(
+            std::max(std::sqrt(sum / (double)std::max(n, 1)), 1e-9));
+        const bool prog = inDb >= -25.0f;
+        for (int b = 0; b < DiagDist::kBins; ++b) {
+            const long long cnt = (long long)sh.diag.contrastHist[b];
+            if (prog) d.prog[b] += cnt;
+            else d.gap[b] += cnt;
+        }
+    }
+    return d;
+}
+
+void diagDistRow(const char* sceneTag, int M, const DiagDist& d) {
+    long long totP = 0, totG = 0;
+    for (int b = 0; b < DiagDist::kBins; ++b) {
+        totP += d.prog[b];
+        totG += d.gap[b];
+    }
+    std::printf("4n26dist %s M=%d | prog %lld nonprog %lld\n", sceneTag, M,
+                totP, totG);
+    long long accP = 0, accG = 0;
+    for (int b = 0; b < DiagDist::kBins; ++b) {
+        accP += d.prog[b];
+        accG += d.gap[b];
+    }
+    std::printf("  bucket(dB<=)");
+    for (int b = 0; b < DiagDist::kBins; ++b)
+        std::printf(" %5lld",
+                    (long long)std::llround((double)(b + 1)
+                        * (double)dsp::TransientShaper::Diag::kContrastBinDb));
+    std::printf("\n  prog-abs    ");
+    for (int b = 0; b < DiagDist::kBins; ++b)
+        std::printf(" %5lld", d.prog[b]);
+    std::printf("\n  prog-acc%%   ");
+    for (int b = 0; b < DiagDist::kBins; ++b)
+        std::printf(" %5.1f", (double)accP / std::max(totP, 1ll) * 100.0);
+    std::printf("\n  gap-abs     ");
+    for (int b = 0; b < DiagDist::kBins; ++b)
+        std::printf(" %5lld", d.gap[b]);
+    std::printf("\n  gap-acc%%    ");
+    for (int b = 0; b < DiagDist::kBins; ++b)
+        std::printf(" %5.1f", (double)accG / std::max(totG, 1ll) * 100.0);
+    std::printf("\n");
+}
+
+} // namespace
+
+TEST_CASE("diag4n26: sustain presence gate evidence + acceptance tables (DIAGNOSTIC ONLY, ACCENT_DIAG builds)",
+          "[diag][4n26]") {
+    static const float kNodes1[1] = { 400.0f };
+    static const float kNodes3[3] = { 250.0f, 1000.0f, 4000.0f };
+    struct Cfg { const char* tag; float atk, sus; };
+    static const Cfg cfgs[] = {
+        { "C00 atk0/sus0            ", 0.0f, 0.0f },
+        { "C01 atk+3%/sus0 (inert)  ", 0.45f, 0.0f },
+        { "C02 atk0/sus-13%         ", 0.0f, -3.12f },
+        { "C03 atk0/sus-50%         ", 0.0f, -12.0f },
+        { "C04 atk0/sus-100%        ", 0.0f, -24.0f },
+        { "C05 atk+13%/sus-13%      ", 1.95f, -3.12f },
+        { "C06 atk+13%/sus-50%      ", 1.95f, -12.0f },
+        { "C07 atk+3%/sus-13%       ", 0.45f, -3.12f },
+        { "C08 atk+3%/sus-50%       ", 0.45f, -12.0f },
+        { "C09 atk+3%/sus-100%      ", 0.45f, -24.0f },
+        { "C10 atk+30%/sus-13%      ", 4.5f, -3.12f },
+        { "C11 atk+13%/sus+13% same ", 1.95f, 3.12f },
+        { "C12 atk-13%/sus-13% same ", -1.95f, -3.12f },
+    };
+    const std::vector<float> scenes[4] = {
+        diagBurstTrain(), diagBedTrain(), diagLoudTrain(), diagMacroTrain(),
+    };
+    const char* sceneTags[4] = { "SIL", "BED", "LOUD", "MACRO" };
+    const int topos[3] = { 0, 1, 3 }; // nodes -> M = 1, 2, 4
+
+    // 1) Contrast-distribution tables (deadband derivation evidence).
+    for (int scen = 0; scen < 4; ++scen) {
+        for (int t = 0; t < 3; ++t) {
+            const int nodes = topos[t];
+            const float* fx = nodes == 0 ? kNodes1
+                            : nodes == 1 ? kNodes1 : kNodes3;
+            const int M = nodes + 1;
+            diagDistRow(sceneTags[scen], M,
+                        diagDist(scenes[(std::size_t)scen], nodes, fx));
+        }
+    }
+
+    // 2) Acceptance sweep: parked/boost/clamp/slew per scene x top x config.
+    for (int scen = 0; scen < 4; ++scen) {
+        const std::vector<float>& scene = scenes[(std::size_t)scen];
+        const char* sceneTag = sceneTags[scen];
+        for (int t = 1; t < 3; ++t) { // multiband topologies (M = 2, 4)
+            const int nodes = topos[t];
+            const float* fx = nodes == 1 ? kNodes1 : kNodes3;
+            const int M = nodes + 1;
+            std::printf("==== 4n26 sweep %s M=%d ====\n", sceneTag, M);
+            for (const auto& cf : cfgs) {
+                const DiagRun r =
+                    diagRun(scene, diagControls(cf.atk, cf.sus, nodes, fx));
+                float parked = 0.0f, boost = 0.0f;
+                for (int b = 0; b < M; ++b) {
+                    parked = std::fmin(parked, r.dg.bandMinDb[b]);
+                    boost = std::fmax(boost, r.dg.bandMaxDb[b]);
+                }
+                std::printf("  %s parked %+.1f..%+.1f | clampL%d/H%d | slew %+.1f dB/ms | atkProc[%+.1f,%+.1f] susProc[%+.1f,%+.1f]\n",
+                            cf.tag, parked, boost, r.dg.clampLowCount,
+                            r.dg.clampHighCount, r.maxSlewDbPerSample * 48.0f,
+                            r.dg.atkProcMinDb, r.dg.atkProcMaxDb,
+                            r.dg.susProcMinDb, r.dg.susProcMaxDb);
+            }
+        }
+        // Full-band row only for the two scenes that decide the anchors.
+        if (scen <= 1) {
+            std::printf("==== 4n26 sweep %s M=1 ====\n", sceneTag);
+            for (const auto& cf : cfgs) {
+                const DiagRun r =
+                    diagRun(scene, diagControls(cf.atk, cf.sus, 0, kNodes1));
+                std::printf("  %s parked %+.1f..%+.1f | clampL%d/H%d | slew %+.1f dB/ms\n",
+                            cf.tag, r.dg.fbMinDb, r.dg.fbMaxDb,
+                            r.dg.clampLowCount, r.dg.clampHighCount,
+                            r.maxSlewDbPerSample * 48.0f);
+            }
+        }
+    }
+
+    // 3) Deep dives: presence-gate columns in the time-aligned trace.
+    for (int scen = 0; scen < 4; ++scen) { // all four scenes
+        const std::vector<float>& scene = scenes[(std::size_t)scen];
+        const char* sceneTag = sceneTags[scen];
+        for (int t = 1; t < 3; ++t) {
+            const int nodes = topos[t];
+            const float* fx = nodes == 1 ? kNodes1 : kNodes3;
+            const int M = nodes + 1;
+            for (int ci = 5; ci <= 9; ci += 4) { // C05 and C09
+                const auto& cf = cfgs[ci];
+                const auto rows = diagProbe(scene, nodes, fx, cf.atk, cf.sus, M);
+                std::printf("==== 4n26 deep %s M=%d %s ====\n",
+                            sceneTag, M, cf.tag);
+                std::printf("  [pos-end]  inDb refDb slowDb gSlow gRef | contrast gateT gate | atkHold susTerm preTgt postTgt | clampLow slew\n");
+                for (int i = 6; i < (int)rows.size(); i += 2) {
+                    const auto& r = rows[(std::size_t)i];
+                    std::printf("  [%4d-%4d] %+6.1f %+6.1f %+6.1f %.2f %.2f | %+6.1f %.2f %.2f | %+6.2f %+7.2f %+7.2f %+7.2f | %5d %+.2f\n",
+                                r.pos, r.pos + 500, r.inDb,
+                                r.cap.refDb, r.cap.slowDb,
+                                r.cap.gateSlow, r.cap.gateRef,
+                                r.cap.contrastDb, r.cap.gateT, r.cap.gate,
+                                r.cap.atkTermDb, r.cap.susTermDb,
+                                r.cap.preTargetDb, r.cap.postTargetDb,
+                                r.clampLow, r.slew);
+                }
+            }
+        }
+    }
+}
 #endif
+
+// ============================================================================
+// Step 4N26 PERMANENT REGRESSION (not flag-guarded): on overlapped material
+// (burst train over a continuous ~-35 dBFS noise bed, so the input never
+// goes absent) the sustain presence gate must keep the parked sustain
+// deficit after each burst ends bounded and the net gain swing at each
+// next onset bounded. Measured pre-fix (4N25 evidence): parked deficits
+// -8.6 dB at the 13 % edge and -18 dB (target clamp) deep in gaps; onset
+// swings up to 12.5 dB. Post-fix bounds below carry margin over the 4N26
+// acceptance campaign. This case FAILS on a pre-fix build (constants
+// disabled) and passes post-fix.
+// Design: multiband topologies M=2 and M=4, worst-case settings
+// (C05-style edge and C09-style full deficit), top-band meter trajectory.
+// ============================================================================
+namespace {
+
+constexpr int k4n26Slot = 6000;  // 125 ms at 48 kHz
+constexpr int k4n26Slots = 24;   // 3 s total
+
+std::vector<float> reg4n26Scene() {
+    static const float freqs[3] = { 180.0f, 1200.0f, 5000.0f };
+    std::vector<float> v(k4n26Slot * k4n26Slots, 0.0f);
+    std::uint32_t lcg = 1234567u;
+    for (int s = 0; s < k4n26Slots; ++s) {
+        const float f = freqs[s % 3];
+        const int base = s * k4n26Slot;
+        for (int k = 0; k < 96; ++k) { // 2 ms noise onset
+            lcg = lcg * 1664525u + 1013904223u;
+            const float r = (float)(lcg >> 9) * (2.0f / 8388608.0f) - 1.0f;
+            v[(std::size_t)(base + k)] = 0.4f * r;
+        }
+        for (int k = 96; k < 2400; ++k) { // 50 ms decaying tone (45 ms tau)
+            const float t = (float)k / kSr;
+            v[(std::size_t)(base + k)] =
+                0.5f * std::exp(-t / 0.045f)
+                * std::sin(2.0f * kPi * f * (float)(base + k) / kSr);
+        }
+        for (int k = 0; k < k4n26Slot; ++k) { // continuous bed ~-35 dBFS
+            const int i = base + k;
+            lcg = lcg * 1664525u + 1013904223u;
+            const float r = (float)(lcg >> 9) * (2.0f / 8388608.0f) - 1.0f;
+            v[(std::size_t)i] += 0.02f * r;
+        }
+    }
+    return v;
+}
+
+} // namespace
+
+TEST_CASE("4n26 presence gate bounds parked deficit and onset swing on overlapped material",
+          "[dsp][4n26]") {
+    static const float fx1[1] = { 400.0f };
+    static const float fx3[3] = { 250.0f, 1000.0f, 4000.0f };
+    struct Set { const char* tag; float atk, sus, park2, park4, sw2, sw4; };
+    // Park bounds per topology: the 13% edge (real-world band) keeps the
+    // 3 dB dossier acceptance on both; the -100% extreme admits its own
+    // tail-dive rebalance deeper (5.7 dB at M=2, 9.2 dB at M=4 where the
+    // low-lane 4x-scaled slow release lags recovery) vs -16.5..-16.7 dB
+    // parked pre-fix. Swing bounds are per-topology (lane boost sums).
+    const Set sets[] = {
+        { "edge+13/-13", 1.95f, -3.12f, 3.0f, 3.0f, 6.0f, 13.0f },
+        { "hard+3/-100", 0.45f, -24.0f, 7.0f, 10.0f, 8.0f, 13.0f },
+    };
+    const std::vector<float> scene = reg4n26Scene();
+    const int kBlock = kBlock2A;
+    for (int t = 0; t < 2; ++t) {
+        const int nodes = t == 0 ? 1 : 3;
+        const float* fx = t == 0 ? fx1 : fx3;
+        const int M = nodes + 1;
+        for (const auto& st : sets) {
+            // Audio-domain swing: onset peak rides on the legit per-lane
+            // attack boosts summed over lanes (dense 3-node topologies
+            // peak ~+5 dB at +13% attack) — per-topology bound.
+            const float swBound = (M == 4) ? st.sw4 : st.sw2;
+            dsp::Controls c;
+            for (int b = 0; b < 6; ++b) {
+                c.bands[b].attackDb = st.atk;
+                c.bands[b].sustainDb = st.sus;
+            }
+            c.numXovers = nodes;
+            for (int i = 0; i < nodes; ++i)
+                c.xoverHz[i] = fx[i];
+            dsp::TransientShaper sh;
+            sh.prepare(kSr, kBlock, 1);
+            std::vector<float> ob(scene.size(), 0.0f);
+            // Audio-domain metrics: per-block wet/dry RMS ratio (dB).
+            //   parked   = deepest ratio in the SUSTAINED part of each gap
+            //              (tail transient excluded: blocks 5+ of the run);
+            //   floor    = ratio in the last gap block before each onset
+            //              (what the next hit must heal: the park residue);
+            //   swing    = onset peak ratio minus that floor (relative, so
+            //              legit attack boost does not trip the bound).
+            // Tail dives that recover within the gap are the sustain
+            // design itself; persistent deficits are the 4N25 defect.
+            auto blockRatio = [](const float* d, const float* w, int n) {
+                double sd = 0.0, sw = 0.0;
+                for (int i = 0; i < n; ++i) {
+                    const double xd = d[i], xw = w[i];
+                    sd += xd * xd;
+                    sw += xw * xw;
+                }
+                const float rd =
+                    (float)std::sqrt(sd / (double)std::max(n, 1));
+                const float rw =
+                    (float)std::sqrt(sw / (double)std::max(n, 1));
+                if (rd < 1e-6f || rw < 1e-6f)
+                    return 0.0f; // silence guard: no metric here
+                return 20.0f * std::log10(rw / rd);
+            };
+            float parkedBase = 0.0f; // min counted gap-block ratio
+            float floorBase = 0.0f;  // min pre-onset ratio across gaps
+            float worstSwing = 0.0f; // max onset net swing
+            bool haveParked = false;
+            int gapRunBlocks = 0;    // blocks in the current gap run
+            float runLateMin = 0.0f; // min ratio in blocks 5+ of the run
+            float lastGapVal = 0.0f; // most recent counted gap ratio
+            bool runCounted = false;
+            int onsetWindow = 0;     // 0 = not tracking; counts 1..8
+            float onsetPeak = 0.0f;
+            float onsetRef = 0.0f;
+            bool finite = true;
+            for (int pos = 0; pos < (int)scene.size(); pos += kBlock) {
+                const int n = std::min(kBlock, (int)scene.size() - pos);
+                double sum = 0.0;
+                for (int i = 0; i < n; ++i) {
+                    const float x = scene[(std::size_t)(pos + i)];
+                    sum += (double)x * (double)x;
+                }
+                const float rmsDb = 20.0f * (float)std::log10(
+                    std::max(std::sqrt(sum / (double)std::max(n, 1)), 1e-9));
+                const bool isGap = rmsDb < -25.0f;
+                const float* bi[1] = { scene.data() + pos };
+                float* bo[1] = { ob.data() + pos };
+                sh.process(bi, bo, n, 1, c);
+                const float bDb =
+                    blockRatio(scene.data() + pos, ob.data() + pos, n);
+                for (int i = 0; i < n; ++i)
+                    finite = finite && std::isfinite(ob[(std::size_t)(pos + i)]);
+                if (isGap) {
+                    if (onsetWindow > 0) { // gap ended the onset window
+                        worstSwing = std::max(
+                            worstSwing, onsetPeak - onsetRef);
+                        onsetWindow = 0;
+                    }
+                    ++gapRunBlocks;
+                    if (gapRunBlocks > 4) { // sustained part of the gap
+                        if (!runCounted) {
+                            runLateMin = bDb;
+                            runCounted = true;
+                        } else {
+                            runLateMin = std::min(runLateMin, bDb);
+                        }
+                        lastGapVal = bDb;
+                    }
+                } else {
+                    if (gapRunBlocks >= 4 && runCounted) {
+                        onsetWindow = 1; // next-onset measurement opens
+                        onsetPeak = bDb;
+                        onsetRef = lastGapVal;
+                        if (!haveParked) {
+                            haveParked = true;
+                            parkedBase = runLateMin;
+                        } else {
+                            parkedBase = std::min(parkedBase, runLateMin);
+                        }
+                        floorBase = haveParked
+                            ? std::min(floorBase, lastGapVal)
+                            : lastGapVal;
+                    } else if (onsetWindow > 0 && onsetWindow < 8) {
+                        onsetPeak = std::max(onsetPeak, bDb);
+                        ++onsetWindow;
+                        if (onsetWindow == 8) {
+                            worstSwing = std::max(
+                                worstSwing, onsetPeak - onsetRef);
+                            onsetWindow = 0;
+                        }
+                    }
+                    gapRunBlocks = 0;
+                    runCounted = false;
+                    runLateMin = 0.0f;
+                }
+            }
+            if (onsetWindow > 0) // trailing edge
+                worstSwing = std::max(worstSwing, onsetPeak - onsetRef);
+            const float parkBound = -((M == 4) ? st.park4 : st.park2);
+            std::printf("4n26-reg M=%d %s%s | parked %+.2f dB (>= %+.1f) | preOnsetFloor %+.2f dB (>= %.1f) | worstSwing %+.2f dB (<= %.1f)\n",
+                        M, st.tag, t == 0 ? " (400 fx)" : " (3-node fx)",
+                        parkedBase, parkBound, floorBase, parkBound,
+                        worstSwing, swBound);
+            REQUIRE(finite);
+            (void)haveParked;
+            CHECK(haveParked);
+            CHECK(parkedBase >= -((M == 4) ? st.park4 : st.park2));
+            CHECK(floorBase >= -((M == 4) ? st.park4 : st.park2));
+            CHECK(worstSwing <= swBound);
+        }
+    }
+}
 

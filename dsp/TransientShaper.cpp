@@ -45,7 +45,8 @@ float TransientShaper::detectorCore(const DetectorConfig& dc, float power,
                                     bool gainActive,
                                     int holdSamples, int& holdLeft,
                                     int susDelaySamples,
-                                    int& susSincePeak
+                                    int& susSincePeak,
+                                    float& presenceGate
 #ifdef ACCENT_DIAG
                                     , DiagCapture* cap
 #endif
@@ -134,7 +135,34 @@ float TransientShaper::detectorCore(const DetectorConfig& dc, float power,
             ++susSincePeak;
         }
     }
-    target = hold + susExp * effS * susGate;
+
+    // Power dB of the parked envelopes. Both suppression weights below
+    // (silence window + presence gate) read these; one log10 pair per
+    // envelope per sample.
+    const float slowDb = 10.0f * std::log10(slow + eps);
+    const float refDb = 10.0f * std::log10(ref + eps);
+    const float fastDb = 10.0f * std::log10(fast + eps);
+
+    // Step 4N26 sustain presence gate (relative anchor, no absolute
+    // dBFS): the sustain contrast would keep meaning "duck the
+    // section" only while the fast envelope sits near the slow one —
+    // material actually sounding. Once the fast envelope collapses
+    // (material ended, slow context parked high), the contrast runs
+    // away and the term pins the target at the clamp, so it is
+    // suppressed here. Smooth in the contrast domain (smoothstep over
+    // contrastGateWidthDb from contrastGateDb) AND in time (one-pole,
+    // band time-scaled open/close like every other per-band time);
+    // no latch. Onsets are untouched: fast spikes above slow, so the
+    // gate target is 1 within a few samples.
+    const float presenceTarget = 1.0f - smoothstep(
+        dc.contrastGateDb, dc.contrastGateDb + dc.contrastGateWidthDb,
+        slowDb - fastDb);
+    presenceGate += (presenceTarget > presenceGate
+                         ? ke.gateOpen : ke.gateClose)
+                    * (presenceTarget - presenceGate);
+    presenceGate = flushDenormal(presenceGate);
+
+    target = hold + susExp * effS * susGate * presenceGate;
 
     // Soft silence suppression (multiplicative only): full target
     // above −70 dBFS envelope power, fading to exactly 0 at −90.
@@ -145,10 +173,10 @@ float TransientShaper::detectorCore(const DetectorConfig& dc, float power,
     // reference gate releases parked gain; at real onsets the
     // reference reaches signal level within ~1 sample, so attack
     // arrival is unaffected.
-    const float slowDb = 10.0f * std::log10(slow + eps);
-    const float refDb = 10.0f * std::log10(ref + eps);
+    // Power dB values were formed above (slowDb / refDb / fastDb);
+    // both suppression weights read only these.
 #ifdef ACCENT_DIAG
-    // 4N25 DIAG: named locals let the capture see the silence weights;
+    // 4N26 DIAG: named locals let the capture see the silence weights;
     // same ops and order as the flag-off path (identity preserved).
     const float gateSlow = smoothstep(dc.silenceFloorDb, dc.silenceFullDb, slowDb);
     const float gateRef = smoothstep(dc.silenceFloorDb, dc.silenceFullDb, refDb);
@@ -165,6 +193,11 @@ float TransientShaper::detectorCore(const DetectorConfig& dc, float power,
         cap->susTermDb = susExp * effS * susGate;
         cap->preTargetDb = preTargetDb;
         cap->postTargetDb = target;
+        // 4N26: presence-gate evidence over the same window.
+        cap->fastDb = fastDb;
+        cap->contrastDb = slowDb - fastDb;
+        cap->gateT = presenceTarget;
+        cap->gate = presenceGate;
     }
 #else
     target *= smoothstep(dc.silenceFloorDb, dc.silenceFullDb, slowDb);
@@ -211,9 +244,14 @@ void TransientShaper::seedBandsFromFullBand(int chCount) noexcept {
     }
     const float inv = 1.0f / (float)n;
     const float gl = std::pow(10.0f, (g * inv) * 0.05f);
+    float gate = 0.0f;
+    for (int ch = 0; ch < n; ++ch)
+        gate += channels_[(std::size_t)ch].presenceGate;
+    gate *= inv;
     for (auto& b : bandDet_) {
         b.fastPower = f * inv; b.refPower = r * inv; b.slowPower = s * inv;
         b.holdDb = h * inv; b.dynGainDb = g * inv; b.gainLin = gl;
+        b.presenceGate = gate; // 4N26: seeded like the gain (continuity)
         b.holdLeft = 0; b.susSincePeak = 0; // fresh tracking (deterministic)
     }
 }
@@ -232,6 +270,7 @@ void TransientShaper::seedFullBandFromBand0(int chCount) noexcept {
         c.slowPower = b0.slowPower;
         c.attackHoldDb = b0.holdDb;
         c.dynGainDb = b0.dynGainDb;
+        c.presenceGate = b0.presenceGate; // 4N26: gain-continuity seeding
     }
 }
 
@@ -251,6 +290,9 @@ void TransientShaper::prepare(float sampleRate, int maxBlockSize,
     gainAttC_ = onePoleCoeff(sampleRate, dc.gainAttackMs * 0.001f);
     gainRelC_ = onePoleCoeff(sampleRate, dc.gainReleaseMs * 0.001f);
     attackDecayC_ = std::exp(-1.0f / ((dc.attackDecayMs * 0.001f) * sampleRate));
+    // 4N26 presence-gate full-band coefficients (band rows use the scale).
+    gateOpenC_  = onePoleCoeff(sampleRate, dc.gateOpenMs * 0.001f);
+    gateCloseC_ = onePoleCoeff(sampleRate, dc.gateCloseMs * 0.001f);
 
     // Per-band timing table (Step 4C): every M = 1..6 fully derived here —
     // no pow/div/sqrt anywhere near the sample loop. Row 1 reproduces the
@@ -267,6 +309,11 @@ void TransientShaper::prepare(float sampleRate, int maxBlockSize,
             ke.slowRel = onePoleCoeff(sampleRate, dc.slowReleaseMs * sc * 0.001f);
             ke.decay   = std::exp(-1.0f / ((bandDecayMs(dc.attackDecayMs, sc) * 0.001f)
                                            * sampleRate));
+            // 4N26: gate smoothing stays unscaled — contrast crossings are
+            // lane-local, and scaled gate times re-legitimate the deficit
+            // (measured: scaled close re-parks the -100% extreme on M=4).
+            ke.gateOpen = onePoleCoeff(sampleRate, dc.gateOpenMs * 0.001f);
+            ke.gateClose = onePoleCoeff(sampleRate, dc.gateCloseMs * 0.001f);
         }
     }
 
@@ -328,6 +375,7 @@ void TransientShaper::prepare(float sampleRate, int maxBlockSize,
         ch.slowPower = 0.0f;
         ch.dynGainDb = 0.0f;
         ch.attackHoldDb = 0.0f;
+        ch.presenceGate = 1.0f;
         ch.holdLeft4e = 0;
         ch.susSince4e = 0;
         ch.delayBuf_.assign((std::size_t)delayCap, 0.0f);
@@ -370,6 +418,7 @@ void TransientShaper::reset() noexcept {
         ch.slowPower = 0.0f;
         ch.dynGainDb = 0.0f;
         ch.attackHoldDb = 0.0f;
+        ch.presenceGate = 1.0f;
         std::fill(ch.delayBuf_.begin(), ch.delayBuf_.end(), 0.0f);
         ch.delayPos = 0;
     }
@@ -463,7 +512,8 @@ void TransientShaper::process(const float* const* in, float* const* out,
 
     // Full-band coefficient view for the shared core (members, unchanged).
     const BandCoeffs fullKe{ fastAttC_, fastRelC_, refAttC_, refRelC_,
-                             slowAttC_, slowRelC_, attackDecayC_ };
+                             slowAttC_, slowRelC_, attackDecayC_,
+                             gateOpenC_, gateCloseC_ };
 
     // Step 4C per-band parameters (sounding slots only). Gated behind
     // useXover so the zero-node path pays nothing here.
@@ -595,7 +645,7 @@ void TransientShaper::process(const float* const* in, float* const* out,
                     true, // full-band always runs the complete core
                     // Step 4E neutral zeros: legacy decay + sustain x1.0
                     // (identical ops — the zero-node golden hashes prove it).
-                    0, ch.holdLeft4e, 0, ch.susSince4e
+                    0, ch.holdLeft4e, 0, ch.susSince4e, ch.presenceGate
 #ifdef ACCENT_DIAG
                     , &diag.fbCap
 #endif
@@ -610,6 +660,14 @@ void TransientShaper::process(const float* const* in, float* const* out,
                 diag.maxTargetSigDb = std::fmax(diag.maxTargetSigDb, target);
                 if (target <= dc.gainMinDb) ++diag.clampLowCount;
                 if (target >= dc.gainMaxDb) ++diag.clampHighCount;
+                // 4N26 DIAG: contrast distribution (per sounding sample).
+                {
+                    const float cDb = diag.fbCap.contrastDb;
+                    int bin = (int)(cDb * (1.0f / Diag::kContrastBinDb));
+                    if (bin >= Diag::kContrastBins)
+                        bin = Diag::kContrastBins - 1;
+                    ++diag.contrastHist[bin];
+                }
 #endif
 
                 // Path alignment: the same gain hits the delayed sample and
@@ -740,7 +798,8 @@ void TransientShaper::process(const float* const* in, float* const* out,
                     bd.fastPower, bd.refPower, bd.slowPower,
                     bd.holdDb, bd.dynGainDb,
                     effA, effS, target, maxTargetDb, maxSlewDb, active,
-                    holdSmpsB[b], bd.holdLeft, susSmpsB[b], bd.susSincePeak
+                    holdSmpsB[b], bd.holdLeft, susSmpsB[b], bd.susSincePeak,
+                    bd.presenceGate
 #ifdef ACCENT_DIAG
                     , &diag.bandCap[b]
 #endif
@@ -756,6 +815,14 @@ void TransientShaper::process(const float* const* in, float* const* out,
                 diag.maxTargetSigDb = std::fmax(diag.maxTargetSigDb, target);
                 if (target <= dc.gainMinDb) ++diag.clampLowCount;
                 if (target >= dc.gainMaxDb) ++diag.clampHighCount;
+                // 4N26 DIAG: contrast distribution (per sounding sample).
+                {
+                    const float cDb = diag.bandCap[b].contrastDb;
+                    int bin = (int)(cDb * (1.0f / Diag::kContrastBinDb));
+                    if (bin >= Diag::kContrastBins)
+                        bin = Diag::kContrastBins - 1;
+                    ++diag.contrastHist[bin];
+                }
 #endif
                 // Step 4D per-band meter: peak |smoothed applied gain|.
                 bandDb[b] = std::max(bandDb[b], std::fabs(bd.dynGainDb));

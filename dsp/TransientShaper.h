@@ -81,6 +81,24 @@ struct DetectorConfig {
     // soft, multiplicative only — never a hard gate, never the sustain model.
     float silenceFloorDb = -90.0f;
     float silenceFullDb  = -70.0f;
+    // Step 4N26 sustain presence gate (relative anchor — no absolute dBFS).
+    // The sustain contrast loses meaning once the fast envelope has fallen
+    // far below the slow one: the running material ended while the slow
+    // context is still parked high — the exact state that pins the target
+    // at gainMinDb across gaps and whiplashes the next onset (root cause
+    // measured in 4N24/4N25). Keying on slow-vs-fast instead of the
+    // silence window's absolute power floor keeps the gate framing on the
+    // material's own dynamics: material near the fast envelope keeps the
+    // gate fully open, stemming the term the moment the fast envelope
+    // collapses. Shape: 1.0 at slowDb - fastDb <= contrastGateDb, fading
+    // over contrastGateWidthDb; then one-pole time smoothing (gateOpenMs /
+    // gateCloseMs, band time-scaled like the other per-band times). No
+    // latch, no new parameters (compile-time constants here; census stays
+    // 58 / schema 5). Values derived from the 4N26 contrast campaign.
+    float contrastGateDb = 14.0f;
+    float contrastGateWidthDb = 6.0f;
+    float gateOpenMs = 2.0f;
+    float gateCloseMs = 2.0f;
     // Safety smoother for targetGainDb (zipper/noise suppression only —
     // the envelope relationships drive the trajectory, not this ramp).
     float gainAttackMs  = 0.5f;
@@ -212,10 +230,11 @@ struct Meters {
 
 #ifdef ACCENT_DIAG
 // ============================================================================
-// 4N25 DIAGNOSTIC-ONLY per-detector-call snapshot (compile-time flag
+// 4N25/4N26 DIAGNOSTIC-ONLY per-detector-call snapshot (compile-time flag
 // ACCENT_DIAG). Filled by TransientShaper::detectorCore when the caller
 // passes a capture slot; read by the developer validation harness to trace
-// when deep gain cuts engage relative to signal presence. Compiled out of
+// when deep gain cuts engage relative to signal presence (4N25) and to
+// record the sustain-gate contrast distribution (4N26). Compiled out of
 // every production preset; removed together with the flag.
 // ============================================================================
 struct DiagCapture {
@@ -228,6 +247,14 @@ struct DiagCapture {
     float susTermDb = 0.0f;  // sustain term dB after 4E ramp, pre-gates
     float preTargetDb = 0.0f;  // combined target BEFORE silence gates
     float postTargetDb = 0.0f; // combined target AFTER gates, BEFORE clamp
+    // 4N26 additions: sustain presence gate evidence. contrastDb is the
+    // slowDb - fastDb anchor the gate keys on; gateT/gate are the gate's
+    // per-sample target and time-smoothed state (last of prior calls only —
+    // histogram/sub-sample statistics for 4N25 work; Diag::contrastHist).
+    float fastDb = 0.0f;     // fast envelope power-dB
+    float contrastDb = 0.0f; // slowDb - fastDb (presence-gate anchor)
+    float gateT = 1.0f;      // presence-gate target weight this sample
+    float gate = 1.0f;       // presence-gate state after time smoothing
 };
 #endif
 
@@ -274,6 +301,10 @@ private:
         float slowPower = 0.0f;      // longer-term sustain context (per channel)
         float dynGainDb = 0.0f;      // smoothed dynamic gain (dB, 0 = unity)
         float attackHoldDb = 0.0f;   // peak-held attack target, fixed decay
+        // Step 4N26 sustain presence gate (time-smoothed 0..1 weight on the
+        // sustain term). Full-band state lives here like every other
+        // detector state; seeded across topology handoffs for continuity.
+        float presenceGate = 1.0f;
         // Step 4E counter binding slots. The full-band path always passes
         // holdSamples = susDelaySamples = 0, so the shared core never reads
         // or writes these (zeroed in prepare, otherwise untouched) — they
@@ -319,6 +350,9 @@ private:
     float gainAttC_ = 1.0f;
     float gainRelC_ = 1.0f;
     float attackDecayC_ = 1.0f; // fixed exponential closing of the attack hold
+    // 4N26 presence-gate full-band coefficients (band rows carry their own).
+    float gateOpenC_ = 1.0f;
+    float gateCloseC_ = 1.0f;
 
     /// Per-band envelope coefficients for one (M, slot) cell: same seven
     /// followers as the full-band path, precomputed in prepare() for every
@@ -329,6 +363,9 @@ private:
         float refAtt = 1.0f, refRel = 1.0f;
         float slowAtt = 1.0f, slowRel = 1.0f;
         float decay = 1.0f;
+        // Step 4N26 presence-gate one-pole coefficients (time-scaled like
+        // the envelope releases; row 1 = full-band constants exactly).
+        float gateOpen = 1.0f, gateClose = 1.0f;
     };
     // [M][slot], M = 1..kMaxBands (row 0 unused); only slots < M sound.
     BandCoeffs bandTable_[kMaxBands + 1][kMaxBands]{};
@@ -344,6 +381,9 @@ private:
         float holdDb = 0.0f;    // peak-held attack target (per-band decay)
         float dynGainDb = 0.0f; // smoothed dynamic gain (global smoother)
         float gainLin = 1.0f;   // current linear gain (both channels)
+        // 4N26 sustain presence gate state (same law as the full-band
+        // member; seeded across 0->N / N->0 handoffs for continuity).
+        float presenceGate = 1.0f;
         // Step 4E per-band counters (the only new state this step adds):
         // holdLeft freezes the peak hold (samples remaining); susSincePeak
         // counts samples since the last new peak for the sustain-delay ramp.
@@ -402,7 +442,8 @@ private:
                               float& maxTargetDb, float& maxSlewDb,
                               bool gainActive,
                               int holdSamples, int& holdLeft,
-                              int susDelaySamples, int& susSincePeak
+                              int susDelaySamples, int& susSincePeak,
+                              float& presenceGate
 #ifdef ACCENT_DIAG
                               , DiagCapture* cap = nullptr
 #endif
@@ -433,6 +474,11 @@ public:
         float atkProcMaxDb = 0.0f;
         float susProcMinDb = 0.0f;
         float susProcMaxDb = 0.0f;
+        // 4N26 contrast distribution (per-sample slowDb - fastDb across all
+        // sounding detectors): 6 dB buckets, 0..72, last bucket = >= 72.
+        static constexpr int kContrastBins = 13; // 0..11 scaled + overflow
+        static constexpr float kContrastBinDb = 6.0f;
+        int contrastHist[kContrastBins]{};
         DiagCapture fbCap;                    // last-call snapshots (4N25)
         DiagCapture bandCap[kMaxBands]{};
     };
