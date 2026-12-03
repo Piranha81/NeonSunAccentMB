@@ -1,0 +1,154 @@
+name: Build and package
+
+on:
+  push:
+    branches:
+      - main
+      - feature/multiband-transient
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  native:
+    name: ${{ matrix.platform }}
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: Windows-x64
+            runner: windows-2022
+          - platform: macOS-Universal
+            runner: macos-15
+          - platform: Linux-x64
+            runner: ubuntu-22.04
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      CLAP_EXTENSION_SHA256: ${{ vars.CLAP_EXTENSION_SHA256 }}
+      CLAP_CORE_SHA256: ${{ vars.CLAP_CORE_SHA256 }}
+      CLAP_HELPERS_SHA256: ${{ vars.CLAP_HELPERS_SHA256 }}
+      CMAKE_BUILD_PARALLEL_LEVEL: 2
+
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+        with:
+          python-version: '3.12'
+
+      - name: Record version and tools
+        id: version
+        run: |
+          version=$(python scripts/version.py show)
+          printf "version=%s\n" "$version" >> "$GITHUB_OUTPUT"
+          cmake --version
+          python --version
+
+      - name: Set up Linux development and validation dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+             gcc-11 g++-11 ninja-build pkg-config lv2-dev lilv-utils xvfb xauth \
+             libasound2-dev libfreetype6-dev libfontconfig1-dev libgl1-mesa-dev \
+             libx11-dev libxcomposite-dev libxcursor-dev libxext-dev libxinerama-dev \
+             libxrandr-dev libxrender-dev
+
+      - name: Configure Windows x64
+        if: runner.os == 'Windows'
+        run: |
+          cmake -S . -B build/ci -G 'Visual Studio 17 2022' -A x64 -DNEONSUN_DEV_STANDALONE=OFF
+
+      - name: Configure macOS Universal
+        if: runner.os == 'macOS'
+        run: |
+          cmake -S . -B build/ci -G Ninja -DCMAKE_BUILD_TYPE=Release \
+             '-DCMAKE_OSX_ARCHITECTURES=x86_64;arm64' -DCMAKE_OSX_DEPLOYMENT_TARGET=12.0 \
+             -DNEONSUN_DEV_STANDALONE=OFF
+
+      - name: Configure Linux x64
+        if: runner.os == 'Linux'
+        env:
+          CC: gcc-11
+          CXX: g++-11
+        run: |
+          cmake -S . -B build/ci -G Ninja -DCMAKE_BUILD_TYPE=Release -DNEONSUN_DEV_STANDALONE=OFF
+
+      - name: Compile
+        run: cmake --build build/ci --config Release
+
+      - name: Run CTest
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            xvfb-run -a ctest --test-dir build/ci -C Release --output-on-failure --timeout 1200
+          else
+            ctest --test-dir build/ci -C Release --output-on-failure --timeout 1200
+          fi
+
+      - name: Set up pinned validators
+        run: |
+          mkdir -p build/ci/reports
+          for tool in pluginval clap-validator; do
+            python scripts/provision-validator.py "$tool" --root build/ci/tools \
+               | tee "build/ci/reports/$tool-provision.txt"
+          done
+          echo "PLUGINVAL_PATH=$(tail -n 1 build/ci/reports/pluginval-provision.txt | tr -d '\r')" >> "$GITHUB_ENV"
+          echo "CLAP_VALIDATOR_PATH=$(tail -n 1 build/ci/reports/clap-validator-provision.txt | tr -d '\r')" >> "$GITHUB_ENV"
+
+      - name: Validate release bundles
+        run: |
+          args=()
+          if [ "$RUNNER_OS" = macOS ]; then args+=(--register-ci-au); fi
+          python scripts/validate.py --build build/ci --logs build/ci/reports "${args[@]}"
+
+      - name: Set up Inno Setup 6.4.3
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $inno = Join-Path $env:RUNNER_TEMP 'inno-6.4.3'
+          $installer = Join-Path $env:RUNNER_TEMP 'innosetup-6.4.3.exe'
+          $url = 'https://github.com/jrsoftware/issrc/releases/download/is-6_4_3/innosetup-6.4.3.exe'
+          Invoke-WebRequest -Uri $url -OutFile $installer
+          $sha = 'f3c42116542c4cc57263c5ba6c4feabfc49fe771f2f98a79d2f7628b8762723b'
+          if ((Get-FileHash -LiteralPath $installer).Hash -ne $sha) { throw 'Inno Setup hash mismatch' }
+          $arguments = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER', '/NOICONS', ('/DIR="{0}"' -f $inno))
+          $installed = Start-Process -FilePath $installer -ArgumentList $arguments -Wait -PassThru -WindowStyle Hidden
+          $iscc = Join-Path $inno 'ISCC.exe'
+          if ($installed.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $iscc)) { throw 'Inno Setup installation failed' }
+          "ISCC_PATH=$iscc" >> $env:GITHUB_ENV
+
+      - name: Package checked bundles
+        run: |
+          python scripts/package.py --build build/ci package \
+             --validation build/ci/reports/validated.json --output build/ci/packages
+
+      - name: Collect packages and checksums
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: ${{ matrix.platform }}-${{ steps.version.outputs.version }}-${{ github.run_attempt }}
+          path: build/ci/packages/
+          if-no-files-found: error
+          compression-level: 0
+
+      - name: Collect validation and build logs
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: diagnostics-${{ matrix.platform }}-${{ github.run_attempt }}
+          path: |
+            build/ci/reports/*.txt
+            build/ci/Testing/Temporary/LastTest.log
+            build/ci/CMakeFiles/CMakeConfigureLog.yaml
+          if-no-files-found: ignore

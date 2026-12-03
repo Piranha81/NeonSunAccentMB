@@ -96,9 +96,12 @@ void pumpUntilApplied(accent::AudioProcessor& proc, int wantLatency, int timeout
         juce::Thread::sleep(1);
     }
 #else
-    // No verifiable headless pump on this platform (see report); the DSP +
-    // layout halves are still covered by the other suites.
-    juce::Thread::sleep(timeoutMs);
+    auto* manager = juce::MessageManager::getInstance();
+    const auto deadline = juce::Time::currentTimeMillis() + timeoutMs;
+    while (proc.getLatencySamples() != wantLatency
+           && juce::Time::currentTimeMillis() < deadline) {
+        manager->runDispatchLoopUntil(1);
+    }
 #endif
 }
 

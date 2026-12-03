@@ -1,0 +1,12 @@
+# Keep the three components within JUCE's packed plug-in version fields.
+set(version_file "${CMAKE_CURRENT_LIST_DIR}/../VERSION")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${version_file}")
+file(READ "${version_file}" NEONSUN_VERSION)
+string(REGEX REPLACE "\r?\n$" "" NEONSUN_VERSION "${NEONSUN_VERSION}")
+set(version_component "(0|[1-9][0-9]?[0-9]?)")
+if(NOT NEONSUN_VERSION MATCHES "^${version_component}\\.${version_component}\\.${version_component}$")
+    message(FATAL_ERROR "VERSION must contain one stable MAJOR.MINOR.PATCH version.")
+endif()
+if(CMAKE_MATCH_1 GREATER 255 OR CMAKE_MATCH_2 GREATER 255 OR CMAKE_MATCH_3 GREATER 255)
+    message(FATAL_ERROR "Each VERSION component must be within 0..255.")
+endif()
