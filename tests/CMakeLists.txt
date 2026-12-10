@@ -11,7 +11,6 @@ set_tests_properties(accent_tests PROPERTIES TIMEOUT 1200)
 # Isolated JUCE-linked target for APVTS layout checks (persisted settings).
 # Never linked into the plugin; never runs on the audio thread.
 add_executable(accent_param_tests ParamLayoutTests.cpp ../plugin/AudioParameters.cpp)
-target_include_directories(accent_param_tests PRIVATE ${CMAKE_SOURCE_DIR})
 target_compile_features(accent_param_tests PRIVATE cxx_std_20)
 target_link_libraries(accent_param_tests PRIVATE
     accent_dsp
@@ -24,7 +23,6 @@ add_test(NAME accent_param_tests COMMAND accent_param_tests)
 # built plugin shared-code static lib plus the binary-data lib; needs the
 # same JUCE module set as the plugin itself. Never runs on the audio thread.
 add_executable(accent_proc_tests ProcLatencyTests.cpp EditorLifetimeTests.cpp)
-target_include_directories(accent_proc_tests PRIVATE ${CMAKE_SOURCE_DIR})
 target_compile_features(accent_proc_tests PRIVATE cxx_std_20)
 target_link_libraries(accent_proc_tests PRIVATE
     Accent

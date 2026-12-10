@@ -113,7 +113,6 @@ target_sources(Accent PRIVATE
 )
 
 target_include_directories(Accent PRIVATE
-    ${CMAKE_SOURCE_DIR}
     ${CMAKE_SOURCE_DIR}/plugin
     ${CMAKE_SOURCE_DIR}/gui
     ${CMAKE_SOURCE_DIR}/dsp
@@ -183,7 +182,6 @@ target_sources(spectrum_bench PRIVATE
 )
 
 target_include_directories(spectrum_bench PRIVATE
-    ${CMAKE_SOURCE_DIR}
     ${CMAKE_SOURCE_DIR}/gui
     ${CMAKE_SOURCE_DIR}/plugin
     ${CMAKE_SOURCE_DIR}/dsp
