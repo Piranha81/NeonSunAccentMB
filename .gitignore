@@ -6,3 +6,7 @@ CMakeUserPresets.json
 !.vscode/
 Debug/
 Release/
+# Local dependency copies and Python tooling
+/JUCE/
+/.clap-deps/
+__pycache__/

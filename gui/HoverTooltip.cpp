@@ -151,17 +151,19 @@ void HoverTooltip::labelTextChanged(juce::Label* labelThatHasChanged) {
         return;
     }
     juce::String txt = labelThatHasChanged->getText().trim();
-    txt = txt.replace("db", "").replace("DB", "").replace("dB", "").trim();
     if (txt.isEmpty()) {
         valueLabel_->setText(box->getDisplayValue(), juce::dontSendNotification);
         return;
     }
+    // Step 4J (4F pending): parse through the APVTS text function (the box
+    // owns the rule — percent world, e.g. "+22 %"). The zero-guard still
+    // rejects non-numeric garbage before anything commits.
     const double parsed = txt.getDoubleValue();
     if (juce::approximatelyEqual(parsed, 0.0) && !txt.containsChar('0')) {
         valueLabel_->setText(box->getDisplayValue(), juce::dontSendNotification);
         return;
     }
-    box->setDisplayValue((float)parsed); // jlimit + APVTS + geometry + tip refresh
+    box->setDisplayText(txt); // param text fn + jlimit + APVTS + tip refresh
 }
 
 void HoverTooltip::editorShown(juce::Label* label, juce::TextEditor& editor) {

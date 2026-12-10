@@ -21,16 +21,20 @@
 ## 3. Parameters — single source of truth
 
 - All automatable params via `AudioProcessorValueTreeState`.
-- IDs: stable `snake_case`, versioned `kSchemaVersion`. M1 covers `band_0_attack`, `band_0_sustain`, `band_0_enabled`, `mix`, `output`, `bypass`. Future bands reuse `band_1..3_*`. Never rename.
+- IDs: stable `snake_case`, versioned `kSchemaVersion` (now 5). M1 covers `band_0_attack`,
+  `band_0_sustain`, `band_0_enabled`, `mix`, `output`, `bypass`. Dormant multiband slots reuse
+  `band_1..5_*` + `xover_0..4_enabled/hz` + `band_0..5_mute/solo` (4D) + `band_0..5_relax` (4E). Never rename.
 - GUI reflects APVTS; no parallel state. Double-click `Attack/Sustain` → `0 dB` + `band_0_enabled=false` (meter frozen).
 - State save/restore must version-gate; reject unknown/future schemas.
 
-## 4. Build
+## 4. Build and distribution
 
-- CMake single source, `CMakePresets.json`: `debug`, `release`, `standalone`, `vst3` (plus `base-ninja` for CI/Ninja M-C). VS generator is `Visual Studio 18 2026` on Win11 + Ninja Multi-Config.
-- JUCE resolution: `$JUCE_ROOT` / `$JUCE_DIR` / `<root>/JUCE` / sibling `../*/JUCE` / `find_package`. Clone: `git clone --branch 8.0.13 https://github.com/juce-framework/JUCE.git JUCE`
-- Targets: `accent_dsp` (static), `Accent` (VST3+Standalone, AU on macOS), `accent_tests` (Catch2). CLAP stub via `ACC_ENABLE_CLAP`, AAX disabled (`ENABLE_JUCE_AAX`).
-- Enable `./build/<preset>/` locally; CI uses Ninja.
+- Use CMake 3.22+, C++20 and the debug/release presets or the native generator commands in [docs/BUILD.md](docs/BUILD.md).
+- Preserve JUCE 8.0.13. Use SHA-256-verified upstream archives or documented local copies of pinned sources. Keep machine-specific paths in ignored local settings.
+- Build VST3 and CLAP on Windows x64, VST3/AU/CLAP on macOS Universal (12.0+), and VST3/CLAP/LV2 on Linux x64 (Ubuntu 22.04 userspace, glibc 2.35, GCC 11).
+- Standalone is disabled by default and exclusively for explicit local GUI work. It never ships or runs in CI.
+- Preserve the names and existing wrapper/parameter identities. Use CLAP ID `com.neonsun.accent` and LV2 URI `urn:neonsun:plugin:accent`.
+- Edit the authoritative `VERSION` via `python scripts/version.py`. Validate with CTest, pluginval at strictness 5, clap-validator, and LV2 discovery on Linux. Package validated native artifacts with the stable filenames and checksums in [docs/PACKAGING.md](docs/PACKAGING.md).
 
 ## 5. Code quality
 
@@ -48,7 +52,7 @@
 
 ## 7. Milestone 1 scope
 
-- Single-band only. Crossover insertion UI is visual-only (circled `+` on hover). `kMaxBands=4` reserved.
+- Single-band UI (band 0); crossover DSP ships headless (`kMaxBands=6`, up to 5 nodes, dormant APVTS). Crossover insertion UI is visual-only (circled `+` on hover). Current multiband state: see `docs/multiband-handoff.md` (latest Step section wins).
 - No M/S, no AAX, no settings panel logic (stub), no multi-band DSP.
 - Spectrum: pre-DSP input only, lock-free FIFO, message-thread FFT.
 
@@ -60,3 +64,7 @@
 - [ ] `accent_tests` green (neutral transparency, bypass, envelope).
 - [ ] Drag/double-click/mix/output/bypass click-free via smoothing.
 - [ ] RT-safety: no alloc/lock on audio thread (checked via address sanitizer if available).
+
+## 9. Authorization
+
+Ask before Git state changes or remote Git/GitHub operations, including dependency acquisition via Git. Each operation requires separate approval. Inspect the working tree without optional locks. Preserve DSP, GUI, parameter semantics, and existing work. Consult the user on architecture, JUCE upgrades, licensing, compatibility baselines, visible IDs and material installer changes. Use English throughout.

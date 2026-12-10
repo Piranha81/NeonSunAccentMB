@@ -6,6 +6,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 #include "SPSCRingBuffer.h"
@@ -50,8 +51,51 @@ TEST_CASE("parameter range constants are as specified", "[dsp]") {
     REQUIRE(dsp::kSustainDbCeil == +24.0f);
     REQUIRE(dsp::kOutputDbFloor == -24.0f);
     REQUIRE(dsp::kOutputDbCeil == +12.0f);
-    REQUIRE(dsp::TransientShaper::maxBands() == 4);
+    REQUIRE(dsp::TransientShaper::maxBands() == 6); // Step 4A: 5 nodes => 6 bands
     REQUIRE(dsp::TransientShaper::maxBands() == dsp::kMaxBands);
+    REQUIRE(dsp::kMaxXovers == 5);
+    // Step 4D routing flags default neutral (full sum, bit-identical).
+    REQUIRE(dsp::BandControls{}.mute == false);
+    REQUIRE(dsp::BandControls{}.solo == false);
+}
+
+// ---------------------------------------------------------------------------
+// Step 4D solo/mute routing weights (pure logic, no audio).
+// ---------------------------------------------------------------------------
+TEST_CASE("soloMuteWeights routes the multiband sum", "[dsp][4d]") {
+    auto weights = [](int m, std::array<bool, 6> mu, std::array<bool, 6> so) {
+        float w[6]{};
+        dsp::soloMuteWeights(m, mu.data(), so.data(), w);
+        return std::array<float, 6>{ w[0], w[1], w[2], w[3], w[4], w[5] };
+    };
+    const std::array<bool, 6> none{ false, false, false, false, false, false };
+    // Defaults: full sum on any band count (4C bit-identity premise).
+    for (int m = 1; m <= 6; ++m)
+        REQUIRE(weights(m, none, none)
+                == std::array<float, 6>{ 1, 1, 1, 1, 1, 1 });
+    // Muted band excluded; the rest untouched.
+    std::array<bool, 6> mu = none;
+    mu[2] = true;
+    REQUIRE(weights(4, mu, none)
+            == std::array<float, 6>{ 1, 1, 0, 1, 1, 1 });
+    // Any solo: only soloed (and unmuted) sounding bands reach the sum.
+    std::array<bool, 6> so = none;
+    so[0] = true;
+    REQUIRE(weights(3, none, so)
+            == std::array<float, 6>{ 1, 0, 0, 1, 1, 1 });
+    // Mute wins over solo on the same band.
+    std::array<bool, 6> both = none;
+    both[0] = true;
+    REQUIRE(weights(3, both, both)
+            == std::array<float, 6>{ 0, 0, 0, 1, 1, 1 });
+    // Solo scoped to sounding slots: a dormant-slot solo is a no-op.
+    std::array<bool, 6> dorm = none;
+    dorm[5] = true;
+    REQUIRE(weights(3, none, dorm)
+            == std::array<float, 6>{ 1, 1, 1, 1, 1, 1 });
+    // Degenerate counts clamp to a sane single band.
+    REQUIRE(weights(0, none, none)
+            == std::array<float, 6>{ 1, 1, 1, 1, 1, 1 });
 }
 
 // ---------------------------------------------------------------------------
@@ -328,6 +372,189 @@ TEST_CASE("tilt and ballistics helpers behave", "[dsp][spectrum]") {
     REQUIRE(aAttack < 1.0f);
     REQUIRE(dsp::linearToDb(1.0f) == Catch::Approx(0.0f).margin(1e-6f));
     REQUIRE(dsp::linearToDb(0.0f) < -200.0f); // floored, finite
+}
+
+TEST_CASE("4h log display mapping is shared and pixel-exact", "[dsp][spectrum][4h]") {
+    // Centralised helper (Step 4H): curve bins, grid labels, freq->x and
+    // the crossover overlay derive from one formula, so all four align.
+    // 1000 Hz norm = (3 - log10(20)) / 3 = 0.566323...; at 800 px wide the
+    // column is 453.06 — the 1 px requirement with wide margin.
+    REQUIRE(dsp::freqToNorm(20.0) == Catch::Approx(0.0).margin(1e-12));
+    REQUIRE(dsp::freqToNorm(20000.0) == Catch::Approx(1.0).margin(1e-12));
+    REQUIRE(dsp::freqToNorm(10.0) == Catch::Approx(0.0).margin(1e-12)); // clamped
+    REQUIRE(dsp::freqToNorm(30000.0) == Catch::Approx(1.0).margin(1e-12)); // clamped
+    const double n1k = dsp::freqToNorm(1000.0);
+    REQUIRE(n1k == Catch::Approx(0.566323).margin(1e-4));
+    REQUIRE(std::fabs(n1k * 800.0 - 453.058) <= 1.0); // 1 px at 800 px wide
+    // Bin centers span the range monotonically, edges inside (0, 1).
+    REQUIRE(dsp::displayBinNorm(0) > 0.0);
+    REQUIRE(dsp::displayBinNorm(511) < 1.0);
+    for (int b = 1; b < 512; ++b)
+        REQUIRE(dsp::displayBinNorm(b) > dsp::displayBinNorm(b - 1));
+    // Overlay/marker alignment: the bin containing 150 Hz sits within half
+    // a bin width of the marker position (curve and overlay coincide).
+    const int b150 = (int)(512.0 * std::log10(150.0 / 20.0) / 3.0);
+    REQUIRE(b150 == 149);
+    REQUIRE(std::fabs(dsp::displayBinNorm(b150) - dsp::freqToNorm(150.0)) <= 0.002);
+}
+
+TEST_CASE("4i normToFreq inverts freqToNorm for hit-testing", "[dsp][spectrum][4i]") {
+    // Round-trip within ~1 ulp at several widths: marker x -> freq -> x
+    // lands back on the same pixel (hit-testing uses no parallel code).
+    for (double f : { 25.0, 150.0, 1000.0, 2500.0, 12000.0, 20000.0 }) {
+        const double back = dsp::normToFreq(dsp::freqToNorm(f));
+        REQUIRE(back == Catch::Approx(f).epsilon(1e-9));
+    }
+    REQUIRE(dsp::normToFreq(-0.5) == Catch::Approx(20.0).margin(1e-12));
+    REQUIRE(dsp::normToFreq(1.5) == Catch::Approx(20000.0).margin(1e-12));
+    REQUIRE(dsp::normToFreq(0.0) == Catch::Approx(20.0).margin(1e-12));
+    REQUIRE(dsp::normToFreq(1.0) == Catch::Approx(20000.0).margin(1e-12));
+}
+
+TEST_CASE("4i drag clamp holds range, ratio and order", "[dsp][spectrum][4i]") {
+    // Free range, no neighbours.
+    REQUIRE(dsp::dragClampHz(1000.0, 0.0, 0.0) == Catch::Approx(1000.0).margin(1e-9));
+    REQUIRE(dsp::dragClampHz(10.0, 0.0, 0.0) == Catch::Approx(25.0).margin(1e-9));
+    REQUIRE(dsp::dragClampHz(30000.0, 0.0, 0.0) == Catch::Approx(20000.0).margin(1e-9));
+    // Min-ratio 2.0 against neighbours (150 .. 2500 window).
+    REQUIRE(dsp::dragClampHz(1000.0, 150.0, 2500.0) == Catch::Approx(1000.0).margin(1e-9));
+    REQUIRE(dsp::dragClampHz(100.0, 150.0, 2500.0) == Catch::Approx(300.0).margin(1e-9));
+    REQUIRE(dsp::dragClampHz(2000.0, 150.0, 2500.0) == Catch::Approx(1250.0).margin(1e-9));
+    // Never reorders: clamped at the collision, never past it.
+    REQUIRE(dsp::dragClampHz(5000.0, 150.0, 2500.0) == Catch::Approx(1250.0).margin(1e-9));
+    REQUIRE(dsp::dragClampHz(50.0, 150.0, 2500.0) == Catch::Approx(300.0).margin(1e-9));
+    // Single neighbour (edge nodes).
+    REQUIRE(dsp::dragClampHz(100.0, 150.0, 0.0) == Catch::Approx(300.0).margin(1e-9));
+    REQUIRE(dsp::dragClampHz(30000.0, 0.0, 2500.0) == Catch::Approx(1250.0).margin(1e-9));
+    // Infeasible window (neighbours tighter than ratio — external edits
+    // only): stops at the nearer bound, no pass-through.
+    REQUIRE(dsp::dragClampHz(1000.0, 1000.0, 1500.0) == Catch::Approx(750.0).margin(1e-9));
+    REQUIRE(dsp::dragClampHz(1900.0, 1000.0, 1500.0) == Catch::Approx(2000.0).margin(1e-9));
+    REQUIRE(dsp::dragClampHz(1300.0, 1000.0, 1500.0) == Catch::Approx(750.0).margin(1e-9));
+}
+
+TEST_CASE("4n18 footprint window keeps both bands usable", "[dsp][spectrum][4n18]") {
+    // Authoritative minimum: the existing min card, decomposed.
+    REQUIRE(dsp::kMinBandFootprintPx == 110);
+    // Full plot: 110 px margins on both sides, mapped through normToFreq.
+    {
+        const auto w = dsp::footprintWindowHz(0.0, 1000.0, 1000.0);
+        REQUIRE(w.feasible);
+        REQUIRE(w.loHz == Catch::Approx(dsp::normToFreq(0.11)).margin(1e-9));
+        REQUIRE(w.hiHz == Catch::Approx(dsp::normToFreq(0.89)).margin(1e-9));
+    }
+    // Asymmetric span honours both neighbours, not just its own width.
+    {
+        const auto w = dsp::footprintWindowHz(291.0, 699.0, 1000.0);
+        REQUIRE(w.feasible);
+        REQUIRE(w.loHz == Catch::Approx(dsp::normToFreq(0.401)).margin(1e-9));
+        REQUIRE(w.hiHz == Catch::Approx(dsp::normToFreq(0.589)).margin(1e-9));
+    }
+    // Exactly two footprints: single-point window, still feasible.
+    {
+        const auto w = dsp::footprintWindowHz(100.0, 320.0, 1000.0);
+        REQUIRE(w.feasible);
+        REQUIRE(w.loHz == Catch::Approx(w.hiHz).margin(1e-12));
+    }
+    // Narrower spans are infeasible (no writes downstream); bounds read
+    // the full display range so a missed check degrades safely.
+    {
+        const auto w = dsp::footprintWindowHz(292.0, 392.0, 1000.0);
+        REQUIRE(!w.feasible);
+        REQUIRE(w.loHz == Catch::Approx(20.0).margin(1e-12));
+        REQUIRE(w.hiHz == Catch::Approx(20000.0).margin(1e-12));
+    }
+    // Degenerate viewport never divides or claims feasibility.
+    {
+        const auto w = dsp::footprintWindowHz(0.0, 0.0, 0.0);
+        REQUIRE(!w.feasible);
+    }
+    std::printf("4n18-foot | min 110, full/asym/exact/narrow/zero spans\n");
+}
+
+TEST_CASE("4h crossover labels format Hz and kilo readably", "[dsp][spectrum][4h]") {
+    REQUIRE(dsp::formatXoverLabelHz(150.0) == "150");
+    REQUIRE(dsp::formatXoverLabelHz(500.0) == "500");
+    REQUIRE(dsp::formatXoverLabelHz(999.0) == "999");
+    REQUIRE(dsp::formatXoverLabelHz(1000.0) == "1k");
+    REQUIRE(dsp::formatXoverLabelHz(1500.0) == "1.5k");
+    REQUIRE(dsp::formatXoverLabelHz(2500.0) == "2.5k");
+    REQUIRE(dsp::formatXoverLabelHz(1999.0) == "2k"); // rounding, no ".0"
+    REQUIRE(dsp::formatXoverLabelHz(12000.0) == "12k");
+    REQUIRE(dsp::formatXoverLabelHz(20000.0) == "20k");
+}
+
+TEST_CASE("4h hop derivation and overlap sanitising", "[dsp][spectrum][4h]") {
+    REQUIRE(dsp::hopSamples(1024, 0.75f) == 256);
+    REQUIRE(dsp::hopSamples(4096, 0.0f) == 4096);
+    REQUIRE(dsp::hopSamples(16384, 0.875f) == 2048);
+    REQUIRE(dsp::hopSamples(1024, 0.5f) == 512);
+    REQUIRE(dsp::hopSamples(7, 0.75f) == 1);   // degenerate size guard
+    REQUIRE(dsp::hopSamples(1000, -1.0f) == 1000); // negative overlap clamps
+    REQUIRE(dsp::hopSamples(1000, 0.99f) == 50);   // >0.95 clamps to 0.95
+    REQUIRE(dsp::sanitiseOverlapFrac(0.0f) == Catch::Approx(0.0f).margin(1e-9f));
+    REQUIRE(dsp::sanitiseOverlapFrac(0.5f) == Catch::Approx(0.5f).margin(1e-9f));
+    REQUIRE(dsp::sanitiseOverlapFrac(0.75f) == Catch::Approx(0.75f).margin(1e-9f));
+    REQUIRE(dsp::sanitiseOverlapFrac(0.875f) == Catch::Approx(0.875f).margin(1e-9f));
+    REQUIRE(dsp::sanitiseOverlapFrac(0.8f) == Catch::Approx(0.75f).margin(1e-9f));
+    REQUIRE(dsp::sanitiseOverlapFrac(0.9f) == Catch::Approx(0.875f).margin(1e-9f));
+    REQUIRE(dsp::sanitiseOverlapFrac(0.8125f) == Catch::Approx(0.875f).margin(1e-9f)); // tie -> larger
+}
+
+TEST_CASE("4h ballistics attack follows speed/20", "[dsp][spectrum][4h]") {
+    REQUIRE(dsp::ballisticAttackMs(300.0f) == Catch::Approx(15.0f).margin(1e-6f));
+    REQUIRE(dsp::ballisticAttackMs(50.0f) == Catch::Approx(2.5f).margin(1e-6f));
+    REQUIRE(dsp::ballisticAttackMs(1000.0f) == Catch::Approx(50.0f).margin(1e-6f));
+    REQUIRE(dsp::ballisticAttackMs(0.0f) == Catch::Approx(1.0f).margin(1e-6f)); // guard
+    REQUIRE(dsp::ballisticAttackMs(-5.0f) == Catch::Approx(1.0f).margin(1e-6f)); // guard
+    REQUIRE(dsp::ballisticAttackMs(20000.0f) == Catch::Approx(500.0f).margin(1e-6f)); // clamp
+}
+
+TEST_CASE("4h tilt math inverts a known spectral slope", "[dsp][spectrum][4h]") {
+    // A -3 dB/oct spectrum (pink-like) plus a +3 dB/oct tilt reads flat:
+    // the engine applies tiltDb exactly once after the merge, so this pins
+    // the slope law the display depends on. (The 4.5 default over-tilts
+    // true pink by +1.5 dB/oct — aesthetic, pre-existing, documented.)
+    for (double f : { 55.0, 110.0, 440.0, 1000.0, 4000.0, 12000.0 }) {
+        const double level = -3.0 * std::log2(f / 1000.0);
+        const double corrected = level + (double)dsp::tiltDb((float)f, 3.0f, 1000.0f);
+        REQUIRE(corrected == Catch::Approx(0.0).margin(0.05));
+    }
+    REQUIRE(dsp::tiltDb(1000.0f, 4.5f, 1000.0f) == Catch::Approx(0.0f).margin(1e-6f)); // pivot
+}
+
+TEST_CASE("4h window scalloping loss per window", "[dsp][spectrum][4h]") {
+    // Worst-case off-bin (half-bin offset) response of each window table:
+    // S = |sum w[n] e^{-j pi n/N}| / sum w[n]. Documents the scalloping
+    // note the handoff requires per window (Hann ~1.4 dB worst case,
+    // flat-top negligible by design); the engine's log-parabolic
+    // interpolation recovers sub-bin peaks for narrow display bins.
+    constexpr std::size_t N = 4096;
+    auto scallopDb = [](dsp::SpecWindow w) {
+        double re = 0.0, im = 0.0, sum = 0.0;
+        for (std::size_t n = 0; n < N; ++n) {
+            const double c = dsp::windowCoeff(w, n, N);
+            sum += c;
+            const double ph = 3.14159265358979323846 * (double)n / (double)N;
+            re += c * std::cos(ph);
+            im -= c * std::sin(ph);
+        }
+        return -20.0 * std::log10(std::sqrt(re * re + im * im) / sum);
+    };
+    const double hann = scallopDb(dsp::SpecWindow::Hann);
+    const double bh = scallopDb(dsp::SpecWindow::BlackmanHarris);
+    const double kai = scallopDb(dsp::SpecWindow::Kaiser86);
+    const double flat = scallopDb(dsp::SpecWindow::FlatTop);
+    std::printf("4h-scallop N=4096 | Hann %.3f BH %.3f Kaiser86 %.3f FlatTop %.3f dB\n",
+                hann, bh, kai, flat);
+    REQUIRE(hann > 1.2);
+    REQUIRE(hann < 1.7);
+    REQUIRE(bh > 0.5);
+    REQUIRE(bh < 1.2);
+    REQUIRE(kai > 0.5);
+    REQUIRE(kai < 1.5);
+    REQUIRE(flat < 0.1);
+    REQUIRE(flat >= 0.0);
 }
 
 TEST_CASE("sub-bin dB interpolation is exact on-bin and smooth off-bin", "[dsp][spectrum]") {

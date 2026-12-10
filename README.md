@@ -1,31 +1,19 @@
-pr# Accent — Multi-band Transient Shaper (Milestone 1)
+# Accent — Multi-band Transient Shaper
 
-Premium multi-band transient shaper by **NeonSun**. Milestone 1 delivers a functional single-band core with a high-fidelity static UI canvas that will later support dynamic crossover management.
+Accent is a transient shaper by **NeonSun** with single-band processing and up to four active bands. See the [user manual](docs/MANUAL.md) for crossover editing and per-band controls.
 
-## Quick start
+## Build and distribution
 
-```sh
-# JUCE 8.0.13 — either clone into ./JUCE or point JUCE_ROOT/JUCE_DIR
-git clone --branch 8.0.13 https://github.com/juce-framework/JUCE.git JUCE
-
-# Configure (VS 2026 on Win11; Ninja also works)
-cmake --preset debug        # or release / standalone / vst3
-cmake --build --preset debug
-ctest --preset debug
-
-# Standalone for UI iteration
-cmake --build --preset standalone --config Release
-./build/standalone/Accent_artefacts/Release/Standalone/Accent.exe
-```
-
-CI uses `base-ninja` (`Ninja Multi-Config`).
+The distribution matrix covers Windows x64, macOS Universal and Linux x64.
+See [build and validation](docs/BUILD.md) and [packaging and distribution](docs/PACKAGING.md).
+Configure from a supported native compiler shell. Build outputs are kept under the build directory.
 
 ## Architecture
 
 - `dsp/` — pure C++20 static lib `accent_dsp` (zero JUCE). `TransientShaper` via `Controls`/`Meters`, `Smoother`, `SPSCRingBuffer`.
 - `plugin/` — JUCE glue: `AudioProcessor`, `APVTS` (`AudioParameters.h`), `SharedState` atomics/FIFO.
 - `gui/` — JUCE components + `AccentLookAndFeel`, `SpectrumAnalyzer` (lock-free FIFO, message-thread FFT).
-- `tests/` — Catch2 headless DSP tests.
+- `tests/` — Catch2 tests for DSP, parameter layout and processor behavior.
 - `cmake/` — JUCE/Catch2 helpers.
 
 ## Parameters (APVTS, stable `snake_case`)
@@ -39,9 +27,9 @@ CI uses `base-ninja` (`Ninja Multi-Config`).
 | `output` | −24…+12 dB | 0 dB |
 | `bypass` | bool | false |
 
-Future bands reuse `band_1..3_*`. State save/restore is version-gated (`schema_version=1`).
+Multiband processing uses the existing band and crossover parameter slots. Saved state uses the `PARAMETERS` root and `schema_version=5`.
 
-## M1 behaviour
+## Processing
 
 - Attack/Sustain at 0 dB → bit-transparent.
 - Double-click Attack/Sustain resets to 0 dB and disables that box (`band_0_enabled=false`, meter frozen).
@@ -51,19 +39,11 @@ Future bands reuse `band_1..3_*`. State save/restore is version-gated (`schema_v
 
 ## UI
 
-800×600 min, resizable, dark FabFilter-inspired theme, header (`NeonSun / Accent / multi-band transient shaper`), central `A|S` boxes (drag vertical, hover brighten, vertical meter), footer (bypass/mix/output/settings stub), spectrum (input pre-DSP, Hann, 2048 FFT, log 20 Hz–Nyquist, 0…−100 dB), circled `+` on hover (visual only).
-
-## Validation
-
-```sh
-# pluginval (strict)
-pluginval --strictness-level 10 --validate build/vst3/Accent_artefacts/Release/VST3/Accent.vst3
-```
+The resizable editor shows the input spectrum, crossover nodes, per-band controls, and global Mix, Output and Bypass controls. Analyzer and lookahead settings are available from the footer.
 
 ## Assumptions
 
-- M1 single-band only; `kMaxBands=4` reserves layout, no crossover DSP.
-- No M/S, no AAX/CLAP DSP.
+- No M/S or AAX. CLAP uses the existing DSP and parameter model.
 - Spectrum is input-only (pre-DSP mono tap); dual-resolution STFT
   (LF 8k/16k + HF 512/1k/2k, 75% overlap default) runs on a dedicated worker
   thread, never on the audio thread. Settings live in non-automatable
