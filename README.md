@@ -1,6 +1,6 @@
-# Accent — Multi-band Transient Shaper (Milestone 1)
+# Accent — Multi-band Transient Shaper
 
-Premium multi-band transient shaper by **NeonSun**. Milestone 1 delivers a functional single-band core with a high-fidelity static UI canvas that will later support dynamic crossover management.
+Accent is a transient shaper by **NeonSun** with single-band processing and up to four active bands. See the [user manual](docs/MANUAL.md) for crossover editing and per-band controls.
 
 ## Build and distribution
 
@@ -13,7 +13,7 @@ Configure from a supported native compiler shell. Build outputs are kept under t
 - `dsp/` — pure C++20 static lib `accent_dsp` (zero JUCE). `TransientShaper` via `Controls`/`Meters`, `Smoother`, `SPSCRingBuffer`.
 - `plugin/` — JUCE glue: `AudioProcessor`, `APVTS` (`AudioParameters.h`), `SharedState` atomics/FIFO.
 - `gui/` — JUCE components + `AccentLookAndFeel`, `SpectrumAnalyzer` (lock-free FIFO, message-thread FFT).
-- `tests/` — Catch2 headless DSP tests.
+- `tests/` — Catch2 tests for DSP, parameter layout and processor behavior.
 - `cmake/` — JUCE/Catch2 helpers.
 
 ## Parameters (APVTS, stable `snake_case`)
@@ -27,9 +27,9 @@ Configure from a supported native compiler shell. Build outputs are kept under t
 | `output` | −24…+12 dB | 0 dB |
 | `bypass` | bool | false |
 
-Future bands reuse `band_1..5_*` (+ dormant `xover_0..4_enabled/hz` + `band_0..5_mute/solo`, 4D + `band_0..5_relax`, 4E). State save/restore is version-gated (`schema_version=5`).
+Multiband processing uses the existing band and crossover parameter slots. Saved state uses the `PARAMETERS` root and `schema_version=5`.
 
-## M1 behaviour
+## Processing
 
 - Attack/Sustain at 0 dB → bit-transparent.
 - Double-click Attack/Sustain resets to 0 dB and disables that box (`band_0_enabled=false`, meter frozen).
@@ -39,11 +39,10 @@ Future bands reuse `band_1..5_*` (+ dormant `xover_0..4_enabled/hz` + `band_0..5
 
 ## UI
 
-800×600 min, resizable, dark FabFilter-inspired theme, header (`NeonSun / Accent / multi-band transient shaper`), central `A|S` boxes (drag vertical, hover brighten, vertical meter), footer (bypass/mix/output/settings stub), spectrum (input pre-DSP, Hann, 2048 FFT, log 20 Hz–Nyquist, 0…−100 dB), circled `+` on hover (visual only).
+The resizable editor shows the input spectrum, crossover nodes, per-band controls, and global Mix, Output and Bypass controls. Analyzer and lookahead settings are available from the footer.
 
 ## Assumptions
 
-- M1 single-band only; `kMaxBands=6` reserves layout (crossover DSP ships headless since 4A — see `docs/multiband-handoff.md`).
 - No M/S or AAX. CLAP uses the existing DSP and parameter model.
 - Spectrum is input-only (pre-DSP mono tap); dual-resolution STFT
   (LF 8k/16k + HF 512/1k/2k, 75% overlap default) runs on a dedicated worker

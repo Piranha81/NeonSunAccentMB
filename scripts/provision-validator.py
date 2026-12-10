@@ -7,6 +7,7 @@ import platform
 import shutil
 import stat
 import subprocess
+import tarfile
 import tempfile
 from urllib.request import urlopen
 import zipfile
@@ -19,8 +20,8 @@ CLAP_VALIDATOR = "0.4.1"
 TOOLS = {
     "pluginval": ("Tracktion/pluginval", PLUGINVAL, {
         "Windows": ("pluginval_Windows.zip", "c08e61ce3b96db41636f8ec7e76f4c7e2c13ebdac7fa1b5a1f52b4f32ec715ab"),
-        "Darwin": ("pluginval_macOS.zip", None),
-        "Linux": ("pluginval_Linux.zip", None),
+        "Darwin": ("pluginval_macOS.zip", "3c4c533bda0c5059eea3ddaea752d757ee2025041f0f47e6bcb0e87f6082b29f"),
+        "Linux": ("pluginval_Linux.zip", "c01c49d8063965c4c2dea8324468336768f5c9139e0b1caebde14c2400b55352"),
     }),
     "clap-validator": ("free-audio/clap-validator", CLAP_VALIDATOR, {
         "Windows": ("clap-validator-0.4.1-127-g152b982-windows.zip", "d935c3af0a45c3911ea2e900f4aa5d6709dac82bb485f0c4ce28648ab2cd0c10"),
@@ -28,6 +29,20 @@ TOOLS = {
         "Linux": ("clap-validator-0.4.1-127-g152b982-ubuntu-22.04.zip", "49edadcfb407ea0dd946ce418300e853fbd2660fa4b0d00e4f19ff8eef24ad90"),
     }),
 }
+CLAP_TARBALLS = {
+    "Darwin": ("clap-validator-0.3.2-127-g152b982-macos-universal.tar.gz", "binaries/clap-validator"),
+    "Linux": ("clap-validator-0.3.2-127-g152b982-ubuntu-22.04.tar.gz", "clap-validator"),
+}
+
+
+def extract_clap_tarball(archive, member_name, destination):
+    with tarfile.open(archive, "r:gz") as payload:
+        members = payload.getmembers()
+        if len(members) != 1 or members[0].name != member_name or not members[0].isfile():
+            raise ValueError(f"Unexpected TAR contents in {archive.name}")
+        source = payload.extractfile(members[0])
+        with source, destination.open("xb") as target:
+            shutil.copyfileobj(source, target)
 
 
 def executable(root, tool):
@@ -50,8 +65,9 @@ def probe(path, tool):
 
 
 def install(root, tool, download, supplied_digest):
+    system = platform.system()
     repository, tag, assets = TOOLS[tool]
-    filename, expected = assets[platform.system()]
+    filename, expected = assets[system]
     if supplied_digest:
         supplied_digest = supplied_digest.lower()
         if len(supplied_digest) != 64 or any(char not in "0123456789abcdef" for char in supplied_digest):
@@ -95,6 +111,12 @@ def install(root, tool, download, supplied_digest):
                     path = Path(package.extract(member, extract))
                     if mode & 0o777 and platform.system() != "Windows":
                         path.chmod(mode & 0o777)
+            # The pinned macOS and Linux releases wrap the executable in a tarball.
+            if tool == "clap-validator" and system in CLAP_TARBALLS:
+                archive_name, member_name = CLAP_TARBALLS[system]
+                nested_archive = extract / archive_name
+                extract_clap_tarball(nested_archive, member_name, extract / tool)
+                nested_archive.unlink()
             path = executable(extract, tool)
             if platform.system() != "Windows":
                 path.chmod(path.stat().st_mode | stat.S_IXUSR)
@@ -113,7 +135,7 @@ def main():
     args = parser.parse_args()
     try:
         print(install(args.root, args.tool, args.archive, args.sha256))
-    except (OSError, ValueError, zipfile.BadZipFile, subprocess.SubprocessError) as error:
+    except (OSError, ValueError, tarfile.TarError, zipfile.BadZipFile, subprocess.SubprocessError) as error:
         parser.exit(1, f"validator setup: {error}\n")
 
 

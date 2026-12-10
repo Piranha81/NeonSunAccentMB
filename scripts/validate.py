@@ -16,11 +16,11 @@ from urllib.parse import unquote
 from distribution import MATRIX, artifact, inventory, read_build, require_pe_x64, write_json
 
 
-def logged(log, command, **kwargs):
+def logged(log, command, *, timeout=270, **kwargs):
     print(subprocess.list2cmdline([str(arg) for arg in command]), flush=True)
     with log.open("wb") as stream:
         completed = subprocess.run(command, stdout=stream, stderr=subprocess.STDOUT,
-                                   timeout=270, **kwargs)
+                                   timeout=timeout, **kwargs)
     if completed.returncode:
         print(log.read_text(encoding="utf-8", errors="replace"))
         completed.check_returncode()
@@ -203,6 +203,7 @@ def validate(args):
         raise ValueError(f"Missing plug-in outputs: {', '.join(path.name for path in sorted(missing))}")
     if extra:
         raise ValueError(f"Unexpected plug-in outputs: {', '.join(path.name for path in sorted(extra))}")
+    payloads = {fmt: inventory(bundle) for fmt, bundle in expected.items()}
 
     pluginval = tool(args.pluginval, "PLUGINVAL_PATH", "pluginval")
     clap_validator = tool(args.clap_validator, "CLAP_VALIDATOR_PATH", "clap-validator")
@@ -211,6 +212,11 @@ def validate(args):
         dumpbin = dumpbin or find_dumpbin()
         if not dumpbin:
             raise ValueError("Provide Visual Studio dumpbin with --dumpbin")
+    headless = ["xvfb-run", "-a"] if system == "Linux" and not os.getenv("DISPLAY") else []
+    logged(logs / "CTest.txt", [
+        *headless, "ctest", "--test-dir", str(build), "-C", args.config,
+        "--output-on-failure", "--no-tests=error", "--timeout", "120",
+    ], timeout=1560)
     for fmt, bundle in expected.items():
         inspect_bundle(bundle, fmt, info, logs, dumpbin)
         if fmt in {"VST3", "AU"}:
@@ -225,19 +231,16 @@ def validate(args):
                         raise ValueError("auval did not report successful validation")
                 command = [pluginval, "--strictness-level", "5", "--timeout-ms", "120000",
                            "--validate", str(target)]
-                if system == "Linux" and not os.getenv("DISPLAY"):
-                    command = ["xvfb-run", "-a", *command]
-                logged(logs / f"{fmt}-pluginval.txt", command)
+                logged(logs / f"{fmt}-pluginval.txt", [*headless, *command])
         elif fmt == "CLAP":
-            headless = ["xvfb-run", "-a"] if system == "Linux" and not os.getenv("DISPLAY") else []
             binary, _ = binary_for(bundle, fmt, system)
             descriptor_tool = Path(__file__).with_name("clap-descriptor.py").resolve()
             report = logged(logs / "CLAP-descriptor.txt", [
                 *headless, sys.executable, str(descriptor_tool), str(binary), str(bundle),
             ])
             descriptor = json.loads(report.splitlines()[-1])
-            expected = {"id": info["id"], "name": info["product"], "version": info["version"]}
-            if descriptor != expected:
+            expected_descriptor = {"id": info["id"], "name": info["product"], "version": info["version"]}
+            if descriptor != expected_descriptor:
                 raise ValueError(f"Unexpected CLAP descriptor: {descriptor}")
             logged(logs / "CLAP-validator.txt", [
                 *headless, clap_validator, "validate", "--jobs", "2", "--json", str(bundle),
@@ -245,9 +248,12 @@ def validate(args):
         else:
             logged(logs / "LV2-discovery.txt", ["lv2info", info["lv2"]],
                    env={**os.environ, "LV2_PATH": str(bundle.parent)})
+    if {fmt: inventory(bundle) for fmt, bundle in expected.items()} != payloads:
+        raise ValueError("Plug-in payloads changed during validation")
     write_json(record, {
         "build": info,
-        "payloads": {fmt: inventory(bundle) for fmt, bundle in expected.items()},
+        "ctest": "passed",
+        "payloads": payloads,
         "status": "passed",
     })
 

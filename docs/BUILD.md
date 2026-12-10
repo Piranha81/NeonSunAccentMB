@@ -12,13 +12,13 @@ CMake 3.22+, C++20 and Python 3.11+ are required. The plug-in builds out of sour
 
 - JUCE 8.0.13 uses the platform-specific upstream source-containing release ZIP and its published SHA-256. A local copy can be supplied with `-DJUCE_ROOT=/path/to/JUCE` or the `JUCE_ROOT` environment variable. The local source must report exactly 8.0.13.
 - Catch2 3.7.1 is test-only. CMake verifies the upstream tarball. For offline work supply `-DFETCHCONTENT_SOURCE_DIR_CATCH2=/path/to/Catch2`.
-- CLAP uses three immutable snapshots. Provide a complete local wrapper tree with `-DCLAP_JUCE_ROOT=/path/to/clap-juce-extensions`, including both child directories, or supply the trusted archive checksums below as CMake cache entries or environment variables. Each checksum must match the bytes downloaded from the listed URL. In CI these values are read from repository variables of the same name until the digests can be committed in the build configuration.
+- CLAP uses three pinned upstream snapshots with SHA-256 digests in `cmake/NeonSunCLAP.cmake`. For offline builds, put the original archives named `<repository>-<revision>.tar.gz` in a shared directory and use `-DCLAP_ARCHIVE_DIR=/path/to/archives` so CMake verifies and extracts them. You can also supply a documented local checkout of the exact revisions via `-DCLAP_JUCE_ROOT=/path/to/clap-juce-extensions`, including both child directories.
 
-| SHA-256 setting | Upstream archive | Local path inside wrapper |
+| Repository | Upstream archive | Local path inside wrapper |
 | --- | --- | --- |
-| `CLAP_EXTENSION_SHA256` | [clap-juce-extensions snapshot](https://github.com/free-audio/clap-juce-extensions/archive/9fbefae3d9c3d130aafb558c1ec15427a4bd24be.tar.gz) | root |
-| `CLAP_CORE_SHA256` | [clap snapshot](https://github.com/free-audio/clap/archive/29ffcc273be7c7c651f6c9953b99e69700e2387a.tar.gz) | `clap-libs/clap` |
-| `CLAP_HELPERS_SHA256` | [clap-helpers snapshot](https://github.com/free-audio/clap-helpers/archive/a61bcdf0ecc2c8db1e80bfe8bf9cb7e8d9fd2bbc.tar.gz) | `clap-libs/clap-helpers` |
+| `clap-juce-extensions` | [Wrapper snapshot](https://codeload.github.com/free-audio/clap-juce-extensions/tar.gz/9fbefae3d9c3d130aafb558c1ec15427a4bd24be) | root |
+| `clap` | [CLAP snapshot](https://codeload.github.com/free-audio/clap/tar.gz/29ffcc273be7c7c651f6c9953b99e69700e2387a) | `clap-libs/clap` |
+| `clap-helpers` | [Helpers snapshot](https://codeload.github.com/free-audio/clap-helpers/tar.gz/a61bcdf0ecc2c8db1e80bfe8bf9cb7e8d9fd2bbc) | `clap-libs/clap-helpers` |
 
 CMake never invokes Git to acquire these dependencies. Local source overrides are intended for known copies of the pinned versions. Put machine-specific settings in the ignored `CMakeUserPresets.json`. Use `-DNEONSUN_BUILD_CLAP=OFF` for a diagnostic build without that dependency and `-DBUILD_TESTING=OFF` to skip Catch2.
 
@@ -31,9 +31,9 @@ Windows with Visual Studio Build Tools and a Windows SDK:
 ```powershell
 cmake -S . -B build/win -G "Visual Studio 17 2022" -A x64
 cmake --build build/win --config Release --parallel 2
-ctest --test-dir build/win -C Release --output-on-failure --timeout 1200
+ctest --test-dir build/win -C Release --output-on-failure --timeout 120
 cmake --build build/win --config Debug --parallel 2
-ctest --test-dir build/win -C Debug --output-on-failure --timeout 1200
+ctest --test-dir build/win -C Debug --output-on-failure --timeout 120
 ```
 
 For deployment, Windows Release binaries can require the Microsoft Visual C++ x64 Redistributable. Visual Studio 18 2026 also works. To use Ninja, load an x64 developer prompt first and use `cmake --preset release`, `cmake --build --preset release` and `ctest --preset release`. The `debug` presets use Debug. The `vst3` presets build only the VST3 wrapper. The `standalone` presets explicitly opt into the local GUI wrapper.
@@ -44,7 +44,7 @@ macOS with Xcode tools:
 cmake -S . -B build/mac -G Ninja -DCMAKE_BUILD_TYPE=Release \
   '-DCMAKE_OSX_ARCHITECTURES=x86_64;arm64' -DCMAKE_OSX_DEPLOYMENT_TARGET=12.0
 cmake --build build/mac --parallel 2
-ctest --test-dir build/mac --output-on-failure --timeout 1200
+ctest --test-dir build/mac --output-on-failure --timeout 120
 ```
 
 Linux with Ubuntu 22.04 userspace, glibc 2.35 and GCC 11:
@@ -56,7 +56,7 @@ sudo apt-get install gcc-11 g++-11 ninja-build pkg-config lv2-dev lilv-utils xvf
   libxrandr-dev libxrender-dev
 CC=gcc-11 CXX=g++-11 cmake -S . -B build/linux -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build/linux --parallel 2
-xvfb-run -a ctest --test-dir build/linux --output-on-failure --timeout 1200
+xvfb-run -a ctest --test-dir build/linux --output-on-failure --timeout 120
 ```
 
 Use a separate Debug build directory with a single-config generator. Keep the Ubuntu 22.04 userspace and GCC 11 even if the CI runner changes. An Ubuntu 22.04 x86_64 container on a supported Linux runner can supply that environment. GCC 11 links to the system libstdc++. Check `ldd` and ELF symbol versions before promising compatibility with an older runtime. WebKit, WebView2 and libcurl are disabled for the plug-ins.
@@ -64,6 +64,8 @@ Use a separate Debug build directory with a single-config generator. Keep the Ub
 The target build root contains `Accent_artefacts/<config>/` and `neonsun-<config>.json`. A build never installs into the system's plug-in folders.
 
 ## Version and validation
+
+The DSP suite `accent_tests` has a 1,200-second CTest timeout for its measurement sweeps. The 120-second command-line timeout applies to the other test executables.
 
 ```sh
 python scripts/version.py show
@@ -84,8 +86,12 @@ python scripts/provision-validator.py clap-validator --root C:/DevTools/Audio
 python scripts/validate.py --build build/win --config Release --logs build/win/reports
 ```
 
-Set `PLUGINVAL_PATH` and `CLAP_VALIDATOR_PATH` to the reported executables, or use `--pluginval` and `--clap-validator`. Supply ZIPs via `--archive` when offline. For an asset without a pinned SHA-256, also pass its trusted `--sha256`. For v1.0.4, Tracktion publishes a ZIP per platform. The Windows checksum comes from the independently maintained Chocolatey recipe for the exact official asset. The macOS and Linux ZIPs are checked against ZIP CRCs when upstream provides no SHA-256. The CLAP validator archives use upstream SHA-256. None of the validator binaries ship in release packages.
+Set `PLUGINVAL_PATH` and `CLAP_VALIDATOR_PATH` to the reported executables, or use `--pluginval` and `--clap-validator`. Supply the official ZIPs via `--archive` when offline. The Windows pluginval checksum comes from the independently maintained Chocolatey recipe for the official asset. The macOS and Linux pluginval checksums were calculated from Tracktion's official assets. The CLAP validator ZIPs use upstream SHA-256 and contain an inner tarball on macOS and Linux. Validator binaries are excluded from release packages.
 
-Validation requires the expected native matrix, checks bundle structure, version metadata and architectures, and retains per-format logs. On Linux, Xvfb supplies a display when needed. On the disposable macOS CI runner only, validation registers a checked copy under the runner user's Components directory and removes it afterward. For a registered AU, `auval -v aufx NsAC NsAC` is an additional manual check. For LV2, a DAW smoke test can complement `LV2_PATH=<format-directory> lv2info urn:neonsun:plugin:accent`. If JUCE's built-in validator cannot run on a host, use Steinberg's standalone validator built from a matching SDK and log its result separately. Use the actual artifacts in an audio host to check bus support, editor behavior and restored parameters.
+Processor state tests exercise the real JUCE processor through CTest. They cover valid round-trips and check that malformed or foreign state leaves parameter values, serialized state and subsequent audio output intact. Accent uses the `PARAMETERS` XML root and preserves supported schema versions.
 
-The CI workflow runs on pushes to the development and default branches, pull requests and manual dispatch. Jobs compile Release, run CTest, acquire validators, validate native bundles, package checked outputs and retain diagnostics. GitHub-hosted CI still requires an authorized Git operation to run this change. See [Packaging and distribution](PACKAGING.md).
+The pinned JUCE–CLAP adapter can return success for a nonempty rejected state stream because JUCE's `setStateInformation()` returns no status. clap-validator reports this as `state-invalid-random`. The processor tests verify that rejected data leaves state intact. Pluginval level 5 remains the mandatory CI check. Level 10 is an additional Windows diagnostic.
+
+Validation runs CTest for the selected configuration and checks the expected native formats, bundle structure, version metadata and architectures. The validation record is available after every required check passes. Logs include the CTest result and per-format reports. On Linux, Xvfb supplies a display when needed. On the disposable macOS CI runner only, validation registers a checked copy under the runner user's Components directory and removes it afterward. For a registered AU, `auval -v aufx NsAC NsAC` is an additional manual check. For LV2, a DAW smoke test can complement `LV2_PATH=<format-directory> lv2info urn:neonsun:plugin:accent`. If JUCE's built-in validator cannot run on a host, use Steinberg's standalone validator built from a matching SDK and log its result separately. Use the actual artifacts in an audio host to check bus support, editor behavior and restored parameters.
+
+The CI workflow runs on pushes to the development and default branches, pull requests including drafts, and manual dispatch. Each platform compiles Release, runs CTest, validates native bundles, packages checked outputs and retains diagnostics. Review pull requests target `main`. Merging requires the complete native matrix to pass and separate approval. See [Packaging and distribution](PACKAGING.md).

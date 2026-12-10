@@ -84,6 +84,9 @@ def build_windows_setup(output, work, source_root, info, notice, iscc):
         installed = current / fmt / artifact(source_root, info, fmt).name
         if inventory(installed) != inventory(artifact(source_root, info, fmt)):
             raise ValueError(f"Installer payload changed: {installed}")
+        installed_notice = current / f"{info['prefix']}-ThirdPartyNotices.txt"
+        if sha256(installed_notice) != sha256(notice):
+            raise ValueError(f"Installer notice changed: {installed_notice}")
         other = next(key for key in MATRIX["Windows"] if key != fmt)
         if (current / other).exists():
             raise ValueError(f"Installer also wrote the unselected {other}")
@@ -128,17 +131,22 @@ def build_macos_pkg(output, work, inputs, system, info, notice):
             raise ValueError(f"Unexpected PKG payload for {fmt}")
 
 
-def manifest(info, directory, require_all=False, validated=False):
+def manifest(info, directory, require_all=False, validated=False, platform_manifests=()):
     version = read_version()
     if info["version"] != version:
         raise ValueError("Manifest build version differs from VERSION")
     manifest_file = directory / "distribution.json"
     previous = {}
-    if manifest_file.exists():
-        entries = json.loads(manifest_file.read_text(encoding="utf-8"))["packages"]
-        if any(entry["version"] != version or entry["pluginId"] != info["id"] for entry in entries):
+    sources = ([manifest_file] if manifest_file.exists() else []) + list(platform_manifests)
+    for source in sources:
+        report = json.loads(source.read_text(encoding="utf-8"))
+        if report["schemaVersion"] != 1:
+            raise ValueError(f"Unsupported manifest schema: {source}")
+        if any(entry["version"] != version or entry["pluginId"] != info["id"]
+               for entry in report["packages"]):
             raise ValueError("Existing manifest belongs to a different plug-in or version")
-        previous = {entry["filename"]: entry for entry in entries}
+        for entry in report["packages"]:
+            previous.setdefault(entry["filename"], []).append(entry)
     packages = []
     for system in MATRIX:
         for fmt, kind, name in package_names(info["prefix"], system):
@@ -151,16 +159,17 @@ def manifest(info, directory, require_all=False, validated=False):
             if not size:
                 raise ValueError(f"Empty package: {name}")
             digest = sha256(path)
-            prior = previous.get(name, {})
-            status = "passed" if validated else "unverified"
-            if prior.get("sha256") == digest:
-                status = prior["validation"]
-            packages.append({
+            entry = {
                 "pluginId": info["id"], "productName": info["product"], "version": version,
                 "platform": system, "architecture": "universal-x86_64-arm64" if system == "macOS" else "x86_64",
                 "format": fmt, "packageType": kind, "filename": name,
-                "bytes": size, "sha256": digest, "validation": status,
-            })
+                "bytes": size, "sha256": digest, "validation": "passed",
+            }
+            if not validated and entry not in previous.get(name, []):
+                if require_all:
+                    raise ValueError(f"No matching passed platform manifest entry: {name}")
+                entry["validation"] = "unverified"
+            packages.append(entry)
     if not packages:
         raise ValueError("No matching packages found")
     write_json(manifest_file, {"schemaVersion": 1, "packages": packages})
@@ -175,7 +184,8 @@ def package(args, info):
     inputs = {fmt: artifact(source_root, info, fmt) for fmt in MATRIX[system]}
     record = json.loads(args.validation.read_text(encoding="utf-8"))
     expected = {fmt: inventory(source) for fmt, source in inputs.items()}
-    if record["status"] != "passed" or record["build"] != info or record["payloads"] != expected:
+    if (record.get("ctest") != "passed" or record["status"] != "passed"
+            or record["build"] != info or record["payloads"] != expected):
         raise ValueError("Validation record does not match these exact plug-in artifacts")
     notice = args.build / "ThirdPartyNotices.txt"
     output = args.output.resolve()
@@ -251,13 +261,14 @@ def main():
     regenerate = commands.add_parser("manifest")
     regenerate.add_argument("--output", required=True, type=Path)
     regenerate.add_argument("--require-all", action="store_true")
+    regenerate.add_argument("--platform-manifest", action="append", type=Path, default=[])
     args = parser.parse_args()
     try:
         info = read_build(args.build, args.config)
         if args.command == "package":
             package(args, info)
         else:
-            manifest(info, args.output, args.require_all)
+            manifest(info, args.output, args.require_all, platform_manifests=args.platform_manifest)
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
         parser.exit(1, f"distribution: {error}\n")
 

@@ -34,9 +34,6 @@ jobs:
       run:
         shell: bash
     env:
-      CLAP_EXTENSION_SHA256: ${{ vars.CLAP_EXTENSION_SHA256 }}
-      CLAP_CORE_SHA256: ${{ vars.CLAP_CORE_SHA256 }}
-      CLAP_HELPERS_SHA256: ${{ vars.CLAP_HELPERS_SHA256 }}
       CMAKE_BUILD_PARALLEL_LEVEL: 2
 
     steps:
@@ -69,14 +66,15 @@ jobs:
       - name: Configure Windows x64
         if: runner.os == 'Windows'
         run: |
-          cmake -S . -B build/ci -G 'Visual Studio 17 2022' -A x64 -DNEONSUN_DEV_STANDALONE=OFF
+          cmake -S . -B build/ci -G 'Visual Studio 17 2022' -A x64 \
+             -DFETCHCONTENT_BASE_DIR="$RUNNER_TEMP/neonsun-deps" -DNEONSUN_DEV_STANDALONE=OFF
 
       - name: Configure macOS Universal
         if: runner.os == 'macOS'
         run: |
           cmake -S . -B build/ci -G Ninja -DCMAKE_BUILD_TYPE=Release \
              '-DCMAKE_OSX_ARCHITECTURES=x86_64;arm64' -DCMAKE_OSX_DEPLOYMENT_TARGET=12.0 \
-             -DNEONSUN_DEV_STANDALONE=OFF
+             -DFETCHCONTENT_BASE_DIR="$RUNNER_TEMP/neonsun-deps" -DNEONSUN_DEV_STANDALONE=OFF
 
       - name: Configure Linux x64
         if: runner.os == 'Linux'
@@ -84,30 +82,23 @@ jobs:
           CC: gcc-11
           CXX: g++-11
         run: |
-          cmake -S . -B build/ci -G Ninja -DCMAKE_BUILD_TYPE=Release -DNEONSUN_DEV_STANDALONE=OFF
+          cmake -S . -B build/ci -G Ninja -DCMAKE_BUILD_TYPE=Release \
+             -DFETCHCONTENT_BASE_DIR="$RUNNER_TEMP/neonsun-deps" -DNEONSUN_DEV_STANDALONE=OFF
 
       - name: Compile
         run: cmake --build build/ci --config Release
-
-      - name: Run CTest
-        run: |
-          if [ "$RUNNER_OS" = Linux ]; then
-            xvfb-run -a ctest --test-dir build/ci -C Release --output-on-failure --timeout 1200
-          else
-            ctest --test-dir build/ci -C Release --output-on-failure --timeout 1200
-          fi
 
       - name: Set up pinned validators
         run: |
           mkdir -p build/ci/reports
           for tool in pluginval clap-validator; do
-            python scripts/provision-validator.py "$tool" --root build/ci/tools \
+            python scripts/provision-validator.py "$tool" --root "$RUNNER_TEMP/neonsun-tools" \
                | tee "build/ci/reports/$tool-provision.txt"
           done
           echo "PLUGINVAL_PATH=$(tail -n 1 build/ci/reports/pluginval-provision.txt | tr -d '\r')" >> "$GITHUB_ENV"
           echo "CLAP_VALIDATOR_PATH=$(tail -n 1 build/ci/reports/clap-validator-provision.txt | tr -d '\r')" >> "$GITHUB_ENV"
 
-      - name: Validate release bundles
+      - name: Run CTest and validate release bundles
         run: |
           args=()
           if [ "$RUNNER_OS" = macOS ]; then args+=(--register-ci-au); fi
@@ -152,3 +143,14 @@ jobs:
             build/ci/Testing/Temporary/LastTest.log
             build/ci/CMakeFiles/CMakeConfigureLog.yaml
           if-no-files-found: ignore
+
+  release-gate:
+    name: Complete platform matrix
+    needs: native
+    if: always()
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Require all native checks and packages
+        env:
+          NATIVE_RESULT: ${{ needs.native.result }}
+        run: test "$NATIVE_RESULT" = success
