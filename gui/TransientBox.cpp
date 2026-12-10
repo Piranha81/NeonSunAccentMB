@@ -134,7 +134,7 @@ TransientBox::TransientBox(juce::AudioProcessorValueTreeState& apvts,
     apvts_.addParameterListener(paramId_, this);
     setRepaintsOnMouseActivity(true);
 
-    startTimerHz(30); // glow-meter smoothing cadence only
+    startTimerHz(30);
 }
 
 TransientBox::~TransientBox() {
@@ -235,16 +235,13 @@ void TransientBox::setNeutralBounds(juce::Rectangle<int> r) {
     updateGeometry();
 }
 
-void TransientBox::parameterChanged(const juce::String& parameterID, float) {
-    if (parameterID != paramId_)
-        return;
-    // Geometry must update immediately on param change, on message thread (no timers/smoothing).
-    if (juce::MessageManager::getInstanceWithoutCreating() != nullptr
-        && !juce::MessageManager::getInstance()->isThisTheMessageThread()) {
-        juce::MessageManager::callAsync([this] { updateGeometry(); });
+void TransientBox::parameterChanged(const juce::String&, float) {
+    if (auto* manager = juce::MessageManager::getInstanceWithoutCreating();
+        manager != nullptr && manager->isThisTheMessageThread()) {
+        updateGeometry();
         return;
     }
-    updateGeometry();
+    geometryPending_.store(true, std::memory_order_release);
 }
 
 void TransientBox::updateGeometry() {
@@ -670,6 +667,8 @@ void TransientBox::mouseDoubleClick(const juce::MouseEvent&) {
 }
 
 void TransientBox::timerCallback() {
+    if (geometryPending_.exchange(false, std::memory_order_acquire))
+        updateGeometry();
     updateMeterSmoothing(); // halo source (global signed path, untouched)
     // Band GR readout: same peak-pick/hold/fade shape as before, fed by
     // the lane's fixed-band magnitude (unsigned by construction). A quiet

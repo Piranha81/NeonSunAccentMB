@@ -93,10 +93,8 @@ SpectrumAnalyzer::~SpectrumAnalyzer() {
         apvts_.removeParameterListener(id, this);
 }
 
-void SpectrumAnalyzer::parameterChanged(const juce::String& id, float) {
-    if (!id.startsWith("spec_")) return;
-    // APVTS may call from any thread; marshal to the message thread.
-    juce::MessageManager::callAsync([this] { applySettings(); });
+void SpectrumAnalyzer::parameterChanged(const juce::String&, float) {
+    settingsPending_.store(true, std::memory_order_release);
 }
 
 void SpectrumAnalyzer::applySettings() {
@@ -517,6 +515,8 @@ void SpectrumAnalyzer::mouseDoubleClick(const juce::MouseEvent& e) {
 }
 
 void SpectrumAnalyzer::timerCallback() {
+    if (settingsPending_.exchange(false, std::memory_order_acquire))
+        applySettings();
     if (!isShowing()) {
         // Hidden: no snapshot, no repaint, worker asleep — zero analysis
         // cost. The timer itself stays alive as a cheap watchdog tick.

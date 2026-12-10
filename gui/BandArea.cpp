@@ -35,9 +35,11 @@ BypassVeil::BypassVeil(juce::AudioProcessorValueTreeState& apvts)
         apvts_.addParameterListener(params::ids::xoverEnabled(i), this);
         apvts_.addParameterListener(params::ids::xoverHz(i), this);
     }
+    startTimerHz(30);
 }
 
 BypassVeil::~BypassVeil() {
+    stopTimer();
     for (int b = 0; b < dsp::kMaxBands; ++b)
         apvts_.removeParameterListener(params::ids::bandEnabled(b), this);
     for (int i = 0; i < dsp::kMaxXovers; ++i) {
@@ -97,15 +99,17 @@ void BypassVeil::paint(juce::Graphics& g) {
 }
 
 void BypassVeil::parameterChanged(const juce::String&, float) {
-    // Same marshal as the strips (external edits may arrive off the
-    // message thread); regions stay live-read, so any param change is a
-    // repaint — no state to sync, nothing to go stale.
-    if (juce::MessageManager::getInstanceWithoutCreating() != nullptr
-        && !juce::MessageManager::getInstance()->isThisTheMessageThread()) {
-        juce::MessageManager::callAsync([this] { repaint(); });
+    if (auto* manager = juce::MessageManager::getInstanceWithoutCreating();
+        manager != nullptr && manager->isThisTheMessageThread()) {
+        repaint();
         return;
     }
-    repaint();
+    repaintPending_.store(true, std::memory_order_release);
+}
+
+void BypassVeil::timerCallback() {
+    if (repaintPending_.exchange(false, std::memory_order_acquire))
+        repaint();
 }
 
 BandArea::BandArea(juce::AudioProcessorValueTreeState& apvts, plugin::SharedState& shared)

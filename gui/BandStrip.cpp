@@ -58,9 +58,11 @@ BandStrip::BandStrip(juce::AudioProcessorValueTreeState& apvts,
     apvts_.addParameterListener(params::ids::bandMute(band_), this);
     apvts_.addParameterListener(params::ids::bandRelax(band_), this);
     refreshIconVisuals();
+    startTimerHz(30);
 }
 
 BandStrip::~BandStrip() {
+    stopTimer();
     attackBox_.removeComponentListener(this);
     sustainBox_.removeComponentListener(this);
     apvts_.removeParameterListener(params::ids::bandEnabled(band_), this);
@@ -162,20 +164,18 @@ void BandStrip::clickBypass() {
     // the icon — no separate visual sync needed on this path.
 }
 
-void BandStrip::parameterChanged(const juce::String& parameterID, float) {
-    if (parameterID != params::ids::bandEnabled(band_)
-        && parameterID != params::ids::bandSolo(band_)
-        && parameterID != params::ids::bandMute(band_)
-        && parameterID != params::ids::bandRelax(band_))
-        return;
-    // External edits (automation/state load) may arrive off the message
-    // thread — marshal like every other parameterChanged (TransientBox).
-    if (juce::MessageManager::getInstanceWithoutCreating() != nullptr
-        && !juce::MessageManager::getInstance()->isThisTheMessageThread()) {
-        juce::MessageManager::callAsync([this] { refreshIconVisuals(); });
+void BandStrip::parameterChanged(const juce::String&, float) {
+    if (auto* manager = juce::MessageManager::getInstanceWithoutCreating();
+        manager != nullptr && manager->isThisTheMessageThread()) {
+        refreshIconVisuals();
         return;
     }
-    refreshIconVisuals();
+    iconsPending_.store(true, std::memory_order_release);
+}
+
+void BandStrip::timerCallback() {
+    if (iconsPending_.exchange(false, std::memory_order_acquire))
+        refreshIconVisuals();
 }
 
 void BandStrip::refreshIconVisuals() {

@@ -1,5 +1,6 @@
 // BandArea.h — central canvas: spectrum + per-band strips + circled + hover.
 #pragma once
+#include <atomic>
 #include <memory>
 #include <vector>
 
@@ -18,10 +19,10 @@ class TransientBox;
 // pass through to the controls underneath). Reads the same authority as
 // the cards (orderedXoverFreqs + dsp::freqToNorm over fullscreen bounds)
 // — no second mapper, no cache: regions are always live, so add/remove/
-// drag can never go stale. Repaints via APVTS listeners on every
-// region-defining param (bandEnabled 0..5, xover enabled/hz); no polling
-// timer, no coupling to the 30 Hz topology poll.
+// drag can never go stale. Off-thread changes request a repaint via a
+// coalesced flag consumed on the message thread.
 class BypassVeil final : public juce::Component,
+                        private juce::Timer,
                          private juce::AudioProcessorValueTreeState::Listener {
 public:
     explicit BypassVeil(juce::AudioProcessorValueTreeState& apvts);
@@ -41,6 +42,8 @@ public:
     [[nodiscard]] juce::Rectangle<int> bandRect(int band) const;
 
 private:
+    void timerCallback() override;
+    std::atomic<bool> repaintPending_{false};
     void parameterChanged(const juce::String& parameterID, float newValue) override;
 
     juce::AudioProcessorValueTreeState& apvts_;

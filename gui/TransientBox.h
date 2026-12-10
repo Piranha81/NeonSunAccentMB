@@ -8,6 +8,7 @@
 // per-drag gestures are unchanged. Contour, halo and GR text render in the
 // band's accent (bandAccent); the lane keeps its own neutral panel.
 #pragma once
+#include <atomic>
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_gui_basics/juce_gui_basics.h>
 #include "../plugin/SharedState.h"
@@ -37,7 +38,7 @@ public:
     void mouseDoubleClick(const juce::MouseEvent&) override;
     void mouseWheelMove(const juce::MouseEvent& e,
                         const juce::MouseWheelDetails& wheel) override;
-    void timerCallback() override; // meter smoothing only — never geometry
+    void timerCallback() override;
 
     void setNeutralBounds(juce::Rectangle<int> r);
     void updateGeometry(); // immediate, no smoothing/timers
@@ -92,6 +93,7 @@ private:
     void beginDrag(const juce::Point<int>& screenPos);
     void updateDrag(const juce::Point<int>& screenPos);
     void finishDrag();
+    std::atomic<bool> geometryPending_{false};
     void parameterChanged(const juce::String& parameterID, float newValue) override;
 
     [[nodiscard]] juce::Colour accent() const; // bandAccent(bandIndex_)

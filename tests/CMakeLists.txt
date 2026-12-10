@@ -6,6 +6,7 @@ target_compile_features(accent_tests PRIVATE cxx_std_20)
 target_link_libraries(accent_tests PRIVATE accent_dsp Catch2::Catch2WithMain)
 
 add_test(NAME accent_tests COMMAND accent_tests)
+set_tests_properties(accent_tests PROPERTIES TIMEOUT 1200)
 
 # Isolated JUCE-linked target for APVTS layout checks (persisted settings).
 # Never linked into the plugin; never runs on the audio thread.
@@ -22,7 +23,7 @@ add_test(NAME accent_param_tests COMMAND accent_param_tests)
 # Processor-level latency/persistence tests (Step 3D). Reuses the already
 # built plugin shared-code static lib plus the binary-data lib; needs the
 # same JUCE module set as the plugin itself. Never runs on the audio thread.
-add_executable(accent_proc_tests ProcLatencyTests.cpp)
+add_executable(accent_proc_tests ProcLatencyTests.cpp EditorLifetimeTests.cpp)
 target_include_directories(accent_proc_tests PRIVATE ${CMAKE_SOURCE_DIR})
 target_compile_features(accent_proc_tests PRIVATE cxx_std_20)
 target_link_libraries(accent_proc_tests PRIVATE

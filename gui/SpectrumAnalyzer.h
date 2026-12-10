@@ -4,6 +4,7 @@
 // thread) and only renders its published snapshots on a 30 Hz timer. It never
 // touches audio data, the ring buffer, or FFTs itself.
 #pragma once
+#include <atomic>
 #include <array>
 
 #include <juce_audio_processors/juce_audio_processors.h>
@@ -41,6 +42,7 @@ public:
 
 private:
     void timerCallback() override;
+    std::atomic<bool> settingsPending_{false};
     void parameterChanged(const juce::String& id, float) override;
     // Message thread: APVTS -> engine settings + cached paint range.
     void applySettings();

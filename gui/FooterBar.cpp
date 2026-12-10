@@ -56,13 +56,18 @@ FooterBar::FooterBar(juce::AudioProcessorValueTreeState& apvts)
 }
 
 FooterBar::~FooterBar() {
+    stopTimer();
     apvts_.removeParameterListener("bypass", this);
 }
 
-void FooterBar::parameterChanged(const juce::String& id, float) {
-    if (id == "bypass") {
-        juce::MessageManager::callAsync([this] { updateBypassButtonFromParam(); });
-    }
+void FooterBar::parameterChanged(const juce::String&, float) {
+    bypassPending_.store(true, std::memory_order_release);
+}
+
+void FooterBar::timerCallback() {
+    if (bypassPending_.exchange(false, std::memory_order_acquire))
+        updateBypassButtonFromParam();
+    repaint();
 }
 void FooterBar::updateBypassButtonFromParam() {
     if (auto* v = apvts_.getRawParameterValue("bypass")) {

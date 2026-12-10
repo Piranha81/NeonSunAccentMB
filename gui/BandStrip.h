@@ -8,6 +8,7 @@
 // storage invariant); topology changes destroy and recreate strips instead
 // of rebinding them.
 #pragma once
+#include <atomic>
 #include <memory>
 
 #include <juce_audio_processors/juce_audio_processors.h>
@@ -20,6 +21,7 @@
 namespace accent::gui {
 
 class BandStrip final : public juce::Component,
+                        private juce::Timer,
                         private juce::AudioProcessorValueTreeState::Listener,
                         private juce::ComponentListener {
 public:
@@ -78,6 +80,8 @@ public:
     void resized() override;
 
 private:
+    void timerCallback() override;
+    std::atomic<bool> iconsPending_{false};
     void parameterChanged(const juce::String& parameterID, float newValue) override;
     void refreshIconVisuals(); // icon states + tooltips from params
     // Lane moved/resized (expansion): the owner-painted frame must follow
