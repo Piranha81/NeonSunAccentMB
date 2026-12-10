@@ -12,12 +12,13 @@ namespace accent {
 
 namespace {
 constexpr double kSpectrumFifoSeconds = 0.5; // headroom so the GUI can lag
+constexpr auto kStateRoot = "PARAMETERS";
 } // namespace
 
 AudioProcessor::AudioProcessor()
     : juce::AudioProcessor(BusesProperties().withInput("Input", juce::AudioChannelSet::stereo(), true)
                                                .withOutput("Output", juce::AudioChannelSet::stereo(), true)),
-      apvts(*this, nullptr, "PARAMETERS", params::createLayout()),
+      apvts(*this, nullptr, kStateRoot, params::createLayout()),
       spectrumFifo_(std::make_unique<dsp::SPSCRingBuffer>(4096)) {
     shared.spectrum = spectrumFifo_.get();
 }
@@ -210,12 +211,22 @@ void AudioProcessor::getStateInformation(juce::MemoryBlock& dest) {
 }
 
 void AudioProcessor::setStateInformation(const void* data, int sizeInBytes) {
-    std::unique_ptr<juce::XmlElement> xml(juce::AudioProcessor::getXmlFromBinary(data, sizeInBytes));
-    if (xml == nullptr)
+    // JUCE's decoder can parse a clipped XML payload. Require the complete
+    // length-prefixed payload and terminator before parsing it.
+    constexpr int headerBytes = 2 * sizeof(juce::uint32);
+    if (data == nullptr || sizeInBytes <= headerBytes)
         return;
-    // Version gate: refuse unknown/future schemas so we never mis-apply state.
+    const auto* bytes = static_cast<const char*>(data);
+    const auto xmlBytes = juce::ByteOrder::littleEndianInt(bytes + sizeof(juce::uint32));
+    if (xmlBytes >= static_cast<juce::uint32>(sizeInBytes - headerBytes)
+        || bytes[headerBytes + xmlBytes] != '\0')
+        return;
+    std::unique_ptr<juce::XmlElement> xml(juce::AudioProcessor::getXmlFromBinary(data, sizeInBytes));
+    if (xml == nullptr || xml->getTagName() != kStateRoot)
+        return;
     const int version = xml->getIntAttribute(params::kSchemaVersionLabel, 0);
-    if (version > params::kSchemaVersion || version < 1)
+    if (version < 1 || version > params::kSchemaVersion
+        || xml->getStringAttribute(params::kSchemaVersionLabel) != juce::String(version))
         return;
     apvts.replaceState(juce::ValueTree::fromXml(*xml));
     // Step 4N17 dev-build cap: a saved state with more than kMaxActiveXovers
