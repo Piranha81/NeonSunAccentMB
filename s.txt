@@ -1,8 +1,0 @@
-Filters: [proc] [4m3]
-Randomness seeded to: 505131402
-4m3-cycle | 6 strips OFF->SOLO->MUTE->OFF, own band only
-4m3-aggr | lightning flips band 0 only, attachment both ways
-4m3-edge | both-ON displays MUTE, next click clears both
-===============================================================================
-All tests passed (150 assertions in 3 test cases)
-
