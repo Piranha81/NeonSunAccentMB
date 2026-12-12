@@ -1,6 +1,8 @@
 // AudioParameters.cpp
 #include "AudioParameters.h"
 
+#include <cmath>
+
 #include <juce_core/juce_core.h>
 
 #include "../dsp/TransientShaper.h"
@@ -10,6 +12,25 @@ namespace accent::params {
 using namespace juce;
 
 namespace {
+
+juce::NormalisableRange<float> bandGainRange(float start, float end)
+{
+    constexpr float step = 0.01f;
+#if defined(__APPLE__) && defined(__clang__)
+    // Keep the existing step and separate float rounding used by the x64
+    // builds. Fusing this snap operation can move the neutral point off zero.
+    juce::NormalisableRange<float> range(start, end, {}, {},
+        [](float low, float high, float value) {
+            #pragma clang fp contract(off)
+            const auto steps = std::floor((value - low) / step + 0.5f);
+            return juce::jlimit(low, high, low + step * steps);
+        });
+    range.interval = step;
+    return range;
+#else
+    return {start, end, step};
+#endif
+}
 
 // Step 4F: percent display for attack/sustain (DISPLAY ONLY — ranges,
 // values, automation, state chunks all unchanged).
@@ -58,8 +79,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout createLayout() {
         // default, mapping, automation, state all byte-identical).
         layout.add(std::make_unique<juce::AudioParameterFloat>(
             ids::bandAttack(b), "Band " + juce::String(b + 1) + " Attack",
-            juce::NormalisableRange<float>(dsp::kAttackDbFloor,
-                                           dsp::kAttackDbCeil, 0.01f),
+            bandGainRange(dsp::kAttackDbFloor, dsp::kAttackDbCeil),
             0.0f,
             dormFloat(juce::AudioParameterFloatAttributes{}
                 .withLabel("%")
@@ -74,8 +94,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout createLayout() {
 
         layout.add(std::make_unique<juce::AudioParameterFloat>(
             ids::bandSustain(b), "Band " + juce::String(b + 1) + " Sustain",
-            juce::NormalisableRange<float>(dsp::kSustainDbFloor,
-                                           dsp::kSustainDbCeil, 0.01f),
+            bandGainRange(dsp::kSustainDbFloor, dsp::kSustainDbCeil),
             0.0f,
             dormFloat(juce::AudioParameterFloatAttributes{}
                 .withLabel("%")
