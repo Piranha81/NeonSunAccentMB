@@ -36,7 +36,7 @@ target_link_libraries(accent_proc_tests PRIVATE
     juce::juce_events
     juce::juce_core
     juce::juce_recommended_config_flags
-    Catch2::Catch2WithMain)
+    Catch2::Catch2)
 
 add_test(NAME accent_proc_tests COMMAND accent_proc_tests)
 foreach(target IN ITEMS accent_tests accent_param_tests accent_proc_tests)

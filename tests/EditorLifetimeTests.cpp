@@ -48,7 +48,6 @@ void dispatchUntil(const auto& done) {
 } // namespace
 
 TEST_CASE("Editor automation remains safe when an editor closes and reopens", "[proc][editor-lifetime]") {
-    juce::ScopedJuceInitialiser_GUI gui;
     accent::AudioProcessor processor;
     using namespace accent::params;
 

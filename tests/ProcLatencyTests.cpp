@@ -5,6 +5,7 @@
 // the DSP/APVTS tests cannot: fresh-instance latency reporting, message-loop
 // toggle updates, and end-to-end state save/load -> reported latency.
 // Runs in accent_proc_tests (isolated JUCE-linked target).
+#include <catch2/catch_session.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/catch_approx.hpp>
 
@@ -54,31 +55,17 @@
 #include "../gui/BandAccentPalette.h"
 #include "../gui/SpectrumAnalyzer.h"
 
-namespace {
-
-// Message queue is created on demand (function-local static: fully
-// constructed before first use, unlike a TU-global, which segfaulted).
-// The dummy timer pins JUCE's DeletedAtShutdown registry construction
-// INSIDE this object's lifetime: otherwise the registry is built lazily
-// on first Timer/APVTS use (after this static) and destroyed before it,
-// leaving shutdown's deleteAll() on dead storage — an exit-time
-// double-free under ASan whose manifestation depends on test order
-// (proven by symbolized trace: deleteAll <- ~ScopedJuceInitialiser_GUI
-// vs the registry's own static dtor, zero product frames).
-struct ShutdownPinner : juce::Timer {
-    void timerCallback() override {}
-};
-struct JuceInit {
-    JuceInit() {
-        init = std::make_unique<juce::ScopedJuceInitialiser_GUI>();
-        ShutdownPinner pin; // force TimerThread/ShutdownDetector now
+int main(int argc, char* argv[])
+{
+    JUCE_AUTORELEASEPOOL
+    {
+        // Tear down the GUI while JUCE and Cocoa static state is still live.
+        juce::ScopedJuceInitialiser_GUI gui;
+        return Catch::Session().run(argc, argv);
     }
-    std::unique_ptr<juce::ScopedJuceInitialiser_GUI> init;
-};
-JuceInit& juceInit() {
-    static JuceInit instance;
-    return instance;
 }
+
+namespace {
 
 // Pumps the main-thread message queue directly, bounded and repeatable.
 // Why not a worker loop: JUCE posts to a main-thread-owned hidden window,
@@ -150,7 +137,6 @@ TEST_CASE("fresh processor reports lookahead latency", "[proc][latency]") {
 }
 
 TEST_CASE("latency follows toggle through the message thread", "[proc][latency]") {
-    (void)juceInit(); // ensure the message queue exists before posting
     accent::AudioProcessor proc;
     proc.prepareToPlay(48000.0, 512);
     REQUIRE(proc.getLatencySamples() == 96);
@@ -200,7 +186,6 @@ TEST_CASE("4k: lookahead ButtonAttachment drives reported latency", "[proc][4k]"
     // ToggleButton + static attachment the panel binds — only the paint
     // is custom). ON initial sync, 96 -> 0 -> 96 at 48 kHz, switch state
     // mirroring the param both directions.
-    (void)juceInit(); // message queue for the host-side latency dispatch
     accent::AudioProcessor proc;
     proc.prepareToPlay(48000.0, 512);
     REQUIRE(proc.getLatencySamples() == 96); // default ON
@@ -278,7 +263,6 @@ TEST_CASE("3d: persisted state at all rates", "[proc][latency3d]") {
 }
 
 TEST_CASE("3d: toggle ON->OFF->ON at all rates", "[proc][latency3d]") {
-    (void)juceInit();
     for (double sr : { 44100.0, 48000.0, 96000.0 }) {
         const int d = expectedLatency(sr, true);
         accent::AudioProcessor proc;
@@ -1088,7 +1072,6 @@ TEST_CASE("4m2: static strip commits touch only their own band", "[proc][4m2]") 
     // Replaces the 4J rebind test: four strips (three nodes, 4N17 capped
     // max), each strip's lanes + Aggressive toggle write ONLY their
     // band's params.
-    juceInit();
     accent::AudioProcessor proc;
     for (float f : { 150.0f, 500.0f, 1500.0f })
         REQUIRE(accent::params::insertCrossoverNode(proc.apvts, f));
@@ -1129,7 +1112,6 @@ TEST_CASE("4m2: static strip commits touch only their own band", "[proc][4m2]") 
 TEST_CASE("4m2: strips follow node add/remove", "[proc][4m2]") {
     // Count tracks bands 1..4 (4N17 cap); every strip addresses its own
     // slot; the fourth crossover is refused; removal shrinks the row back.
-    juceInit();
     accent::AudioProcessor proc;
     accent::gui::BandArea area(proc.apvts, proc.shared);
     area.pollBandTopology();
@@ -1167,7 +1149,6 @@ TEST_CASE("4m2: mid-drag topology change ends the gesture cleanly", "[proc][4m2]
     // Replaces the 4J mid-drag rebind dance: a node add rebuilds strips
     // mid-drag — the open gesture must end (balanced begin/end, no leak),
     // the row grows, and the new strips attach to the right slots.
-    juceInit();
     accent::AudioProcessor proc;
     GestureLog log;
     proc.addListener(&log);
@@ -1200,7 +1181,6 @@ TEST_CASE("4m2: mid-drag topology change ends the gesture cleanly", "[proc][4m2]
 }
 
 TEST_CASE("4j: solo/mute buttons drive band routing end-to-end", "[proc][4j]") {
-    juceInit();
     for (double sr : { 44100.0, 48000.0, 96000.0 }) {
         // Sequential tones: 0-0.5 s 100 Hz (band 0), 0.5-1 s 5 kHz (band 2).
         const int n = (int)sr;
@@ -1275,7 +1255,6 @@ TEST_CASE("4j: solo/mute buttons drive band routing end-to-end", "[proc][4j]") {
 TEST_CASE("4m2: multi-strip commits + band GR readout", "[proc][4m2]") {
     // Replaces the 4J rebind burst: commits across all strips of a 3-band
     // row land exactly with zero gesture events; GR shape unchanged.
-    juceInit();
     accent::AudioProcessor proc;
     GestureLog log;
     proc.addListener(&log);
@@ -1331,7 +1310,6 @@ TEST_CASE("4m2: multi-strip commits + band GR readout", "[proc][4m2]") {
 // ---------------------------------------------------------------------------
 
 TEST_CASE("4m3: listen cycle writes only its band in tri-state order", "[proc][4m3]") {
-    juceInit();
     accent::AudioProcessor proc;
     for (float f : { 150.0f, 500.0f, 1500.0f })
         REQUIRE(accent::params::insertCrossoverNode(proc.apvts, f));
@@ -1371,7 +1349,6 @@ TEST_CASE("4m3: listen cycle writes only its band in tri-state order", "[proc][4
 }
 
 TEST_CASE("4n19: GR readout lane isolation, no cross-feed", "[proc][4n19]") {
-    juceInit();
     accent::AudioProcessor proc;
     // 4N21: the share path (bandGainDb source) runs in multiband mode —
     // one inserted node puts the case there. Zero-node (legacy) exact
@@ -1460,7 +1437,6 @@ TEST_CASE("4n19: GR readout lane isolation, no cross-feed", "[proc][4n19]") {
 }
 
 TEST_CASE("4n21: single-band numeric readout == multi-band", "[proc][4n21]") {
-    juceInit();
     accent::AudioProcessor proc;
     GestureLog gestures;
     proc.addListener(&gestures);
@@ -1542,7 +1518,6 @@ TEST_CASE("4n21: single-band numeric readout == multi-band", "[proc][4n21]") {
 }
 
 TEST_CASE("4n22: explicit sign + 100%-full-travel display", "[proc][4n22]") {
-    juceInit();
     accent::AudioProcessor proc;
     GestureLog gestures;
     proc.addListener(&gestures);
@@ -1653,7 +1628,6 @@ TEST_CASE("4n22: explicit sign + 100%-full-travel display", "[proc][4n22]") {
 }
 
 TEST_CASE("4n23: halo direction follows the lane's own sign", "[proc][4n23]") {
-    juceInit();
     accent::AudioProcessor proc;
     GestureLog gestures;
     proc.addListener(&gestures);
@@ -1747,7 +1721,6 @@ TEST_CASE("4n23: halo direction follows the lane's own sign", "[proc][4n23]") {
 }
 
 TEST_CASE("4m3: aggressive toggle flips only its band flag", "[proc][4m3]") {
-    juceInit();
     accent::AudioProcessor proc;
     accent::gui::BandArea area(proc.apvts, proc.shared);
     area.pollBandTopology();
@@ -1772,7 +1745,6 @@ TEST_CASE("4m3: host-driven solo+mute shows MUTE, next click lands OFF", "[proc]
     // Automation edge (documented): the cycle never produces both-ON, but
     // the generic UI can. Display mirrors DSP precedence (mute wins); the
     // next click clears both (lands OFF, never strands a flag).
-    juceInit();
     accent::AudioProcessor proc;
     accent::gui::BandStrip strip(proc.apvts, proc.shared, 2);
     using LS = accent::gui::ListenButton::State;
@@ -1818,7 +1790,6 @@ juce::String tip4n1(const char* asciiEscaped) {
 } // namespace
 
 TEST_CASE("4n1: no captions, state-aware hover tooltips, hit targets kept", "[proc][4n1]") {
-    juceInit();
     accent::AudioProcessor proc;
     accent::gui::BandStrip strip(proc.apvts, proc.shared, 1);
     strip.setSize(200, 94); // lay out headless (default strip height)
@@ -1884,7 +1855,6 @@ TEST_CASE("4n6: editor owns one tooltip presenter", "[proc][4n6]") {
     // The presenter is editor-global (one instance, editor lifetime) —
     // never per strip. It serves present strip icons and later controls
     // (Bypass) alike: any component exposing getTooltip() is queryable.
-    juceInit();
     accent::AudioProcessor proc;
     accent::gui::AccentEditor editor(proc, proc.apvts, proc.shared);
     auto* tip = editor.getTooltipWindow();
@@ -1897,7 +1867,6 @@ TEST_CASE("4n6: hover writes nothing, tooltips stay served", "[proc][4n6]") {
     // Synthetic hover (enter + move, no click) on both icons: params
     // byte-identical before/after, tooltips still exposed. Hover informs
     // only — only clicks (4m3) change state.
-    juceInit();
     accent::AudioProcessor proc;
     accent::gui::BandStrip strip(proc.apvts, proc.shared, 2);
     float atkBefore[6]{}, susBefore[6]{};
@@ -1993,7 +1962,6 @@ juce::Image renderListen4n8(juce::Button& b,
 } // namespace
 
 TEST_CASE("4n8: Normal and Solo share artwork, Mute adds strike", "[proc][4n8]") {
-    juceInit();
     accent::AudioProcessor proc;
     accent::gui::BandStrip strip(proc.apvts, proc.shared, 1);
     auto& btn = strip.listenButton();
@@ -2073,7 +2041,6 @@ Tight4n12 tightOf4n12(const juce::Image& img, int lo, int hi) {
 
 TEST_CASE("4n12: icon refinements — bypass topology, bolt 23px, speaker +1, padding",
           "[proc][4n12]") {
-    juceInit();
     accent::AudioProcessor proc;
     accent::gui::BandStrip strip(proc.apvts, proc.shared, 1);
     strip.setSize(200, 94); // live layout for the padding asserts
@@ -2196,7 +2163,6 @@ bool veilPainted4n13(const juce::Image& img, int x, int y) {
 } // namespace
 
 TEST_CASE("4n13: bypass veil regions, hit-through, topology updates", "[proc][4n13]") {
-    juceInit();
     accent::AudioProcessor proc;
     accent::gui::BypassVeil veil(proc.apvts);
     constexpr int W = 1000, H = 612; // production default editor size
@@ -2329,7 +2295,6 @@ void snapBands4n16(accent::AudioProcessor& proc, float* a, float* s) {
 } // namespace
 
 TEST_CASE("4n16: expanded body double-click resets, no crossover", "[proc][4n16]") {
-    juceInit();
     // ---- 1 band: attack up, sustain down, mixed, shrink-back, gaps.
     accent::AudioProcessor proc;
     GestureLog gestures;
@@ -2426,7 +2391,6 @@ TEST_CASE("4n16: expanded body double-click resets, no crossover", "[proc][4n16]
 }
 
 TEST_CASE("4n16: expanded reset on edge bands, bypassed, resized", "[proc][4n16]") {
-    juceInit();
     accent::AudioProcessor proc;
     GestureLog gestures;
     proc.addListener(&gestures);
@@ -2508,7 +2472,6 @@ TEST_CASE("4n16: expanded reset on edge bands, bypassed, resized", "[proc][4n16]
 // ---------------------------------------------------------------------------
 
 TEST_CASE("4n20: background drag starts on expanded lane body", "[proc][4n20]") {
-    juceInit();
     accent::AudioProcessor proc;
     GestureLog gestures;
     proc.addListener(&gestures);
@@ -2593,7 +2556,6 @@ TEST_CASE("4n20: background drag starts on expanded lane body", "[proc][4n20]") 
 }
 
 TEST_CASE("4n16: four bands (capped max), node deny preserved", "[proc][4n16]") {
-    juceInit();
     accent::AudioProcessor proc;
     GestureLog gestures;
     proc.addListener(&gestures);
@@ -2686,7 +2648,6 @@ void requireFullBand(accent::AudioProcessor& proc, int b,
 } // namespace
 
 TEST_CASE("4n9: bypass touches only its band Enabled, values stored", "[proc][4n9]") {
-    juceInit();
     accent::AudioProcessor proc;
     for (float f : { 150.0f, 500.0f, 1500.0f })
         REQUIRE(accent::params::insertCrossoverNode(proc.apvts, f));
@@ -2749,7 +2710,6 @@ TEST_CASE("4n9: bypass touches only its band Enabled, values stored", "[proc][4n
 TEST_CASE("4n9: knob commit re-enables a bypassed band (kept behaviour)", "[proc][4n9]") {
     // Pre-existing 4J interaction, preserved: dragging a knob writes
     // Enabled ON (processing resumes with the stored values underneath).
-    juceInit();
     accent::AudioProcessor proc;
     accent::gui::BandStrip strip(proc.apvts, proc.shared, 0);
     clickButton(strip.bypassButton());
@@ -2851,7 +2811,6 @@ TEST_CASE("4n9: bypass composes with solo/mute routing", "[proc][4n9]") {
     // band 0 from the sum (solo scoping vs mute weight 0), same ramp
     // trajectories from the 100 ms lead silence. All through production
     // icon buttons. Band 0 hot (+12) so any routing difference would show.
-    juceInit();
     for (double sr : { 44100.0, 48000.0, 96000.0 }) {
         const int nSil = (int)(sr * 0.1);
         const int n = nSil + (int)sr; // lead silence + 0.5 s 100 Hz + 0.5 s 5 kHz
@@ -2917,7 +2876,6 @@ TEST_CASE("4n9: bypass composes with solo/mute routing", "[proc][4n9]") {
 // ---------------------------------------------------------------------------
 
 TEST_CASE("4n2: outlines follow parts plus padding, never clip children", "[proc][4n2]") {
-    juceInit();
     accent::AudioProcessor proc;
     accent::gui::BandArea area(proc.apvts, proc.shared);
     area.pollBandTopology();
@@ -2965,7 +2923,6 @@ TEST_CASE("4n2: outlines follow parts plus padding, never clip children", "[proc
 // ---------------------------------------------------------------------------
 
 TEST_CASE("4n11: outlines track each lane independently", "[proc][4n11]") {
-    juceInit();
     accent::AudioProcessor proc;
     accent::gui::BandArea area(proc.apvts, proc.shared);
     area.pollBandTopology();
@@ -3057,7 +3014,6 @@ TEST_CASE("4n11: outlines track each lane independently", "[proc][4n11]") {
 // ---------------------------------------------------------------------------
 
 TEST_CASE("4n10: lanes render unclipped, expansion vertical-only", "[proc][4n10]") {
-    juceInit();
     accent::AudioProcessor proc;
     accent::gui::BandArea area(proc.apvts, proc.shared);
     area.pollBandTopology();
@@ -3103,7 +3059,6 @@ TEST_CASE("4n10: lanes render unclipped, expansion vertical-only", "[proc][4n10]
 // ---------------------------------------------------------------------------
 
 TEST_CASE("4n4: strip rebuild after insert writes nothing, no gestures", "[proc][4n4]") {
-    juceInit();
     accent::AudioProcessor proc;
     GestureLog log;
     proc.addListener(&log);
@@ -3168,7 +3123,6 @@ void setXoverHz4n3(accent::AudioProcessor& proc, int slot, float hz) {
 } // namespace
 
 TEST_CASE("4n3: cards sit on log-band centres, topologies 1..4", "[proc][4n3]") {
-    juceInit();
     constexpr int W = 1000, H = 612; // default editor size
     // 4N17: at most 3 nodes (4 bands) — 4+/5-node configs refused by policy.
     const std::vector<std::vector<float>> cfgs = {
@@ -3220,7 +3174,6 @@ TEST_CASE("4n3: cards sit on log-band centres, topologies 1..4", "[proc][4n3]") 
 
 TEST_CASE("4n3: no card overlap on standard spacings", "[proc][4n3]") {
     // 4N17: 4+/5-node configs refused by policy (1..4 bands only).
-    juceInit();
     constexpr int W = 1000, H = 612;
     const std::vector<std::vector<float>> cfgs = {
         {}, { 150.0f }, { 150.0f, 2500.0f }, { 150.0f, 600.0f, 2500.0f },
@@ -3243,7 +3196,6 @@ TEST_CASE("4n3: no card overlap on standard spacings", "[proc][4n3]") {
 TEST_CASE("4n3: node drag moves cards with no rebuild", "[proc][4n3]") {
     // Frequency move, same count: pollBandTopology relayouts in place —
     // centres track the new midpoints, strip count untouched.
-    juceInit();
     constexpr int W = 1000, H = 612;
     accent::AudioProcessor proc;
     REQUIRE(accent::params::insertCrossoverNode(proc.apvts, 150.0f));
@@ -3388,7 +3340,6 @@ void setXoverDirect4n17(accent::AudioProcessor& proc, int n, bool enabled, float
 } // namespace
 
 TEST_CASE("4n17: GUI add denied at full house, silent", "[proc][4n17]") {
-    juceInit();
     accent::AudioProcessor proc;
     GestureLog gestures;
     proc.addListener(&gestures);
@@ -3426,7 +3377,6 @@ TEST_CASE("4n17: GUI add denied at full house, silent", "[proc][4n17]") {
 }
 
 TEST_CASE("4n17: forced fourth node ignored by DSP, slots intact", "[proc][4n17]") {
-    juceInit();
     constexpr double sr = 48000.0;
     auto setup = [&](accent::AudioProcessor& proc, bool forceFourth) {
         REQUIRE(accent::params::insertCrossoverNode(proc.apvts, 150.0f));
@@ -3500,7 +3450,6 @@ TEST_CASE("4n17: forced fourth node ignored by DSP, slots intact", "[proc][4n17]
 }
 
 TEST_CASE("4n18: cards contained 1..4 bands, min width up", "[proc][4n18]") {
-    juceInit();
     // Four minimum footprints fit the minimum width (4x110 <= 800) —
     // measured here, not assumed; STOP condition otherwise.
     REQUIRE(4 * accent::dsp::kMinBandFootprintPx <= 800);
@@ -3525,7 +3474,6 @@ TEST_CASE("4n18: cards contained 1..4 bands, min width up", "[proc][4n18]") {
 }
 
 TEST_CASE("4n18: drag keeps footprints, resumes, no jitter/push", "[proc][4n18]") {
-    juceInit();
     accent::AudioProcessor proc;
     GestureLog gestures;
     proc.addListener(&gestures);
@@ -3582,7 +3530,6 @@ TEST_CASE("4n18: drag keeps footprints, resumes, no jitter/push", "[proc][4n18]"
 }
 
 TEST_CASE("4n18: insert feasible adds, narrow denies cleanly", "[proc][4n18]") {
-    juceInit();
     accent::AudioProcessor proc;
     GestureLog gestures;
     proc.addListener(&gestures);
@@ -3646,7 +3593,6 @@ TEST_CASE("4n18: insert feasible adds, narrow denies cleanly", "[proc][4n18]") {
 }
 
 TEST_CASE("4n18: resize keeps params, narrow recalls stay contained", "[proc][4n18]") {
-    juceInit();
     accent::AudioProcessor proc;
     REQUIRE(accent::params::insertCrossoverNode(proc.apvts, 150.0f));
     REQUIRE(accent::params::insertCrossoverNode(proc.apvts, 2500.0f));
@@ -3688,7 +3634,6 @@ TEST_CASE("4n18: resize keeps params, narrow recalls stay contained", "[proc][4n
 }
 
 TEST_CASE("4n17: state load clamps four nodes deterministically", "[proc][4n17]") {
-    juceInit();
     accent::AudioProcessor src;
     // Synthetic 4-node state via direct writes (the helper would refuse).
     setXoverDirect4n17(src, 0, true, 150.0f);
@@ -3720,7 +3665,6 @@ TEST_CASE("4n17: state load clamps four nodes deterministically", "[proc][4n17]"
 }
 
 TEST_CASE("4n20: dense layout isolation + double-click parity", "[proc][4n20]") {
-    juceInit();
     accent::AudioProcessor proc;
     GestureLog gestures;
     proc.addListener(&gestures);
@@ -3870,7 +3814,6 @@ void useNonDefaultState(accent::AudioProcessor& processor)
 
 TEST_CASE("Processor state restores non-default parameters", "[proc][state]")
 {
-    (void)juceInit();
     accent::AudioProcessor source;
     accent::AudioProcessor restored;
     useNonDefaultState(source);
@@ -3898,7 +3841,6 @@ TEST_CASE("Processor state restores non-default parameters", "[proc][state]")
 
 TEST_CASE("Rejected processor state preserves parameters, serialized state and audio history", "[proc][state]")
 {
-    (void)juceInit();
     accent::AudioProcessor actual;
     accent::AudioProcessor reference;
     useNonDefaultState(actual);
