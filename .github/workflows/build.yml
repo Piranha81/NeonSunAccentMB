@@ -74,6 +74,7 @@ jobs:
         run: |
           cmake -S . -B build/ci -G Ninja -DCMAKE_BUILD_TYPE=Release \
              '-DCMAKE_OSX_ARCHITECTURES=x86_64;arm64' -DCMAKE_OSX_DEPLOYMENT_TARGET=12.0 \
+             -DCMAKE_CXX_FLAGS=-gline-tables-only \
              -DFETCHCONTENT_BASE_DIR="$RUNNER_TEMP/neonsun-deps" -DNEONSUN_DEV_STANDALONE=OFF
 
       - name: Configure Linux x64
@@ -105,6 +106,17 @@ jobs:
           args=()
           if [ "$RUNNER_OS" = macOS ]; then args+=(--register-ci-au); fi
           python scripts/validate.py --build build/ci --logs build/ci/reports "${args[@]}"
+
+      - name: Capture macOS processor test crash backtrace
+        if: failure() && runner.os == 'macOS'
+        timeout-minutes: 5
+        run: |
+          report=build/ci/reports/CTest.txt
+          if [ -f "$report" ] && grep -Eiq 'accent_proc_tests.*(SegFault|SIGSEGV)' "$report"; then
+            lldb --batch -o 'settings set target.disable-aslr false' -o run \
+              -k 'thread backtrace all' -- build/ci/tests/accent_proc_tests \
+              > build/ci/reports/Accent-proc-lldb.txt 2>&1
+          fi
 
       - name: Set up Inno Setup 6.4.3
         if: runner.os == 'Windows'
