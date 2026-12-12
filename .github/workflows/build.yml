@@ -99,6 +99,8 @@ jobs:
           echo "CLAP_VALIDATOR_PATH=$(tail -n 1 build/ci/reports/clap-validator-provision.txt | tr -d '\r')" >> "$GITHUB_ENV"
 
       - name: Run CTest and validate release bundles
+        env:
+          ACCENT_GOLDEN_DUMP_DIR: ${{ github.workspace }}/build/ci/reports
         run: |
           args=()
           if [ "$RUNNER_OS" = macOS ]; then args+=(--register-ci-au); fi
@@ -140,6 +142,7 @@ jobs:
           name: diagnostics-${{ matrix.platform }}-${{ github.run_attempt }}
           path: |
             build/ci/reports/*.txt
+            build/ci/reports/*.f32
             build/ci/Testing/Temporary/LastTest.log
             build/ci/CMakeFiles/CMakeConfigureLog.yaml
           if-no-files-found: ignore

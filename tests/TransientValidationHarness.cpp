@@ -11,7 +11,10 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -2112,6 +2115,19 @@ TEST_CASE("4a variable LR4 crossover infrastructure", "[dsp][validation4a]") {
 
 namespace {
 
+void dumpGoldenSamples(const char* label, const std::vector<float>& samples)
+{
+    const char* directory = std::getenv("ACCENT_GOLDEN_DUMP_DIR");
+    if (directory == nullptr || *directory == '\0')
+        return;
+
+    const auto path = std::filesystem::path(directory) / (std::string(label) + ".f32");
+    std::ofstream stream(path, std::ios::binary);
+    stream.write(reinterpret_cast<const char*>(samples.data()),
+                 static_cast<std::streamsize>(samples.size() * sizeof(float)));
+    REQUIRE(stream.good());
+}
+
 // FNV-1a 64 over raw sample bytes (any op-order change avalanches).
 std::uint64_t fnv1a64(const std::vector<float>& v) {
     std::uint64_t h = 1469598103934665603ULL;
@@ -2692,6 +2708,10 @@ TEST_CASE("4c zero-node golden bit-identity", "[dsp][golden4c]") {
         c.bands[0].attackDb = gc.atk;
         c.bands[0].sustainDb = gc.sus;
         const ModeRun r = runMode(sig, sig, c, sr, gc.lookOn);
+        if (ci == 0) {
+            dumpGoldenSamples("4c-input", sig);
+            dumpGoldenSamples("4c-output", r.L);
+        }
         const std::uint64_t hL = fnv1a64(r.L);
         const std::uint64_t hR = fnv1a64(r.R);
         const auto st = analyze(r.L, sig);
@@ -3205,6 +3225,8 @@ TEST_CASE("4e hold, sustain-delay, relax (DSP only)", "[dsp][validation4e]") {
             std::printf("4e-reg kick2500-b0+12-ON | hL=%016llX hR=%016llX\n",
                         (unsigned long long)fnv1a64(r.L),
                         (unsigned long long)fnv1a64(r.R));
+            dumpGoldenSamples("4e-input", kick);
+            dumpGoldenSamples("4e-output", r.L);
             REQUIRE(fnv1a64(r.L) == kAnchor4e[0]);
             REQUIRE(fnv1a64(r.R) == kAnchor4e[0]);
         }
@@ -3597,6 +3619,11 @@ TEST_CASE("4m1 timing-mode bit-identities", "[dsp][4m1]") {
                     (double)rr.sr,
                     (unsigned long long)fnv1a64(rStd.L),
                     (unsigned long long)fnv1a64(rAgg.L));
+        if (rr.sr == 44100.0f) {
+            dumpGoldenSamples("4m1-input", kick);
+            dumpGoldenSamples("4m1-standard", rStd.L);
+            dumpGoldenSamples("4m1-aggressive", rAgg.L);
+        }
         REQUIRE(fnv1a64(rStd.L) == rr.relaxed); // OFF == pre-4M1 relax=ON
         REQUIRE(fnv1a64(rStd.R) == rr.relaxed);
         REQUIRE(fnv1a64(rAgg.L) == rr.punchy);  // ON == pre-4M1 default
