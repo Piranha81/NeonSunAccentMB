@@ -10,6 +10,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -118,6 +119,24 @@ jobs:
               > build/ci/reports/Accent-proc-lldb.txt 2>&1
           fi
 
+      - name: Replay DSP diagnostics with identical Windows input
+        if: failure() && runner.os != 'Windows'
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ -f build/ci/reports/4c-output.f32 ]; then
+            reference="$RUNNER_TEMP/accent-windows-reference"
+            gh run download 49008437001 --repo "$GITHUB_REPOSITORY" \
+              --name diagnostics-Windows-x64-1 --dir "$reference"
+            unset GH_TOKEN
+            mkdir -p build/ci/reports/replay
+            ACCENT_GOLDEN_INPUT_DIR="$reference/reports" \
+              ACCENT_GOLDEN_DUMP_DIR="$PWD/build/ci/reports/replay" \
+              build/ci/tests/accent_tests '[golden4c],[validation4e],[4m1]' \
+              > build/ci/reports/DSP-identical-input.txt 2>&1
+          fi
+
       - name: Set up Inno Setup 6.4.3
         if: runner.os == 'Windows'
         shell: pwsh
@@ -155,6 +174,7 @@ jobs:
           path: |
             build/ci/reports/*.txt
             build/ci/reports/*.f32
+            build/ci/reports/replay/*.f32
             build/ci/Testing/Temporary/LastTest.log
             build/ci/CMakeFiles/CMakeConfigureLog.yaml
           if-no-files-found: ignore

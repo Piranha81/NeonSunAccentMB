@@ -2128,6 +2128,22 @@ void dumpGoldenSamples(const char* label, const std::vector<float>& samples)
     REQUIRE(stream.good());
 }
 
+std::vector<float> goldenInput(const char* label, const std::vector<float>& generated)
+{
+    const char* directory = std::getenv("ACCENT_GOLDEN_INPUT_DIR");
+    if (directory == nullptr || *directory == '\0')
+        return generated;
+
+    const auto path = std::filesystem::path(directory) / (std::string(label) + ".f32");
+    std::ifstream stream(path, std::ios::binary);
+    auto samples = generated;
+    stream.read(reinterpret_cast<char*>(samples.data()),
+                static_cast<std::streamsize>(samples.size() * sizeof(float)));
+    REQUIRE(stream.good());
+    REQUIRE(stream.peek() == std::char_traits<char>::eof());
+    return samples;
+}
+
 // FNV-1a 64 over raw sample bytes (any op-order change avalanches).
 std::uint64_t fnv1a64(const std::vector<float>& v) {
     std::uint64_t h = 1469598103934665603ULL;
@@ -2703,7 +2719,7 @@ TEST_CASE("4c zero-node golden bit-identity", "[dsp][golden4c]") {
     const bool kCheck = true; // binding: post-change tree must match bit-exactly
     for (std::size_t ci = 0; ci < 4; ++ci) {
         const auto& gc = cases[ci];
-        const std::vector<float>& sig = (ci == 3) ? sine : kick;
+        const auto sig = ci == 0 ? goldenInput("4c-input", kick) : (ci == 3 ? sine : kick);
         dsp::Controls c;
         c.bands[0].attackDb = gc.atk;
         c.bands[0].sustainDb = gc.sus;
@@ -3220,12 +3236,13 @@ TEST_CASE("4e hold, sustain-delay, relax (DSP only)", "[dsp][validation4e]") {
             const float a[6] = { 12.0f, 0, 0, 0, 0, 0 }, s[6] = {};
             dsp::Controls c = mbControls(a, s);
             c.bands[0].aggressive = true;
-            const MbRun r = runMb(kick, kick, c, sr, true,
+            const auto input = goldenInput("4e-input", kick);
+            const MbRun r = runMb(input, input, c, sr, true,
                                   { 150.0f, 2500.0f }, 0.0f, 0.0f);
             std::printf("4e-reg kick2500-b0+12-ON | hL=%016llX hR=%016llX\n",
                         (unsigned long long)fnv1a64(r.L),
                         (unsigned long long)fnv1a64(r.R));
-            dumpGoldenSamples("4e-input", kick);
+            dumpGoldenSamples("4e-input", input);
             dumpGoldenSamples("4e-output", r.L);
             REQUIRE(fnv1a64(r.L) == kAnchor4e[0]);
             REQUIRE(fnv1a64(r.R) == kAnchor4e[0]);
@@ -3606,7 +3623,8 @@ TEST_CASE("4m1 timing-mode bit-identities", "[dsp][4m1]") {
         { 96000.0f, 0x68B9BD03EEB8E64AULL, 0xB3521FE848687B0DULL },
     };
     for (const auto& rr : refs) {
-        const auto kick = gKickSr(rr.sr);
+        const auto generated = gKickSr(rr.sr);
+        const auto kick = rr.sr == 44100.0f ? goldenInput("4m1-input", generated) : generated;
         const float a[6] = { 12.0f, 0, 0, 0, 0, 0 }, s[6] = {};
         dsp::Controls cStd = mbControls(a, s); // default OFF = standard
         dsp::Controls cAgg = mbControls(a, s);
