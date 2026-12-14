@@ -51,7 +51,8 @@ public:
         }
         w = (w + n) & mask_;
         writePos_.store(w, std::memory_order_relaxed);
-        fill_.store(fill + n, std::memory_order_release);
+        // The consumer may have drained samples since the availability check.
+        fill_.fetch_add(n, std::memory_order_release);
     }
 
     /// Consumer (message thread). Returns the number of floats actually read.
@@ -67,7 +68,7 @@ public:
         }
         r = (r + n) & mask_;
         readPos_.store(r, std::memory_order_relaxed);
-        fill_.store(fill - n, std::memory_order_release);
+        fill_.fetch_sub(n, std::memory_order_release);
         return n;
     }
 

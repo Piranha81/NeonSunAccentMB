@@ -4,9 +4,11 @@
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "SPSCRingBuffer.h"
@@ -149,6 +151,44 @@ TEST_CASE("ring buffer drops overflow and reports it", "[dsp][ring]") {
     rb.write(in.data(), 16); // only 8 fit
     REQUIRE(rb.available() == 8);
     REQUIRE(rb.dropped() == 8);
+}
+
+TEST_CASE("Concurrent ring transfers preserve sample order and occupancy", "[dsp][ring]") {
+    constexpr std::size_t sampleCount = 128 * 1024;
+    dsp::SPSCRingBuffer ring(1024);
+    std::jthread producer([&](std::stop_token stop) {
+        std::array<float, 37> block{};
+        for (std::size_t offset = 0; offset < sampleCount && !stop.stop_requested();) {
+            const auto count = std::min(block.size(), sampleCount - offset);
+            if (ring.available() > ring.capacity() - count) {
+                std::this_thread::yield();
+                continue;
+            }
+            for (std::size_t i = 0; i < count; ++i)
+                block[i] = static_cast<float>(offset + i);
+            ring.write(block.data(), count);
+            offset += count;
+        }
+    });
+
+    std::array<float, 43> block{};
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    std::size_t received = 0;
+    bool ordered = true;
+    while (received < sampleCount && ordered && std::chrono::steady_clock::now() < deadline) {
+        const auto count = ring.read(block.data(), block.size());
+        if (count == 0)
+            std::this_thread::yield();
+        for (std::size_t i = 0; i < count; ++i)
+            ordered &= block[i] == static_cast<float>(received + i);
+        received += count;
+    }
+    producer.request_stop();
+    producer.join();
+    REQUIRE(ordered);
+    REQUIRE(received == sampleCount);
+    REQUIRE(ring.available() == 0);
+    REQUIRE(ring.dropped() == 0);
 }
 
 // ---------------------------------------------------------------------------
