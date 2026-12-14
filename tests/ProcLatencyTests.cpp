@@ -14,6 +14,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <set>
 #include <thread>
@@ -21,6 +22,7 @@
 #include <vector>
 
 #include <juce_audio_processors/juce_audio_processors.h>
+#include <juce_dsp/juce_dsp.h>
 #include <juce_events/juce_events.h>
 #include <juce_gui_basics/juce_gui_basics.h>
 
@@ -695,6 +697,52 @@ double peakNearDb(const accent::gui::DisplayFrame& f, int lo, int hi) {
     return peak;
 }
 
+void reportBlackmanHarrisFft()
+{
+    constexpr int size = 1024;
+    constexpr double binHz = kAnSr / size;
+    constexpr double tau = 6.28318530717958647692;
+    std::vector<float> input(size), fftData(2 * size);
+    double windowSum = 0.0;
+    for (int i = 0; i < size; ++i) {
+        const auto window = accent::dsp::windowCoeff(accent::dsp::SpecWindow::BlackmanHarris, i, size);
+        input[i] = static_cast<float>(std::sin(tau * 10000.0 * i / kAnSr)) * static_cast<float>(window);
+        fftData[i] = input[i];
+        windowSum += window;
+    }
+    juce::dsp::FFT(10).performFrequencyOnlyForwardTransform(fftData.data(), true);
+    const double scale = 2.0 / windowSum;
+    double fftPeak = 0.0, dftPeak = 0.0;
+    int peakBin = 0;
+    for (int b = 450; b <= 470; ++b) {
+        const auto lo = static_cast<int>(std::ceil(20.0 * std::pow(1000.0, b / 512.0) / binHz));
+        const auto hi = static_cast<int>(std::floor((20.0 * std::pow(1000.0, (b + 1) / 512.0) - 1e-4) / binHz));
+        double dftPower = 0.0, fftPower = 0.0;
+        for (int k = lo; k <= hi; ++k) {
+            double real = 0.0, imag = 0.0;
+            for (int n = 0; n < size; ++n) {
+                const double angle = tau * k * n / size;
+                real += input[n] * std::cos(angle);
+                imag += input[n] * std::sin(angle);
+            }
+            dftPower += (real * real + imag * imag) * scale * scale;
+            const double mag = fftData[k] * scale;
+            fftPower += mag * mag;
+        }
+        if (hi < lo)
+            continue;
+        const double denominator = (hi - lo + 1) * binHz;
+        dftPeak = std::max(dftPeak, dftPower / denominator);
+        if (fftPower / denominator > fftPeak) {
+            fftPeak = fftPower / denominator;
+            peakBin = b;
+        }
+    }
+    std::printf("4h FFT diagnostic | coherent gain=%.9f, tone FFT position=%.6f, display bin=%d, JUCE=%.6f dB, DFT=%.6f dB\n",
+                windowSum / size, 10000.0 / binHz, peakBin,
+                10.0 * std::log10(fftPeak), 10.0 * std::log10(dftPeak));
+}
+
 } // namespace
 
 TEST_CASE("4h engine normalisation chain reads true density levels", "[analyzer][4h]") {
@@ -756,6 +804,9 @@ TEST_CASE("4h engine window/overlap switching smoke", "[analyzer][4h]") {
     REQUIRE(h.awaitSettled(f, 20000));
     const double expect10k = -10.0 * std::log10(48000.0 / 1024.0);
     const double peak10k = peakNearDb(f, 450, 470); // fc(460) ~= 10 kHz
+    CAPTURE(peak10k, expect10k, f.peakDb, f.hasSignal, h.ring.dropped(), h.ring.available());
+    if (std::fabs(peak10k - expect10k) > 2.5 || std::getenv("ACCENT_ANALYZER_DIAGNOSTICS") != nullptr)
+        reportBlackmanHarrisFft();
     REQUIRE(std::isfinite(f.peakDb));
     // Wide-window systematic: BH's broad mainlobe spreads tone energy over
     // the fixed narrow display bins, so the power-mean peak reads ~2 dB

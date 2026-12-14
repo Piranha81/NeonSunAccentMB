@@ -2144,6 +2144,18 @@ std::vector<float> goldenInput(const char* label, const std::vector<float>& gene
     return samples;
 }
 
+template<class Render>
+auto captureGoldenCase(const std::string& label, const std::vector<float>& generated,
+                       Render render)
+{
+    const auto input = goldenInput((label + "-input").c_str(), generated);
+    const auto output = render(input);
+    dumpGoldenSamples((label + "-input").c_str(), input);
+    dumpGoldenSamples((label + "-left").c_str(), output.L);
+    dumpGoldenSamples((label + "-right").c_str(), output.R);
+    return output;
+}
+
 // FNV-1a 64 over raw sample bytes (any op-order change avalanches).
 std::uint64_t fnv1a64(const std::vector<float>& v) {
     std::uint64_t h = 1469598103934665603ULL;
@@ -2718,25 +2730,24 @@ TEST_CASE("4c zero-node golden bit-identity", "[dsp][golden4c]") {
     };
     const bool kCheck = true; // binding: post-change tree must match bit-exactly
     for (std::size_t ci = 0; ci < 4; ++ci) {
-        const auto& gc = cases[ci];
-        const auto sig = ci == 0 ? goldenInput("4c-input", kick) : (ci == 3 ? sine : kick);
-        dsp::Controls c;
-        c.bands[0].attackDb = gc.atk;
-        c.bands[0].sustainDb = gc.sus;
-        const ModeRun r = runMode(sig, sig, c, sr, gc.lookOn);
-        if (ci == 0) {
-            dumpGoldenSamples("4c-input", sig);
-            dumpGoldenSamples("4c-output", r.L);
-        }
-        const std::uint64_t hL = fnv1a64(r.L);
-        const std::uint64_t hR = fnv1a64(r.R);
-        const auto st = analyze(r.L, sig);
-        std::printf("4c-golden %-14s | hL=%016llX hR=%016llX maxAbs=%.9f rms=%.9f\n",
-                    gc.tag, (unsigned long long)hL, (unsigned long long)hR,
-                    st.maxAbs, st.rms);
-        if (kCheck) {
-            REQUIRE(hL == kGolden[ci]);
-            REQUIRE(hR == kGolden[ci]); // dual-mono identical inputs
+        DYNAMIC_SECTION("4C fixture " << ci) {
+            const auto& gc = cases[ci];
+            const auto& sig = ci == 3 ? sine : kick;
+            dsp::Controls c;
+            c.bands[0].attackDb = gc.atk;
+            c.bands[0].sustainDb = gc.sus;
+            const auto r = captureGoldenCase("4c-" + std::to_string(ci), sig,
+                [&](const auto& input) { return runMode(input, input, c, sr, gc.lookOn); });
+            const std::uint64_t hL = fnv1a64(r.L);
+            const std::uint64_t hR = fnv1a64(r.R);
+            const auto st = analyze(r.L, sig);
+            std::printf("4c-golden %-14s | hL=%016llX hR=%016llX maxAbs=%.9f rms=%.9f\n",
+                        gc.tag, (unsigned long long)hL, (unsigned long long)hR,
+                        st.maxAbs, st.rms);
+            if (kCheck) {
+                REQUIRE(hL == kGolden[ci]);
+                REQUIRE(hR == kGolden[ci]); // dual-mono identical inputs
+            }
         }
     }
 }
@@ -3232,40 +3243,46 @@ TEST_CASE("4e hold, sustain-delay, relax (DSP only)", "[dsp][validation4e]") {
             0xCAAD27D71FD8C50CULL, 0x9DDE69F2E3888B93ULL,
             0x917838F747CD2866ULL,
         };
-        {
+        SECTION("4E kick golden fixture") {
             const float a[6] = { 12.0f, 0, 0, 0, 0, 0 }, s[6] = {};
             dsp::Controls c = mbControls(a, s);
             c.bands[0].aggressive = true;
-            const auto input = goldenInput("4e-input", kick);
-            const MbRun r = runMb(input, input, c, sr, true,
-                                  { 150.0f, 2500.0f }, 0.0f, 0.0f);
+            const auto r = captureGoldenCase("4e-0", kick,
+                [&](const auto& input) {
+                    return runMb(input, input, c, sr, true,
+                                 { 150.0f, 2500.0f }, 0.0f, 0.0f);
+                });
             std::printf("4e-reg kick2500-b0+12-ON | hL=%016llX hR=%016llX\n",
                         (unsigned long long)fnv1a64(r.L),
                         (unsigned long long)fnv1a64(r.R));
-            dumpGoldenSamples("4e-input", input);
-            dumpGoldenSamples("4e-output", r.L);
             REQUIRE(fnv1a64(r.L) == kAnchor4e[0]);
             REQUIRE(fnv1a64(r.R) == kAnchor4e[0]);
         }
-        {
+        SECTION("4E snare golden fixture") {
             const float a[6] = { 12, 12, 12, 12, 0, 0 }, s[6] = { 12, 0, -12, 6, 0, 0 };
             dsp::Controls c = mbControls(a, s);
             for (int b = 0; b < 4; ++b)
                 c.bands[b].aggressive = true;
-            const MbRun r = runMb(snare, snare, c, sr, false,
-                                  { 150.0f, 1000.0f, 5000.0f }, 0.0f, 0.0f);
+            const auto r = captureGoldenCase("4e-1", snare,
+                [&](const auto& input) {
+                    return runMb(input, input, c, sr, false,
+                                 { 150.0f, 1000.0f, 5000.0f }, 0.0f, 0.0f);
+                });
             std::printf("4e-reg snare4b-allhot-OFF | hL=%016llX hR=%016llX\n",
                         (unsigned long long)fnv1a64(r.L),
                         (unsigned long long)fnv1a64(r.R));
             REQUIRE(fnv1a64(r.L) == kAnchor4e[1]);
             REQUIRE(fnv1a64(r.R) == kAnchor4e[1]);
         }
-        {
+        SECTION("4E hat golden fixture") {
             const float a[6] = { 0, 12.0f, 0, 0, 0, 0 }, s[6] = {};
             dsp::Controls c = mbControls(a, s);
             c.bands[1].aggressive = true;
-            const MbRun r = runMb(hat, hat, c, sr, true,
-                                  { 150.0f }, 0.0f, 0.0f);
+            const auto r = captureGoldenCase("4e-2", hat,
+                [&](const auto& input) {
+                    return runMb(input, input, c, sr, true,
+                                 { 150.0f }, 0.0f, 0.0f);
+                });
             std::printf("4e-reg hat1x-b1+12-ON | hL=%016llX hR=%016llX\n",
                         (unsigned long long)fnv1a64(r.L),
                         (unsigned long long)fnv1a64(r.R));
@@ -3623,29 +3640,30 @@ TEST_CASE("4m1 timing-mode bit-identities", "[dsp][4m1]") {
         { 96000.0f, 0x68B9BD03EEB8E64AULL, 0xB3521FE848687B0DULL },
     };
     for (const auto& rr : refs) {
-        const auto generated = gKickSr(rr.sr);
-        const auto kick = rr.sr == 44100.0f ? goldenInput("4m1-input", generated) : generated;
-        const float a[6] = { 12.0f, 0, 0, 0, 0, 0 }, s[6] = {};
-        dsp::Controls cStd = mbControls(a, s); // default OFF = standard
-        dsp::Controls cAgg = mbControls(a, s);
-        cAgg.bands[0].aggressive = true;       // ON = punchy opt-in
-        const MbRun rStd = runMb(kick, kick, cStd, rr.sr, true,
-                                 { 150.0f, 2500.0f }, 0.0f, 0.0f);
-        const MbRun rAgg = runMb(kick, kick, cAgg, rr.sr, true,
-                                 { 150.0f, 2500.0f }, 0.0f, 0.0f);
-        std::printf("4m1-identity sr=%05.0f | std %016llX (want relaxed), aggr %016llX (want punchy)\n",
-                    (double)rr.sr,
-                    (unsigned long long)fnv1a64(rStd.L),
-                    (unsigned long long)fnv1a64(rAgg.L));
-        if (rr.sr == 44100.0f) {
-            dumpGoldenSamples("4m1-input", kick);
-            dumpGoldenSamples("4m1-standard", rStd.L);
-            dumpGoldenSamples("4m1-aggressive", rAgg.L);
+        DYNAMIC_SECTION("4M1 rate " << rr.sr) {
+            const auto kick = gKickSr(rr.sr);
+            const auto prefix = "4m1-" + std::to_string(static_cast<int>(rr.sr));
+            const float a[6] = { 12.0f, 0, 0, 0, 0, 0 }, s[6] = {};
+            dsp::Controls cStd = mbControls(a, s); // default OFF = standard
+            dsp::Controls cAgg = mbControls(a, s);
+            cAgg.bands[0].aggressive = true;       // ON = punchy opt-in
+            const auto render = [&](const auto& input, const auto& controls) {
+                return runMb(input, input, controls, rr.sr, true,
+                             { 150.0f, 2500.0f }, 0.0f, 0.0f);
+            };
+            const auto rStd = captureGoldenCase(prefix + "-standard", kick,
+                [&](const auto& input) { return render(input, cStd); });
+            const auto rAgg = captureGoldenCase(prefix + "-aggressive", kick,
+                [&](const auto& input) { return render(input, cAgg); });
+            std::printf("4m1-identity sr=%05.0f | std %016llX (want relaxed), aggr %016llX (want punchy)\n",
+                        (double)rr.sr,
+                        (unsigned long long)fnv1a64(rStd.L),
+                        (unsigned long long)fnv1a64(rAgg.L));
+            REQUIRE(fnv1a64(rStd.L) == rr.relaxed); // OFF == pre-4M1 relax=ON
+            REQUIRE(fnv1a64(rStd.R) == rr.relaxed);
+            REQUIRE(fnv1a64(rAgg.L) == rr.punchy);  // ON == pre-4M1 default
+            REQUIRE(fnv1a64(rAgg.R) == rr.punchy);
         }
-        REQUIRE(fnv1a64(rStd.L) == rr.relaxed); // OFF == pre-4M1 relax=ON
-        REQUIRE(fnv1a64(rStd.R) == rr.relaxed);
-        REQUIRE(fnv1a64(rAgg.L) == rr.punchy);  // ON == pre-4M1 default
-        REQUIRE(fnv1a64(rAgg.R) == rr.punchy);
     }
 }
 

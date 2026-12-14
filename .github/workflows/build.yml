@@ -90,6 +90,21 @@ jobs:
       - name: Compile
         run: cmake --build build/ci --config Release
 
+      - name: Capture the strict Windows golden corpus
+        if: runner.os == 'Windows'
+        run: |
+          mkdir -p build/ci/golden-reference
+          ACCENT_GOLDEN_DUMP_DIR="$PWD/build/ci/golden-reference" \
+            build/ci/tests/Release/accent_tests.exe '[golden4c],[validation4e],[4m1]'
+
+      - name: Collect the verified Windows golden corpus
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: golden-reference-${{ github.run_attempt }}
+          path: build/ci/golden-reference/*.f32
+          if-no-files-found: error
+
       - name: Set up pinned validators
         run: |
           mkdir -p build/ci/reports
@@ -103,6 +118,7 @@ jobs:
       - name: Run CTest and validate release bundles
         env:
           ACCENT_GOLDEN_DUMP_DIR: ${{ github.workspace }}/build/ci/reports
+          ACCENT_ANALYZER_DIAGNOSTICS: "1"
         run: |
           args=()
           if [ "$RUNNER_OS" = macOS ]; then args+=(--register-ci-au); fi
@@ -120,18 +136,24 @@ jobs:
           fi
 
       - name: Replay DSP diagnostics with identical Windows input
-        if: failure() && runner.os != 'Windows'
-        timeout-minutes: 5
+        if: always() && !cancelled() && runner.os != 'Windows'
+        timeout-minutes: 12
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if [ -f build/ci/reports/4c-output.f32 ]; then
+          if [ -f build/ci/reports/4c-0-left.f32 ]; then
             reference="$RUNNER_TEMP/accent-windows-reference"
-            gh run download 49008437001 --repo "$GITHUB_REPOSITORY" \
-              --name diagnostics-Windows-x64-1 --dir "$reference"
+            for attempt in $(seq 1 36); do
+              if gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" \
+                --name golden-reference-1 --dir "$reference"; then
+                break
+              fi
+              if [ "$attempt" -eq 36 ]; then exit 1; fi
+              sleep 15
+            done
             unset GH_TOKEN
             mkdir -p build/ci/reports/replay
-            ACCENT_GOLDEN_INPUT_DIR="$reference/reports" \
+            ACCENT_GOLDEN_INPUT_DIR="$reference" \
               ACCENT_GOLDEN_DUMP_DIR="$PWD/build/ci/reports/replay" \
               build/ci/tests/accent_tests '[golden4c],[validation4e],[4m1]' \
               > build/ci/reports/DSP-identical-input.txt 2>&1
@@ -141,10 +163,10 @@ jobs:
         if: failure() && runner.os == 'Linux'
         timeout-minutes: 3
         run: |
-          if [ -f build/ci/reports/replay/4c-output.f32 ]; then
+          if [ -f build/ci/reports/replay/4c-0-left.f32 ]; then
             mkdir -p build/ci/reports/replay-portable-libm
             GLIBC_TUNABLES=glibc.cpu.hwcaps=-AVX,-AVX2,-FMA \
-              ACCENT_GOLDEN_INPUT_DIR="$RUNNER_TEMP/accent-windows-reference/reports" \
+              ACCENT_GOLDEN_INPUT_DIR="$RUNNER_TEMP/accent-windows-reference" \
               ACCENT_GOLDEN_DUMP_DIR="$PWD/build/ci/reports/replay-portable-libm" \
               build/ci/tests/accent_tests '[golden4c],[validation4e],[4m1]' \
               > build/ci/reports/DSP-portable-libm.txt 2>&1
