@@ -19,12 +19,13 @@ juce::NormalisableRange<float> bandGainRange(float start, float end)
 #if defined(__APPLE__) && defined(__clang__)
     // Keep the existing step and separate float rounding used by the x64
     // builds. Fusing this snap operation can move the neutral point off zero.
-    juce::NormalisableRange<float> range(start, end, {}, {},
-        [](float low, float high, float value) {
+    using Range = juce::NormalisableRange<float>;
+    Range range(start, end, Range::ValueRemapFunction{}, Range::ValueRemapFunction{},
+        Range::ValueRemapFunction{[](float low, float high, float value) {
             #pragma clang fp contract(off)
             const auto steps = std::floor((value - low) / step + 0.5f);
             return juce::jlimit(low, high, low + step * steps);
-        });
+        }});
     range.interval = step;
     return range;
 #else

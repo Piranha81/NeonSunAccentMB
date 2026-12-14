@@ -137,6 +137,19 @@ jobs:
               > build/ci/reports/DSP-identical-input.txt 2>&1
           fi
 
+      - name: Compare Linux runtime math dispatch with identical input
+        if: failure() && runner.os == 'Linux'
+        timeout-minutes: 3
+        run: |
+          if [ -f build/ci/reports/replay/4c-output.f32 ]; then
+            mkdir -p build/ci/reports/replay-portable-libm
+            GLIBC_TUNABLES=glibc.cpu.hwcaps=-AVX,-AVX2,-FMA \
+              ACCENT_GOLDEN_INPUT_DIR="$RUNNER_TEMP/accent-windows-reference/reports" \
+              ACCENT_GOLDEN_DUMP_DIR="$PWD/build/ci/reports/replay-portable-libm" \
+              build/ci/tests/accent_tests '[golden4c],[validation4e],[4m1]' \
+              > build/ci/reports/DSP-portable-libm.txt 2>&1
+          fi
+
       - name: Set up Inno Setup 6.4.3
         if: runner.os == 'Windows'
         shell: pwsh
@@ -175,6 +188,7 @@ jobs:
             build/ci/reports/*.txt
             build/ci/reports/*.f32
             build/ci/reports/replay/*.f32
+            build/ci/reports/replay-portable-libm/*.f32
             build/ci/Testing/Temporary/LastTest.log
             build/ci/CMakeFiles/CMakeConfigureLog.yaml
           if-no-files-found: ignore
