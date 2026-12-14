@@ -203,6 +203,24 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
+      - name: Compare the offline crossover with separate rounding
+        if: always() && !cancelled() && runner.os == 'macOS'
+        continue-on-error: true
+        timeout-minutes: 5
+        run: |
+          if [ -f build/ci/reports/replay/96k-aggressive.csv ]; then
+            mkdir -p build/ci/reports/df2t-split
+            {
+              cmake -S . -B build/ci -DACCENT_DF2T_PROBE=ON
+              cmake --build build/ci --target accent_tests
+              status=0
+              ACCENT_GOLDEN_INPUT_DIR="$RUNNER_TEMP/accent-windows-reference" \
+                ACCENT_GOLDEN_DUMP_DIR="$PWD/build/ci/reports/df2t-split" \
+                build/ci/tests/accent_tests '[4m1]' || status=$?
+              echo "Diagnostic Catch2 exit status: $status"
+            } > build/ci/reports/DSP-DF2T-split.txt 2>&1
+          fi
+
       - name: Collect validation and build logs
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
@@ -210,9 +228,12 @@ jobs:
           name: diagnostics-${{ matrix.platform }}-${{ github.run_attempt }}
           path: |
             build/ci/reports/*.txt
+            build/ci/reports/validated.json
             build/ci/reports/*.f32
             build/ci/reports/replay/*.f32
             build/ci/reports/replay/*.csv
+            build/ci/reports/df2t-split/*.f32
+            build/ci/reports/df2t-split/*.csv
             build/ci/reports/replay-portable-libm/*.f32
             build/ci/Testing/Temporary/LastTest.log
             build/ci/CMakeFiles/CMakeConfigureLog.yaml
@@ -224,7 +245,7 @@ jobs:
     if: always()
     runs-on: ubuntu-22.04
     steps:
-      - name: Require all native checks and packages
+      - name: Require stable and experimental native packages and all applicable checks
         env:
           NATIVE_RESULT: ${{ needs.native.result }}
         run: test "$NATIVE_RESULT" = success

@@ -4,7 +4,7 @@ Accent is a transient shaper by **NeonSun** with single-band processing and up t
 
 ## Build and distribution
 
-The distribution matrix covers Windows x64, macOS Universal and Linux x64.
+Windows x64 and Linux x64 are stable distribution targets. All macOS Universal formats are experimental.
 See [build and validation](docs/BUILD.md) and [packaging and distribution](docs/PACKAGING.md).
 Configure from a supported native compiler shell. Build outputs are kept under the build directory.
 

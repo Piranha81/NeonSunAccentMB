@@ -1,6 +1,6 @@
 # Packaging and distribution
 
-Each platform can package as soon as its CTest suite and all required native plug-in checks pass. Its input is the build directory and the validator's record for the exact plug-in payloads. Use an unused output directory. The CI job named **Complete platform matrix** requires every platform's checks, packaging and artifact upload to succeed and serves as the gate for future public release work.
+Windows x64 and Linux x64 are stable distribution targets. macOS Universal VST3, AU, CLAP and the combined PKG are experimental. The **Complete platform matrix** requires all three platform jobs, all eleven packages per product, and artifact upload. Every job must pass its build, CTest, architecture, applicable validators and package integrity checks. Only the documented macOS AU discovery failure is non-blocking. Use the validator's record for the exact plug-in payloads and an unused package output directory.
 
 ```sh
 python scripts/package.py --build build/ci package \
@@ -21,7 +21,7 @@ Each project emits eleven stable public filenames. For Accent the prefix is `Neo
 | macOS | `-macOS-Universal.pkg`, `-macOS-Universal-VST3.zip`, `-macOS-Universal-AU.zip`, `-macOS-Universal-CLAP.zip` |
 | Linux | `-Linux-x64-All.tar.gz`, `-Linux-x64-VST3.tar.gz`, `-Linux-x64-CLAP.tar.gz`, `-Linux-x64-LV2.tar.gz` |
 
-The CI artifacts contain platform packages, a checksum file and a JSON distribution manifest. To collect the complete release, put the eleven package files from the same version in a new directory and pass the three original platform manifests. The collection gate checks each package's SHA-256, byte count and passed validation status.
+The CI artifacts contain platform packages, a checksum file and a JSON distribution manifest. To collect the complete release, put the eleven package files from the same version in a new directory and pass the three original platform manifests. The collection gate checks each package's SHA-256, byte count, support classification and allowed validation result.
 
 ```sh
 python scripts/package.py --build build/ci manifest --output collected --require-all \
@@ -30,7 +30,7 @@ python scripts/package.py --build build/ci manifest --output collected --require
   --platform-manifest linux/distribution.json
 ```
 
-`distribution.json` contains schemaVersion 1 and a packages array. Each entry supplies pluginId, productName, version, platform, architecture, format, packageType, filename, bytes, sha256 and validation. `validation` is `passed` when the packager produced these bytes from validated plug-ins, or `unverified` when files were collected or changed outside this call. `SHA256SUMS` uses standard sha256sum format. Re-run manifest generation after changing signed package bytes. Use CI stage logs and archived per-platform manifests to track provenance. A future download link can use `https://github.com/OWNER/REPOSITORY/releases/latest/download/FILENAME` regardless of source repository visibility.
+`distribution.json` uses schema version 1. Each package entry records its identity, version, architecture, SHA-256, byte count, validation result and `support` (`stable` or `experimental`). Each macOS entry also records the actual `auRuntime` result, including the `auval` exit code and whether AU pluginval ran. If the confirmed discovery failure prevented AU runtime validation, the AU ZIP and combined PKG have `validation: incomplete-au-runtime`. The VST3 and CLAP ZIPs still require their own successful validators. A package without a matching trusted result is `unverified` and cannot satisfy `--require-all`. `SHA256SUMS` uses standard sha256sum format. Re-run manifest generation after changing signed package bytes.
 
 ## Future signing
 

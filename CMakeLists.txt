@@ -25,6 +25,14 @@ include(JUCE)
 # ===========================================================================
 add_library(accent_dsp STATIC dsp/TransientShaper.cpp dsp/Crossover.cpp)
 
+option(ACCENT_DF2T_PROBE "Use separate rounding for the offline crossover experiment" OFF)
+if(ACCENT_DF2T_PROBE)
+    if(NOT APPLE OR NOT CMAKE_CXX_COMPILER_ID STREQUAL "AppleClang")
+        message(FATAL_ERROR "The controlled DF2T probe requires Apple Clang")
+    endif()
+    set_property(SOURCE dsp/Crossover.cpp APPEND PROPERTY COMPILE_DEFINITIONS ACCENT_DF2T_PROBE)
+endif()
+
 target_include_directories(accent_dsp PUBLIC ${CMAKE_SOURCE_DIR}/dsp)
 target_compile_features(accent_dsp PUBLIC cxx_std_20)
 set_target_properties(accent_dsp PROPERTIES POSITION_INDEPENDENT_CODE ON)

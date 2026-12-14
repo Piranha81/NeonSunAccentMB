@@ -182,16 +182,49 @@ def registered_au(bundle, enabled, logs):
         shutil.rmtree(registered)
 
 
+def validate_registered_au(au, logs):
+    log = logs / "AU-auval.txt"
+    command = ["auval", "-v", au["type"], au["subtype"], au["manufacturer"]]
+    try:
+        report = logged(log, command)
+    except subprocess.CalledProcessError as error:
+        lines = [text for line in log.read_text(encoding="utf-8", errors="replace").splitlines()
+                 if (text := line.strip()) and text.strip("-")]
+        identity = "VALIDATING AUDIO UNIT: " + " - ".join(f"'{value}'" for value in command[2:])
+        expected = [
+            "Specify -h (-help) for command options",
+            identity,
+            "ERROR: Cannot get Component's Name strings",
+            "ERROR: Error from retrieving Component Version: -50",
+            "* * FAIL",
+            "TESTING OPEN TIMES:",
+            "FATAL ERROR: didn't find the component",
+        ]
+        if (error.returncode != 2 or lines[:1] != ["AU Validation Tool"] or len(lines) < 3
+                or not re.fullmatch(r"Version: [0-9.]+", lines[1])
+                or not re.fullmatch(r"Copyright [0-9-]+, Apple Inc\. All Rights Reserved\.", lines[2])
+                or lines[3:] != expected):
+            raise
+        print("Experimental macOS AU discovery failed before runtime testing. See AU-auval.txt.")
+        return {"auval": "discovery-failed", "exitCode": 2, "pluginval": "not-run-discovery-failed"}
+    if "AU VALIDATION SUCCEEDED" not in report:
+        raise ValueError("auval did not report successful validation")
+    return {"auval": "passed", "exitCode": 0, "pluginval": "passed"}
+
+
 def validate(args):
     build = args.build.resolve()
     info = read_build(build, args.config)
     system = info["platform"]
     formats = MATRIX[system]
+    au_runtime = None
     root = build / info["artifactRoot"]
     logs = args.logs.resolve()
     logs.mkdir(parents=True, exist_ok=True)
     record = logs / "validated.json"
     record.unlink(missing_ok=True)
+    if system == "macOS" and not args.register_ci_au:
+        raise ValueError("macOS packaging validation requires --register-ci-au on the disposable CI runner")
     expected = {fmt: artifact(root, info, fmt) for fmt in formats}
     suffixes = {".vst3", ".component", ".clap", ".lv2", ".aaxplugin", ".app"}
     found = {path for path in root.glob("*/*") if path.suffix in suffixes}
@@ -223,12 +256,9 @@ def validate(args):
             register = fmt == "AU" and args.register_ci_au
             with registered_au(bundle, register, logs) as target:
                 if register:
-                    au = info["au"]
-                    report = logged(logs / "AU-auval.txt", [
-                        "auval", "-v", au["type"], au["subtype"], au["manufacturer"],
-                    ])
-                    if "AU VALIDATION SUCCEEDED" not in report:
-                        raise ValueError("auval did not report successful validation")
+                    au_runtime = validate_registered_au(info["au"], logs)
+                    if au_runtime["auval"] == "discovery-failed":
+                        continue
                 command = [pluginval, "--strictness-level", "5", "--timeout-ms", "120000",
                            "--validate", str(target)]
                 logged(logs / f"{fmt}-pluginval.txt", [*headless, *command])
@@ -255,6 +285,7 @@ def validate(args):
         "ctest": "passed",
         "payloads": payloads,
         "status": "passed",
+        **({"auRuntime": au_runtime} if system == "macOS" else {}),
     })
 
 

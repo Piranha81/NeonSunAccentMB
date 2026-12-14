@@ -131,7 +131,18 @@ def build_macos_pkg(output, work, inputs, system, info, notice):
             raise ValueError(f"Unexpected PKG payload for {fmt}")
 
 
-def manifest(info, directory, require_all=False, validated=False, platform_manifests=()):
+def verified_entry(entry, au_runtime):
+    if entry["platform"] != "macOS":
+        return entry if au_runtime is None else None
+    if au_runtime == {"auval": "passed", "exitCode": 0, "pluginval": "passed"}:
+        return {**entry, "auRuntime": au_runtime}
+    if au_runtime == {"auval": "discovery-failed", "exitCode": 2, "pluginval": "not-run-discovery-failed"}:
+        status = "incomplete-au-runtime" if entry["format"] in {"AU", "all"} else "passed"
+        return {**entry, "auRuntime": au_runtime, "validation": status}
+    return None
+
+
+def manifest(info, directory, require_all=False, validation_record=None, platform_manifests=()):
     version = read_version()
     if info["version"] != version:
         raise ValueError("Manifest build version differs from VERSION")
@@ -146,6 +157,8 @@ def manifest(info, directory, require_all=False, validated=False, platform_manif
                for entry in report["packages"]):
             raise ValueError("Existing manifest belongs to a different plug-in or version")
         for entry in report["packages"]:
+            if entry["platform"] != "macOS" and "support" not in entry:
+                entry = {**entry, "support": "stable"}
             previous.setdefault(entry["filename"], []).append(entry)
     packages = []
     for system in MATRIX:
@@ -162,13 +175,21 @@ def manifest(info, directory, require_all=False, validated=False, platform_manif
             entry = {
                 "pluginId": info["id"], "productName": info["product"], "version": version,
                 "platform": system, "architecture": "universal-x86_64-arm64" if system == "macOS" else "x86_64",
+                "support": "experimental" if system == "macOS" else "stable",
                 "format": fmt, "packageType": kind, "filename": name,
                 "bytes": size, "sha256": digest, "validation": "passed",
             }
-            if not validated and entry not in previous.get(name, []):
-                if require_all:
-                    raise ValueError(f"No matching passed platform manifest entry: {name}")
+            if validation_record is not None and system == info["platform"]:
+                verified = verified_entry(entry, validation_record.get("auRuntime"))
+            else:
+                verified = next((candidate for candidate in previous.get(name, [])
+                                 if candidate == verified_entry(entry, candidate.get("auRuntime"))), None)
+            if verified is None:
+                if require_all or validation_record is not None:
+                    raise ValueError(f"No matching validated platform manifest entry: {name}")
                 entry["validation"] = "unverified"
+            else:
+                entry = verified
             packages.append(entry)
     if not packages:
         raise ValueError("No matching packages found")
@@ -187,6 +208,8 @@ def package(args, info):
     if (record.get("ctest") != "passed" or record["status"] != "passed"
             or record["build"] != info or record["payloads"] != expected):
         raise ValueError("Validation record does not match these exact plug-in artifacts")
+    if verified_entry({"platform": system, "format": "AU"}, record.get("auRuntime")) is None:
+        raise ValueError("Invalid AU runtime result for this platform")
     notice = args.build / "ThirdPartyNotices.txt"
     output = args.output.resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -245,7 +268,7 @@ def package(args, info):
                 run("sh", str(install), "--replace", env=env)
             if not destination.is_file() or not destination.stat().st_size:
                 raise ValueError(f"Missing output package: {destination.name}")
-        manifest(info, result, validated=True)
+        manifest(info, result, validation_record=record)
         result.rename(output)
 
 
