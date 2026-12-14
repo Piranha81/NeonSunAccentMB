@@ -102,7 +102,9 @@ jobs:
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: golden-reference-${{ github.run_attempt }}
-          path: build/ci/golden-reference/*.f32
+          path: |
+            build/ci/golden-reference/*.f32
+            build/ci/golden-reference/*.csv
           if-no-files-found: error
 
       - name: Set up pinned validators
@@ -210,6 +212,7 @@ jobs:
             build/ci/reports/*.txt
             build/ci/reports/*.f32
             build/ci/reports/replay/*.f32
+            build/ci/reports/replay/*.csv
             build/ci/reports/replay-portable-libm/*.f32
             build/ci/Testing/Temporary/LastTest.log
             build/ci/CMakeFiles/CMakeConfigureLog.yaml

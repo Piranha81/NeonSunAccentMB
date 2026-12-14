@@ -290,6 +290,7 @@ public:
     void setHoldDelayMs(float holdMs, float susDelayMs) noexcept;
 
 private:
+    friend struct AccentTrace;
     struct Channel {
         Smoother attackGain;    // retained: prepared/reset (legacy param path)
         Smoother sustainGain;   // retained: prepared/reset (legacy param path)

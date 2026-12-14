@@ -15,6 +15,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <string>
 #include <utility>
 #include <vector>
@@ -22,6 +23,56 @@
 #include "TransientShaper.h"
 
 namespace dsp = neon::accent::dsp;
+
+namespace neon::accent::dsp {
+
+// Reads snapshots in the offline test harness. The real-time renderer
+// neither calls the trace code nor changes its processing cadence.
+struct AccentTrace {
+    static void block(std::ostream& out, int sample, const TransientShaper& sh)
+    {
+        const auto& side = sh.scXover_;
+        const auto& audio = sh.xover_;
+        const auto& band = sh.bandDet_[0];
+        out << "block," << sample << ',' << side.slewHz_[0] << ',' << side.slewHz_[1];
+        for (int node = 0; node < 2; ++node) {
+            const auto& lp = side.sBank_.lp[node];
+            const auto& hp = side.sBank_.hp[node];
+            out << ',' << lp.b0 << ',' << lp.b1 << ',' << lp.b2 << ','
+                << lp.a1 << ',' << lp.a2 << ',' << hp.b0 << ',' << hp.b1 << ',' << hp.b2;
+        }
+        out << ',' << sh.fastAttC_ << ',' << sh.fastRelC_ << ',' << sh.gainAttC_
+            << ',' << audio.channels_[0].blend.current() << ',' << sh.stdAmt_[0].current()
+            << ',' << sh.mbSide_[0] << ',' << band.fastPower << ',' << band.refPower
+            << ',' << band.slowPower << ',' << band.holdDb << ',' << band.dynGainDb
+            << ',' << band.gainLin;
+        for (float state : side.channels_[0].st[1][0])
+            out << ',' << state;
+        for (float state : audio.channels_[0].st[1][0])
+            out << ',' << state;
+        out << '\n';
+    }
+
+    static void crossover(std::ostream& out, const std::vector<float>& input,
+                          const DetectorConfig& config)
+    {
+        Crossover crossover;
+        crossover.prepare(96000.0f, 1, config.xoverFadeMs, config.xoverSlewOctPerSec);
+        const float nodes[]{150.0f, 2500.0f};
+        for (int i = 0; i < 9600; ++i) {
+            if (i % 512 == 0)
+                crossover.setTarget(2, nodes, 512);
+            float bands[kMaxXovers + 1]{};
+            crossover.splitSounding(0, input[i], bands);
+            out << "side," << i << ',' << bands[0] << ',' << bands[1] << ',' << bands[2];
+            for (float state : crossover.channels_[0].st[1][0])
+                out << ',' << state;
+            out << '\n';
+        }
+    }
+};
+
+} // namespace neon::accent::dsp
 
 namespace {
 
@@ -2782,7 +2833,8 @@ struct MbRun {
 MbRun runMb(const std::vector<float>& L, const std::vector<float>& R,
             dsp::Controls c, float sr, bool lookOn,
             const std::vector<float>& fxs,
-            float hookHoldMs = -1.0f, float hookSusMs = -1.0f) {
+            float hookHoldMs = -1.0f, float hookSusMs = -1.0f,
+            const char* traceLabel = nullptr) {
     c.lookaheadEnabled = lookOn;
     c.numXovers = (int)fxs.size();
     for (std::size_t i = 0; i < fxs.size(); ++i)
@@ -2792,6 +2844,20 @@ MbRun runMb(const std::vector<float>& L, const std::vector<float>& R,
     sh.setLookaheadEnabled(lookOn);
     if (hookHoldMs >= 0.0f || hookSusMs >= 0.0f)
         sh.setHoldDelayMs(hookHoldMs, hookSusMs);
+    std::ofstream trace;
+    if (const char* directory = std::getenv("ACCENT_GOLDEN_DUMP_DIR");
+        traceLabel != nullptr && directory != nullptr && *directory != '\0') {
+        trace.open(std::filesystem::path(directory) / (std::string(traceLabel) + ".csv"));
+        REQUIRE(trace.good());
+        trace << std::setprecision(9);
+        trace << "# block,sample,hz0,hz1,lp0_b0,lp0_b1,lp0_b2,lp0_a1,lp0_a2,hp0_b0,hp0_b1,hp0_b2,"
+                 "lp1_b0,lp1_b1,lp1_b2,lp1_a1,lp1_a2,hp1_b0,hp1_b1,hp1_b2,"
+                 "fastAttC,fastRelC,gainAttC,blend,stdRamp,side0,fast,ref,slow,hold,dyn,gain,"
+                 "side_filter_state_0_to_7,audio_filter_state_0_to_7\n";
+        trace << "# side,sample,band0,band1,band2,filter_state_0_to_7\n";
+        dsp::AccentTrace::block(trace, -1, sh);
+        dsp::AccentTrace::crossover(trace, L, sh.detectorConfig());
+    }
     MbRun run;
     run.L.assign(L.size(), 0.0f);
     run.R.assign(R.size(), 0.0f);
@@ -2803,6 +2869,8 @@ MbRun runMb(const std::vector<float>& L, const std::vector<float>& R,
         float* bi[2] = { inArr[0] + pos, inArr[1] + pos };
         float* bo[2] = { outArr[0] + pos, outArr[1] + pos };
         sh.process(bi, bo, b, 2, c);
+        if (trace.is_open() && pos < 9600)
+            dsp::AccentTrace::block(trace, pos + b - 1, sh);
         const auto& me = sh.meters();
         for (int k = 0; k < 6; ++k) {
             run.peakDb[k] = std::max(run.peakDb[k], me.bandGainDb[k]);
@@ -3647,14 +3715,15 @@ TEST_CASE("4m1 timing-mode bit-identities", "[dsp][4m1]") {
             dsp::Controls cStd = mbControls(a, s); // default OFF = standard
             dsp::Controls cAgg = mbControls(a, s);
             cAgg.bands[0].aggressive = true;       // ON = punchy opt-in
-            const auto render = [&](const auto& input, const auto& controls) {
+            const auto render = [&](const auto& input, const auto& controls, const char* label) {
                 return runMb(input, input, controls, rr.sr, true,
-                             { 150.0f, 2500.0f }, 0.0f, 0.0f);
+                             { 150.0f, 2500.0f }, 0.0f, 0.0f,
+                             rr.sr == 96000.0f ? label : nullptr);
             };
             const auto rStd = captureGoldenCase(prefix + "-standard", kick,
-                [&](const auto& input) { return render(input, cStd); });
+                [&](const auto& input) { return render(input, cStd, "96k-standard"); });
             const auto rAgg = captureGoldenCase(prefix + "-aggressive", kick,
-                [&](const auto& input) { return render(input, cAgg); });
+                [&](const auto& input) { return render(input, cAgg, "96k-aggressive"); });
             std::printf("4m1-identity sr=%05.0f | std %016llX (want relaxed), aggr %016llX (want punchy)\n",
                         (double)rr.sr,
                         (unsigned long long)fnv1a64(rStd.L),
