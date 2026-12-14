@@ -3,7 +3,9 @@
 #include <catch2/catch_approx.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 
+#include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -156,9 +158,10 @@ TEST_CASE("ring buffer drops overflow and reports it", "[dsp][ring]") {
 TEST_CASE("Concurrent ring transfers preserve sample order and occupancy", "[dsp][ring]") {
     constexpr std::size_t sampleCount = 128 * 1024;
     dsp::SPSCRingBuffer ring(1024);
-    std::jthread producer([&](std::stop_token stop) {
+    std::atomic<bool> stop{false};
+    std::thread producer([&] {
         std::array<float, 37> block{};
-        for (std::size_t offset = 0; offset < sampleCount && !stop.stop_requested();) {
+        for (std::size_t offset = 0; offset < sampleCount && !stop.load(std::memory_order_relaxed);) {
             const auto count = std::min(block.size(), sampleCount - offset);
             if (ring.available() > ring.capacity() - count) {
                 std::this_thread::yield();
@@ -183,7 +186,7 @@ TEST_CASE("Concurrent ring transfers preserve sample order and occupancy", "[dsp
             ordered &= block[i] == static_cast<float>(received + i);
         received += count;
     }
-    producer.request_stop();
+    stop.store(true, std::memory_order_relaxed);
     producer.join();
     REQUIRE(ordered);
     REQUIRE(received == sampleCount);
