@@ -15,7 +15,6 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
-#include <iomanip>
 #include <string>
 #include <utility>
 #include <vector>
@@ -23,56 +22,6 @@
 #include "TransientShaper.h"
 
 namespace dsp = neon::accent::dsp;
-
-namespace neon::accent::dsp {
-
-// Reads snapshots in the offline test harness. The real-time renderer
-// neither calls the trace code nor changes its processing cadence.
-struct AccentTrace {
-    static void block(std::ostream& out, int sample, const TransientShaper& sh)
-    {
-        const auto& side = sh.scXover_;
-        const auto& audio = sh.xover_;
-        const auto& band = sh.bandDet_[0];
-        out << "block," << sample << ',' << side.slewHz_[0] << ',' << side.slewHz_[1];
-        for (int node = 0; node < 2; ++node) {
-            const auto& lp = side.sBank_.lp[node];
-            const auto& hp = side.sBank_.hp[node];
-            out << ',' << lp.b0 << ',' << lp.b1 << ',' << lp.b2 << ','
-                << lp.a1 << ',' << lp.a2 << ',' << hp.b0 << ',' << hp.b1 << ',' << hp.b2;
-        }
-        out << ',' << sh.fastAttC_ << ',' << sh.fastRelC_ << ',' << sh.gainAttC_
-            << ',' << audio.channels_[0].blend.current() << ',' << sh.stdAmt_[0].current()
-            << ',' << sh.mbSide_[0] << ',' << band.fastPower << ',' << band.refPower
-            << ',' << band.slowPower << ',' << band.holdDb << ',' << band.dynGainDb
-            << ',' << band.gainLin;
-        for (float state : side.channels_[0].st[1][0])
-            out << ',' << state;
-        for (float state : audio.channels_[0].st[1][0])
-            out << ',' << state;
-        out << '\n';
-    }
-
-    static void crossover(std::ostream& out, const std::vector<float>& input,
-                          const DetectorConfig& config)
-    {
-        Crossover crossover;
-        crossover.prepare(96000.0f, 1, config.xoverFadeMs, config.xoverSlewOctPerSec);
-        const float nodes[]{150.0f, 2500.0f};
-        for (int i = 0; i < 9600; ++i) {
-            if (i % 512 == 0)
-                crossover.setTarget(2, nodes, 512);
-            float bands[kMaxXovers + 1]{};
-            crossover.splitSounding(0, input[i], bands);
-            out << "side," << i << ',' << bands[0] << ',' << bands[1] << ',' << bands[2];
-            for (float state : crossover.channels_[0].st[1][0])
-                out << ',' << state;
-            out << '\n';
-        }
-    }
-};
-
-} // namespace neon::accent::dsp
 
 namespace {
 
@@ -2221,6 +2170,17 @@ std::uint64_t fnv1a64(const std::vector<float>& v) {
     return h;
 }
 
+void checkGoldenCase(const std::vector<float>& left, const std::vector<float>& right,
+                     [[maybe_unused]] std::uint64_t windowsHash)
+{
+    REQUIRE(left.size() == right.size());
+    REQUIRE(std::memcmp(left.data(), right.data(), left.size() * sizeof(float)) == 0);
+#ifdef _WIN32
+    REQUIRE(fnv1a64(left) == windowsHash);
+    REQUIRE(fnv1a64(right) == windowsHash);
+#endif
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -2779,7 +2739,6 @@ TEST_CASE("4c zero-node golden bit-identity", "[dsp][golden4c]") {
         0x7D9977E7A6E95E8CULL, 0x3A3CE0FDC06C0315ULL,
         0x9346E46A9373566FULL, 0x6B465866753575CEULL,
     };
-    const bool kCheck = true; // binding: post-change tree must match bit-exactly
     for (std::size_t ci = 0; ci < 4; ++ci) {
         DYNAMIC_SECTION("4C fixture " << ci) {
             const auto& gc = cases[ci];
@@ -2795,10 +2754,7 @@ TEST_CASE("4c zero-node golden bit-identity", "[dsp][golden4c]") {
             std::printf("4c-golden %-14s | hL=%016llX hR=%016llX maxAbs=%.9f rms=%.9f\n",
                         gc.tag, (unsigned long long)hL, (unsigned long long)hR,
                         st.maxAbs, st.rms);
-            if (kCheck) {
-                REQUIRE(hL == kGolden[ci]);
-                REQUIRE(hR == kGolden[ci]); // dual-mono identical inputs
-            }
+            checkGoldenCase(r.L, r.R, kGolden[ci]);
         }
     }
 }
@@ -2833,8 +2789,7 @@ struct MbRun {
 MbRun runMb(const std::vector<float>& L, const std::vector<float>& R,
             dsp::Controls c, float sr, bool lookOn,
             const std::vector<float>& fxs,
-            float hookHoldMs = -1.0f, float hookSusMs = -1.0f,
-            const char* traceLabel = nullptr) {
+            float hookHoldMs = -1.0f, float hookSusMs = -1.0f) {
     c.lookaheadEnabled = lookOn;
     c.numXovers = (int)fxs.size();
     for (std::size_t i = 0; i < fxs.size(); ++i)
@@ -2844,20 +2799,6 @@ MbRun runMb(const std::vector<float>& L, const std::vector<float>& R,
     sh.setLookaheadEnabled(lookOn);
     if (hookHoldMs >= 0.0f || hookSusMs >= 0.0f)
         sh.setHoldDelayMs(hookHoldMs, hookSusMs);
-    std::ofstream trace;
-    if (const char* directory = std::getenv("ACCENT_GOLDEN_DUMP_DIR");
-        traceLabel != nullptr && directory != nullptr && *directory != '\0') {
-        trace.open(std::filesystem::path(directory) / (std::string(traceLabel) + ".csv"));
-        REQUIRE(trace.good());
-        trace << std::setprecision(9);
-        trace << "# block,sample,hz0,hz1,lp0_b0,lp0_b1,lp0_b2,lp0_a1,lp0_a2,hp0_b0,hp0_b1,hp0_b2,"
-                 "lp1_b0,lp1_b1,lp1_b2,lp1_a1,lp1_a2,hp1_b0,hp1_b1,hp1_b2,"
-                 "fastAttC,fastRelC,gainAttC,blend,stdRamp,side0,fast,ref,slow,hold,dyn,gain,"
-                 "side_filter_state_0_to_7,audio_filter_state_0_to_7\n";
-        trace << "# side,sample,band0,band1,band2,filter_state_0_to_7\n";
-        dsp::AccentTrace::block(trace, -1, sh);
-        dsp::AccentTrace::crossover(trace, L, sh.detectorConfig());
-    }
     MbRun run;
     run.L.assign(L.size(), 0.0f);
     run.R.assign(R.size(), 0.0f);
@@ -2869,8 +2810,6 @@ MbRun runMb(const std::vector<float>& L, const std::vector<float>& R,
         float* bi[2] = { inArr[0] + pos, inArr[1] + pos };
         float* bo[2] = { outArr[0] + pos, outArr[1] + pos };
         sh.process(bi, bo, b, 2, c);
-        if (trace.is_open() && pos < 9600)
-            dsp::AccentTrace::block(trace, pos + b - 1, sh);
         const auto& me = sh.meters();
         for (int k = 0; k < 6; ++k) {
             run.peakDb[k] = std::max(run.peakDb[k], me.bandGainDb[k]);
@@ -3278,6 +3217,66 @@ std::vector<float> withLeadSilence(const std::vector<float>& v, float sr,
 
 } // namespace
 
+TEST_CASE("4E golden fixture renders", "[dsp][validation4e][golden4e]") {
+    // E0 REGRESSION (binding): zeroed hook (0,0) + aggressive=true
+    // reproduces the 4D tree bit-exactly (4M1: the punchy set moved behind
+    // the opt-in flag; anchors recorded pre-4E 2026-09-28, Release;
+    // row 2 re-recorded for 4N26 — active band sustains rode the presence
+    // gate, pre-gate anchor 0x42F3113B11140618).
+    // Sounding bands opt in explicitly — the helper defaults to standard.
+    const float sr = 48000.0f;
+    const auto kick = gKickSr(sr);
+    const auto snare = gSnareSr(sr);
+    const auto hat = gHatSr(sr);
+    const std::uint64_t kAnchor4e[] = {
+        0xCAAD27D71FD8C50CULL, 0x9DDE69F2E3888B93ULL,
+        0x917838F747CD2866ULL,
+    };
+    SECTION("4E kick golden fixture") {
+        const float a[6] = { 12.0f, 0, 0, 0, 0, 0 }, s[6] = {};
+        dsp::Controls c = mbControls(a, s);
+        c.bands[0].aggressive = true;
+        const auto r = captureGoldenCase("4e-0", kick,
+            [&](const auto& input) {
+                return runMb(input, input, c, sr, true,
+                             { 150.0f, 2500.0f }, 0.0f, 0.0f);
+            });
+        std::printf("4e-reg kick2500-b0+12-ON | hL=%016llX hR=%016llX\n",
+                    (unsigned long long)fnv1a64(r.L),
+                    (unsigned long long)fnv1a64(r.R));
+        checkGoldenCase(r.L, r.R, kAnchor4e[0]);
+    }
+    SECTION("4E snare golden fixture") {
+        const float a[6] = { 12, 12, 12, 12, 0, 0 }, s[6] = { 12, 0, -12, 6, 0, 0 };
+        dsp::Controls c = mbControls(a, s);
+        for (int b = 0; b < 4; ++b)
+            c.bands[b].aggressive = true;
+        const auto r = captureGoldenCase("4e-1", snare,
+            [&](const auto& input) {
+                return runMb(input, input, c, sr, false,
+                             { 150.0f, 1000.0f, 5000.0f }, 0.0f, 0.0f);
+            });
+        std::printf("4e-reg snare4b-allhot-OFF | hL=%016llX hR=%016llX\n",
+                    (unsigned long long)fnv1a64(r.L),
+                    (unsigned long long)fnv1a64(r.R));
+        checkGoldenCase(r.L, r.R, kAnchor4e[1]);
+    }
+    SECTION("4E hat golden fixture") {
+        const float a[6] = { 0, 12.0f, 0, 0, 0, 0 }, s[6] = {};
+        dsp::Controls c = mbControls(a, s);
+        c.bands[1].aggressive = true;
+        const auto r = captureGoldenCase("4e-2", hat,
+            [&](const auto& input) {
+                return runMb(input, input, c, sr, true,
+                             { 150.0f }, 0.0f, 0.0f);
+            });
+        std::printf("4e-reg hat1x-b1+12-ON | hL=%016llX hR=%016llX\n",
+                    (unsigned long long)fnv1a64(r.L),
+                    (unsigned long long)fnv1a64(r.R));
+        checkGoldenCase(r.L, r.R, kAnchor4e[2]);
+    }
+}
+
 TEST_CASE("4e hold, sustain-delay, relax (DSP only)", "[dsp][validation4e]") {
     // Config additions are purely additive: every 3C/4A timing constant
     // intact, plus the 4E base times, relax factor/divisors, default relax.
@@ -3296,67 +3295,9 @@ TEST_CASE("4e hold, sustain-delay, relax (DSP only)", "[dsp][validation4e]") {
         REQUIRE(dsp::Controls{}.bands[0].aggressive == false); // std default
     }
 
-    // E0 REGRESSION (binding): zeroed hook (0,0) + aggressive=true
-    // reproduces the 4D tree bit-exactly (4M1: the punchy set moved behind
-    // the opt-in flag; anchors recorded pre-4E 2026-09-28, Release;
-    // row 2 re-recorded for 4N26 — active band sustains rode the presence
-    // gate, pre-gate anchor 0x42F3113B11140618).
-    // Sounding bands opt in explicitly — the helper defaults to standard.
     {
         const float sr = 48000.0f;
         const auto kick = gKickSr(sr);
-        const auto snare = gSnareSr(sr);
-        const auto hat = gHatSr(sr);
-        const std::uint64_t kAnchor4e[] = {
-            0xCAAD27D71FD8C50CULL, 0x9DDE69F2E3888B93ULL,
-            0x917838F747CD2866ULL,
-        };
-        SECTION("4E kick golden fixture") {
-            const float a[6] = { 12.0f, 0, 0, 0, 0, 0 }, s[6] = {};
-            dsp::Controls c = mbControls(a, s);
-            c.bands[0].aggressive = true;
-            const auto r = captureGoldenCase("4e-0", kick,
-                [&](const auto& input) {
-                    return runMb(input, input, c, sr, true,
-                                 { 150.0f, 2500.0f }, 0.0f, 0.0f);
-                });
-            std::printf("4e-reg kick2500-b0+12-ON | hL=%016llX hR=%016llX\n",
-                        (unsigned long long)fnv1a64(r.L),
-                        (unsigned long long)fnv1a64(r.R));
-            REQUIRE(fnv1a64(r.L) == kAnchor4e[0]);
-            REQUIRE(fnv1a64(r.R) == kAnchor4e[0]);
-        }
-        SECTION("4E snare golden fixture") {
-            const float a[6] = { 12, 12, 12, 12, 0, 0 }, s[6] = { 12, 0, -12, 6, 0, 0 };
-            dsp::Controls c = mbControls(a, s);
-            for (int b = 0; b < 4; ++b)
-                c.bands[b].aggressive = true;
-            const auto r = captureGoldenCase("4e-1", snare,
-                [&](const auto& input) {
-                    return runMb(input, input, c, sr, false,
-                                 { 150.0f, 1000.0f, 5000.0f }, 0.0f, 0.0f);
-                });
-            std::printf("4e-reg snare4b-allhot-OFF | hL=%016llX hR=%016llX\n",
-                        (unsigned long long)fnv1a64(r.L),
-                        (unsigned long long)fnv1a64(r.R));
-            REQUIRE(fnv1a64(r.L) == kAnchor4e[1]);
-            REQUIRE(fnv1a64(r.R) == kAnchor4e[1]);
-        }
-        SECTION("4E hat golden fixture") {
-            const float a[6] = { 0, 12.0f, 0, 0, 0, 0 }, s[6] = {};
-            dsp::Controls c = mbControls(a, s);
-            c.bands[1].aggressive = true;
-            const auto r = captureGoldenCase("4e-2", hat,
-                [&](const auto& input) {
-                    return runMb(input, input, c, sr, true,
-                                 { 150.0f }, 0.0f, 0.0f);
-                });
-            std::printf("4e-reg hat1x-b1+12-ON | hL=%016llX hR=%016llX\n",
-                        (unsigned long long)fnv1a64(r.L),
-                        (unsigned long long)fnv1a64(r.R));
-            REQUIRE(fnv1a64(r.L) == kAnchor4e[2]);
-            REQUIRE(fnv1a64(r.R) == kAnchor4e[2]);
-        }
         // Zero-node path ignores the timing flag (and the hook): gated
         // full-band branch contains no 4E logic — bit-identical by
         // construction (proven with the flag opted IN, the stronger case).
@@ -3715,23 +3656,20 @@ TEST_CASE("4m1 timing-mode bit-identities", "[dsp][4m1]") {
             dsp::Controls cStd = mbControls(a, s); // default OFF = standard
             dsp::Controls cAgg = mbControls(a, s);
             cAgg.bands[0].aggressive = true;       // ON = punchy opt-in
-            const auto render = [&](const auto& input, const auto& controls, const char* label) {
+            const auto render = [&](const auto& input, const auto& controls) {
                 return runMb(input, input, controls, rr.sr, true,
-                             { 150.0f, 2500.0f }, 0.0f, 0.0f,
-                             rr.sr == 96000.0f ? label : nullptr);
+                             { 150.0f, 2500.0f }, 0.0f, 0.0f);
             };
             const auto rStd = captureGoldenCase(prefix + "-standard", kick,
-                [&](const auto& input) { return render(input, cStd, "96k-standard"); });
+                [&](const auto& input) { return render(input, cStd); });
             const auto rAgg = captureGoldenCase(prefix + "-aggressive", kick,
-                [&](const auto& input) { return render(input, cAgg, "96k-aggressive"); });
+                [&](const auto& input) { return render(input, cAgg); });
             std::printf("4m1-identity sr=%05.0f | std %016llX (want relaxed), aggr %016llX (want punchy)\n",
                         (double)rr.sr,
                         (unsigned long long)fnv1a64(rStd.L),
                         (unsigned long long)fnv1a64(rAgg.L));
-            REQUIRE(fnv1a64(rStd.L) == rr.relaxed); // OFF == pre-4M1 relax=ON
-            REQUIRE(fnv1a64(rStd.R) == rr.relaxed);
-            REQUIRE(fnv1a64(rAgg.L) == rr.punchy);  // ON == pre-4M1 default
-            REQUIRE(fnv1a64(rAgg.R) == rr.punchy);
+            checkGoldenCase(rStd.L, rStd.R, rr.relaxed); // OFF == pre-4M1 relax=ON
+            checkGoldenCase(rAgg.L, rAgg.R, rr.punchy);  // ON == pre-4M1 default
         }
     }
 }

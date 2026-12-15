@@ -26,6 +26,14 @@ The VST3 SDK bundled in JUCE 8.0.13 is Steinberg SDK 3.8.0 (MIT). JUCE is licens
 
 ## Configure, build and test
 
+Install the pinned test dependency into the Python interpreter CMake uses before running CTest.
+
+```sh
+python -m pip install --only-binary=:all: -r tests/requirements-dsp.txt
+```
+
+See [DSP regression criteria](DSP_REGRESSION.md) for the frozen reference and mandatory equivalence checks.
+
 Windows with Visual Studio Build Tools and a Windows SDK:
 
 ```powershell

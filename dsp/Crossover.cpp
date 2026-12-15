@@ -191,9 +191,6 @@ bool Crossover::setTarget(int count, const float* hz, int blockSize) noexcept {
 }
 
 float Crossover::runPair(const Bank::Coeffs& k, float* st, float x) noexcept {
-#ifdef ACCENT_DF2T_PROBE
-#pragma clang fp contract(off)
-#endif
     // One LR4 pair: two identical cascaded DF2T sections, states st[0..3].
     float t = k.b0 * x + st[0];
     st[0] = k.b1 * x - k.a1 * t + st[1];

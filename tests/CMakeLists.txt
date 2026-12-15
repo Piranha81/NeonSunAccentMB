@@ -49,3 +49,17 @@ endforeach()
 if(NOT WIN32)
     target_compile_definitions(accent_proc_tests PRIVATE JUCE_MODAL_LOOPS_PERMITTED=1)
 endif()
+
+# This regression uses frozen little-endian fixture data and NumPy FFTs.
+find_package(Python3 3.11 REQUIRED COMPONENTS Interpreter)
+set(accent_dsp_checker "${CMAKE_CURRENT_SOURCE_DIR}/dsp_equivalence.py")
+set(accent_dsp_reference "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/dsp-windows-reference.zip")
+add_test(NAME accent_dsp_equivalence
+    COMMAND "${Python3_EXECUTABLE}" "${accent_dsp_checker}"
+        --reference "${accent_dsp_reference}" --executable "$<TARGET_FILE:accent_tests>")
+add_test(NAME accent_dsp_negative_controls
+    COMMAND "${Python3_EXECUTABLE}" "${accent_dsp_checker}"
+        --reference "${accent_dsp_reference}" --negative-controls)
+set_tests_properties(accent_dsp_equivalence accent_dsp_negative_controls PROPERTIES
+    TIMEOUT 120
+    ENVIRONMENT "OPENBLAS_NUM_THREADS=1")

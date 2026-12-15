@@ -14,7 +14,6 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <set>
 #include <thread>
@@ -805,7 +804,7 @@ TEST_CASE("4h engine window/overlap switching smoke", "[analyzer][4h]") {
     const double expect10k = -10.0 * std::log10(48000.0 / 1024.0);
     const double peak10k = peakNearDb(f, 450, 470); // fc(460) ~= 10 kHz
     CAPTURE(peak10k, expect10k, f.peakDb, f.hasSignal, h.ring.dropped(), h.ring.available());
-    if (std::fabs(peak10k - expect10k) > 2.5 || std::getenv("ACCENT_ANALYZER_DIAGNOSTICS") != nullptr)
+    if (std::fabs(peak10k - expect10k) > 2.5)
         reportBlackmanHarrisFft();
     REQUIRE(std::isfinite(f.peakDb));
     // Wide-window systematic: BH's broad mainlobe spreads tone energy over

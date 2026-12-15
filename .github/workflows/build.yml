@@ -10,7 +10,6 @@ on:
 
 permissions:
   contents: read
-  actions: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -46,6 +45,9 @@ jobs:
         with:
           python-version: '3.12'
 
+      - name: Install the pinned DSP regression dependency
+        run: python -m pip install --only-binary=:all: -r tests/requirements-dsp.txt
+
       - name: Record version and tools
         id: version
         run: |
@@ -53,6 +55,7 @@ jobs:
           printf "version=%s\n" "$version" >> "$GITHUB_OUTPUT"
           cmake --version
           python --version
+          python -c 'import pathlib,sys; print("DSP_TEST_PYTHON=" + pathlib.Path(sys.executable).as_posix())' >> "$GITHUB_ENV"
 
       - name: Set up Linux development and validation dependencies
         if: runner.os == 'Linux'
@@ -68,6 +71,7 @@ jobs:
         if: runner.os == 'Windows'
         run: |
           cmake -S . -B build/ci -G 'Visual Studio 17 2022' -A x64 \
+             -DPython3_EXECUTABLE="$DSP_TEST_PYTHON" \
              -DFETCHCONTENT_BASE_DIR="$RUNNER_TEMP/neonsun-deps" -DNEONSUN_DEV_STANDALONE=OFF
 
       - name: Configure macOS Universal
@@ -75,7 +79,7 @@ jobs:
         run: |
           cmake -S . -B build/ci -G Ninja -DCMAKE_BUILD_TYPE=Release \
              '-DCMAKE_OSX_ARCHITECTURES=x86_64;arm64' -DCMAKE_OSX_DEPLOYMENT_TARGET=12.0 \
-             -DCMAKE_CXX_FLAGS=-gline-tables-only \
+             -DPython3_EXECUTABLE="$DSP_TEST_PYTHON" \
              -DFETCHCONTENT_BASE_DIR="$RUNNER_TEMP/neonsun-deps" -DNEONSUN_DEV_STANDALONE=OFF
 
       - name: Configure Linux x64
@@ -85,27 +89,11 @@ jobs:
           CXX: g++-11
         run: |
           cmake -S . -B build/ci -G Ninja -DCMAKE_BUILD_TYPE=Release \
+             -DPython3_EXECUTABLE="$DSP_TEST_PYTHON" \
              -DFETCHCONTENT_BASE_DIR="$RUNNER_TEMP/neonsun-deps" -DNEONSUN_DEV_STANDALONE=OFF
 
       - name: Compile
         run: cmake --build build/ci --config Release
-
-      - name: Capture the strict Windows golden corpus
-        if: runner.os == 'Windows'
-        run: |
-          mkdir -p build/ci/golden-reference
-          ACCENT_GOLDEN_DUMP_DIR="$PWD/build/ci/golden-reference" \
-            build/ci/tests/Release/accent_tests.exe '[golden4c],[validation4e],[4m1]'
-
-      - name: Collect the verified Windows golden corpus
-        if: runner.os == 'Windows'
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
-        with:
-          name: golden-reference-${{ github.run_attempt }}
-          path: |
-            build/ci/golden-reference/*.f32
-            build/ci/golden-reference/*.csv
-          if-no-files-found: error
 
       - name: Set up pinned validators
         run: |
@@ -118,61 +106,10 @@ jobs:
           echo "CLAP_VALIDATOR_PATH=$(tail -n 1 build/ci/reports/clap-validator-provision.txt | tr -d '\r')" >> "$GITHUB_ENV"
 
       - name: Run CTest and validate release bundles
-        env:
-          ACCENT_GOLDEN_DUMP_DIR: ${{ github.workspace }}/build/ci/reports
-          ACCENT_ANALYZER_DIAGNOSTICS: "1"
         run: |
           args=()
           if [ "$RUNNER_OS" = macOS ]; then args+=(--register-ci-au); fi
           python scripts/validate.py --build build/ci --logs build/ci/reports "${args[@]}"
-
-      - name: Capture macOS processor test crash backtrace
-        if: failure() && runner.os == 'macOS'
-        timeout-minutes: 5
-        run: |
-          report=build/ci/reports/CTest.txt
-          if [ -f "$report" ] && grep -Eiq 'accent_proc_tests.*(SegFault|SIGSEGV)' "$report"; then
-            lldb --batch -o 'settings set target.disable-aslr false' -o run \
-              -k 'thread backtrace all' -- build/ci/tests/accent_proc_tests \
-              > build/ci/reports/Accent-proc-lldb.txt 2>&1
-          fi
-
-      - name: Replay DSP diagnostics with identical Windows input
-        if: always() && !cancelled() && runner.os != 'Windows'
-        timeout-minutes: 12
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          if [ -f build/ci/reports/4c-0-left.f32 ]; then
-            reference="$RUNNER_TEMP/accent-windows-reference"
-            for attempt in $(seq 1 36); do
-              if gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" \
-                --name golden-reference-1 --dir "$reference"; then
-                break
-              fi
-              if [ "$attempt" -eq 36 ]; then exit 1; fi
-              sleep 15
-            done
-            unset GH_TOKEN
-            mkdir -p build/ci/reports/replay
-            ACCENT_GOLDEN_INPUT_DIR="$reference" \
-              ACCENT_GOLDEN_DUMP_DIR="$PWD/build/ci/reports/replay" \
-              build/ci/tests/accent_tests '[golden4c],[validation4e],[4m1]' \
-              > build/ci/reports/DSP-identical-input.txt 2>&1
-          fi
-
-      - name: Compare Linux runtime math dispatch with identical input
-        if: failure() && runner.os == 'Linux'
-        timeout-minutes: 3
-        run: |
-          if [ -f build/ci/reports/replay/4c-0-left.f32 ]; then
-            mkdir -p build/ci/reports/replay-portable-libm
-            GLIBC_TUNABLES=glibc.cpu.hwcaps=-AVX,-AVX2,-FMA \
-              ACCENT_GOLDEN_INPUT_DIR="$RUNNER_TEMP/accent-windows-reference" \
-              ACCENT_GOLDEN_DUMP_DIR="$PWD/build/ci/reports/replay-portable-libm" \
-              build/ci/tests/accent_tests '[golden4c],[validation4e],[4m1]' \
-              > build/ci/reports/DSP-portable-libm.txt 2>&1
-          fi
 
       - name: Set up Inno Setup 6.4.3
         if: runner.os == 'Windows'
@@ -203,24 +140,6 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
-      - name: Compare the offline crossover with separate rounding
-        if: always() && !cancelled() && runner.os == 'macOS'
-        continue-on-error: true
-        timeout-minutes: 5
-        run: |
-          if [ -f build/ci/reports/replay/96k-aggressive.csv ]; then
-            mkdir -p build/ci/reports/df2t-split
-            {
-              cmake -S . -B build/ci -DACCENT_DF2T_PROBE=ON
-              cmake --build build/ci --target accent_tests
-              status=0
-              ACCENT_GOLDEN_INPUT_DIR="$RUNNER_TEMP/accent-windows-reference" \
-                ACCENT_GOLDEN_DUMP_DIR="$PWD/build/ci/reports/df2t-split" \
-                build/ci/tests/accent_tests '[4m1]' || status=$?
-              echo "Diagnostic Catch2 exit status: $status"
-            } > build/ci/reports/DSP-DF2T-split.txt 2>&1
-          fi
-
       - name: Collect validation and build logs
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
@@ -229,12 +148,6 @@ jobs:
           path: |
             build/ci/reports/*.txt
             build/ci/reports/validated.json
-            build/ci/reports/*.f32
-            build/ci/reports/replay/*.f32
-            build/ci/reports/replay/*.csv
-            build/ci/reports/df2t-split/*.f32
-            build/ci/reports/df2t-split/*.csv
-            build/ci/reports/replay-portable-libm/*.f32
             build/ci/Testing/Temporary/LastTest.log
             build/ci/CMakeFiles/CMakeConfigureLog.yaml
           if-no-files-found: ignore

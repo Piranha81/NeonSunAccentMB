@@ -137,7 +137,6 @@ public:
     float splitBlended(int chIdx, float x, float* bandsP, float* bandsS) noexcept;
 
 private:
-    friend struct AccentTrace;
     struct Bank {
         int count = 0;
         std::array<float, kMaxXovers> freqs{};
