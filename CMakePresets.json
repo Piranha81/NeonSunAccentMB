@@ -1,62 +1,28 @@
 {
-  "version": 6,
+  "version": 3,
   "cmakeMinimumRequired": { "major": 3, "minor": 22, "patch": 0 },
   "configurePresets": [
-    {
-      "name": "base",
-      "hidden": true,
-      "generator": "Visual Studio 18 2026",
-      "architecture": "x64",
-      "binaryDir": "${sourceDir}/build/${presetName}",
-      "cacheVariables": {
-        "CMAKE_CXX_STANDARD": "20",
-        "CMAKE_CXX_STANDARD_REQUIRED": "ON",
-        "CMAKE_CXX_EXTENSIONS": "OFF"
-      }
-    },
     {
       "name": "base-ninja",
       "hidden": true,
       "generator": "Ninja Multi-Config",
-      "binaryDir": "${sourceDir}/build/${presetName}",
-      "cacheVariables": {
-        "CMAKE_CXX_STANDARD": "20",
-        "CMAKE_CXX_STANDARD_REQUIRED": "ON",
-        "CMAKE_CXX_EXTENSIONS": "OFF",
-        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
-      }
+      "binaryDir": "${sourceDir}/build/${presetName}"
     },
-    {
-      "name": "debug",
-      "inherits": "base",
-      "displayName": "Debug",
-      "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug" }
-    },
-    {
-      "name": "release",
-      "inherits": "base",
-      "displayName": "Release",
-      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" }
-    },
-    {
-      "name": "standalone",
-      "inherits": "release",
-      "displayName": "Standalone (rapid UI iteration)"
-    },
-    {
-      "name": "vst3",
-      "inherits": "release",
-      "displayName": "VST3 (primary ship target)"
-    }
+    { "name": "local", "inherits": "base-ninja" },
+    { "name": "debug", "inherits": "local" },
+    { "name": "release", "inherits": "local" },
+    { "name": "vst3", "inherits": "local", "cacheVariables": { "NEONSUN_BUILD_CLAP": false } },
+    { "name": "standalone", "inherits": "local",
+      "cacheVariables": { "NEONSUN_DEV_STANDALONE": true, "NEONSUN_BUILD_CLAP": false } }
   ],
   "buildPresets": [
-    { "name": "debug",      "configurePreset": "debug",      "configuration": "Debug" },
-    { "name": "release",    "configurePreset": "release",    "configuration": "Release" },
-    { "name": "standalone", "configurePreset": "standalone", "configuration": "Release" },
-    { "name": "vst3",       "configurePreset": "vst3",       "configuration": "Release" }
+    { "name": "debug", "configurePreset": "debug", "configuration": "Debug" },
+    { "name": "release", "configurePreset": "release", "configuration": "Release" },
+    { "name": "vst3", "configurePreset": "vst3", "configuration": "Release", "targets": ["Accent_VST3"] },
+    { "name": "standalone", "configurePreset": "standalone", "configuration": "Debug", "targets": ["Accent_Standalone"] }
   ],
   "testPresets": [
-    { "name": "debug",   "configurePreset": "debug",   "configuration": "Debug" },
-    { "name": "release", "configurePreset": "release", "configuration": "Release" }
+    { "name": "debug", "configurePreset": "debug", "configuration": "Debug", "output": { "outputOnFailure": true } },
+    { "name": "release", "configurePreset": "release", "configuration": "Release", "output": { "outputOnFailure": true } }
   ]
 }

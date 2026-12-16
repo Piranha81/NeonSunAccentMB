@@ -1,51 +1,45 @@
-# Locates JUCE and provides the `juce_add_plugin` command.
-#
-# Search order:
-#   1. JUKE_ROOT / JUCE_ROOT environment variable
-#   2. JUCE_DIR environment variable
-#   3. <project-root>/JUCE  (git submodule or manual install)
-#   4. A sibling checkout (<project-root>/../*/JUCE) — handy for shared CI/agent
-#      setups that already have JUCE on disk.
-#   5. find_package(JUCE CONFIG)  (system-wide install)
-#
-# After this file is included the JUCE:: targets and juce_add_plugin are
-# available.
-if(TARGET juce::juce_recommended_plugin_flags)
-    return()
+# Resolve supplied dependency sources or use the pinned upstream archives.
+include(FetchContent)
+if(POLICY CMP0135)
+    cmake_policy(SET CMP0135 NEW)
 endif()
 
-foreach(hint IN ITEMS
-        "$ENV{JUCE_ROOT}"
-        "$ENV{JUCE_DIR}"
-        "${CMAKE_SOURCE_DIR}/JUCE")
-    if(EXISTS "${hint}/CMakeLists.txt" AND EXISTS "${hint}/modules")
-        set(JUCE_ROOT "${hint}")
-        break()
-    endif()
-endforeach()
-
+set(JUCE_ROOT "" CACHE PATH "Local JUCE 8.0.13 source directory")
 if(NOT JUCE_ROOT)
-    # Sibling checkout fallback (e.g. a shared JUCE install beside monorepos).
-    file(GLOB _siblings "${CMAKE_SOURCE_DIR}/../*/JUCE")
-    foreach(candidate IN LISTS _siblings)
-        if(EXISTS "${candidate}/CMakeLists.txt" AND EXISTS "${candidate}/modules")
-            set(JUCE_ROOT "${candidate}")
+    foreach(hint IN ITEMS "$ENV{JUCE_ROOT}" "$ENV{JUCE_DIR}" "${PROJECT_SOURCE_DIR}/JUCE")
+        if(hint AND EXISTS "${hint}/modules/juce_core/juce_core.h")
+            set(JUCE_ROOT "${hint}")
             break()
         endif()
     endforeach()
 endif()
 
 if(JUCE_ROOT)
-    # Add JUCE as a subdirectory; its CMakeLists defines the JUCE:: targets
-    # and helper functions but only compiles what we actually link.
-    add_subdirectory("${JUCE_ROOT}" "${CMAKE_BINARY_DIR}/JUCE")
+    set(FETCHCONTENT_SOURCE_DIR_JUCE "${JUCE_ROOT}")
+endif()
+
+if(neonsun_platform STREQUAL "Windows")
+    set(juce_archive windows)
+    set(juce_sha 4095e585d3d89fc1b8fd8d38b41e96b59e3cfc79924b18b0fab3b4ec03e1251b)
+elseif(neonsun_platform STREQUAL "macOS")
+    set(juce_archive osx)
+    set(juce_sha 527e9989bfc50c0475ff0c294448fe40a24227cbd085c9d1f185bfe0e6e290e5)
 else()
-    find_package(JUCE CONFIG QUIET)
-    if(NOT JUCE_FOUND)
-        message(FATAL_ERROR
-            "JUCE not found.\n"
-            "  - Clone JUCE into ${CMAKE_SOURCE_DIR}/JUCE:\n"
-            "      git clone --branch 8.0.13 https://github.com/juce-framework/JUCE.git\n"
-            "  - Or set the JUCE_ROOT or JUCE_DIR environment variable.")
+    set(juce_archive linux)
+    set(juce_sha 1935ac571979e96dc1b2b16f4aa49347d0ea6fdaeea8e0755028699a93179dfa)
+endif()
+
+FetchContent_Declare(JUCE
+    URL "https://github.com/juce-framework/JUCE/releases/download/8.0.13/juce-8.0.13-${juce_archive}.zip"
+    URL_HASH "SHA256=${juce_sha}"
+    TLS_VERIFY TRUE
+    TIMEOUT 120
+)
+if(FETCHCONTENT_SOURCE_DIR_JUCE)
+    file(STRINGS "${FETCHCONTENT_SOURCE_DIR_JUCE}/CMakeLists.txt" juce_project
+        REGEX "^project\\(JUCE VERSION 8\\.0\\.13 ")
+    if(NOT juce_project)
+        message(FATAL_ERROR "JUCE_ROOT must point to the JUCE 8.0.13 source directory.")
     endif()
 endif()
+FetchContent_MakeAvailable(JUCE)

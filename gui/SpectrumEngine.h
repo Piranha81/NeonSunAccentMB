@@ -47,16 +47,21 @@ inline constexpr int kMaxFftSize = 16384;
 inline constexpr double kMinHopSecLf = 0.010;
 inline constexpr double kMinHopSecHf = 0.005;
 // Supported LF sizes (indices match the spec_fft_size APVTS choice).
-inline constexpr int kLfSizes[] = { 2048, 4096, 8192, 16384 };
-// Internal constants (panel v2): HF path, overlap, window, ballistics attack.
+// Step 4H: 1024 joins the set (index 0); default moves 8192 -> 4096.
+inline constexpr int kLfSizes[] = { 1024, 2048, 4096, 8192, 16384 };
+// HF path size (fixed; follows the selected window like the LF path).
 inline constexpr int kHfSize = 1024;
-inline constexpr float kOverlapFrac = 0.75f;
-inline constexpr float kAttackMs = 10.0f;
+// Supported overlap fractions (indices match the spec_overlap APVTS
+// choice). Hop per path = size * (1 - overlap); the min-hop guards below
+// still floor tiny hops so small sizes cannot explode CPU.
+inline constexpr float kOverlapFracs[] = { 0.0f, 0.5f, 0.75f, 0.875f };
 
 // Plain settings snapshot. The component builds this from APVTS on the
 // message thread; the bench builds it directly. No APVTS dependency here.
 struct AnalyzerSettings {
-    int fftSize = 8192;         // LF path: 2048 / 4096 / 8192 / 16384
+    int fftSize = 4096;         // LF path: 1024 / 2048 / 4096 / 8192 / 16384
+    int windowIdx = 0;          // dsp::SpecWindow order: Hann default
+    float overlapFrac = 0.75f;  // STFT overlap: 0 / 0.5 / 0.75 / 0.875
     float speedMs = 300.0f;     // release/averaging time: 50..3000
     float smoothOct = 0.0f;     // fractional-octave smoothing: 0 = off
     float tiltDbPerOct = 4.5f;  // 0 / 3 / 4.5 / 6
@@ -104,6 +109,14 @@ public:
     // Accumulated worker CPU nanoseconds since the last call (perf builds
     // only; returns 0 otherwise). Lock-free integer exchange.
     std::uint64_t takeCpuNanos() noexcept;
+
+    // Step 4H test/diagnostics surface: number of worker config builds
+    // (FFT/window/map recreation) since construction. A quiesced settings
+    // change builds exactly once; rapid bursts coalesce (fewer). Additive
+    // atomic counter — no behaviour change.
+    [[nodiscard]] std::uint64_t configBuilds() const noexcept {
+        return configBuilds_.load(std::memory_order_relaxed);
+    }
 
 #ifdef ACC_SPECTRUM_PERF
     struct PerfBreakdown {
@@ -217,6 +230,7 @@ private:
 
     std::atomic<bool> running_{ false };
     std::uint64_t lastEpoch_ = 0; // worker only
+    std::atomic<std::uint64_t> configBuilds_{ 0 }; // worker ++, anyone reads
 
 #ifdef ACC_SPECTRUM_PERF
     std::atomic<std::uint64_t> cpuNanos_{ 0 };

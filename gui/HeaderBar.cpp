@@ -77,6 +77,14 @@ void HeaderBar::paint(juce::Graphics& g) {
     auto row2 = getLocalBounds().reduced((int)pad, 6);
     // remove top row height (logoSize + gap) then draw subtitle starting at logoRight+gap
     row2.removeFromTop(logoSize + 2);
+    // Step 4N5: keep the pre-4M subtitle row visible in the compact box.
+    // At 49 px the removeFromTop above leaves a negative height, and
+    // drawText skips empty rects — silently deleting the subtitle (that is
+    // the entire 4N5 regression; strings/fonts/colours never changed).
+    // Clamping to the pre-4M 3 px restores the identical rect (y + centred
+    // glyphs), so placement is pixel-equal to before. No-op at 54 px.
+    if (row2.getHeight() < 3)
+        row2.setHeight(3);
     row2.setY(row2.getY() - textPullUp);
     g.setFont(juce::Font(juce::FontOptions(subFontSize, juce::Font::plain)));
     g.setColour(juce::Colour(0xFFAAAAAA)); // Meier sub colour, equals textMuted with slight mute

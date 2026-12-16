@@ -5,18 +5,20 @@
 
 #include <juce_core/juce_core.h>
 
+#include "CrossoverParams.h"
 #include "../gui/AccentEditor.h"
 
 namespace accent {
 
 namespace {
 constexpr double kSpectrumFifoSeconds = 0.5; // headroom so the GUI can lag
+constexpr auto kStateRoot = "PARAMETERS";
 } // namespace
 
 AudioProcessor::AudioProcessor()
     : juce::AudioProcessor(BusesProperties().withInput("Input", juce::AudioChannelSet::stereo(), true)
                                                .withOutput("Output", juce::AudioChannelSet::stereo(), true)),
-      apvts(*this, nullptr, "PARAMETERS", params::createLayout()),
+      apvts(*this, nullptr, kStateRoot, params::createLayout()),
       spectrumFifo_(std::make_unique<dsp::SPSCRingBuffer>(4096)) {
     shared.spectrum = spectrumFifo_.get();
 }
@@ -74,16 +76,49 @@ void AudioProcessor::handleAsyncUpdate() {
 }
 
 void AudioProcessor::fillControls(dsp::Controls& c) const noexcept {
-    constexpr int band = 0;
-    auto& b = c.bands[band];
-    b.attackDb = apvts.getRawParameterValue(params::ids::bandAttack(band))->load();
-    b.sustainDb = apvts.getRawParameterValue(params::ids::bandSustain(band))->load();
-    b.disabled = !apvts.getRawParameterValue(params::ids::bandEnabled(band))->load();
+    // Step 4C: all six band triplets are functional (bands 1..5 still
+    // UI-invisible/dormant, but state load or host automation driving them
+    // shapes only their band). Band 0 reads exactly as before.
+    for (int band = 0; band < dsp::kMaxBands; ++band) {
+        auto& b = c.bands[(std::size_t)band];
+        b.attackDb = apvts.getRawParameterValue(params::ids::bandAttack(band))->load();
+        b.sustainDb = apvts.getRawParameterValue(params::ids::bandSustain(band))->load();
+        b.disabled = !apvts.getRawParameterValue(params::ids::bandEnabled(band))->load();
+        // Step 4D dormant routing (persisted, UI-invisible). Fresh atomic
+        // reads like every other control; the DSP ramps weights ~10 ms.
+        b.mute = apvts.getRawParameterValue(params::ids::bandMute(band))->load() >= 0.5f;
+        b.solo = apvts.getRawParameterValue(params::ids::bandSolo(band))->load() >= 0.5f;
+        // Step 4M1 Aggressive (persisted band_N_relax — ID frozen, ON =
+        // aggressive, default OFF = relaxed standard). Value flows straight
+        // through; the flip is in the DSP default path. The DSP ramps the
+        // exponent divisor ~10 ms; release times switch state-continuously
+        // (inherently click-free).
+        b.aggressive = apvts.getRawParameterValue(params::ids::bandRelax(band))->load() >= 0.5f;
+    }
     c.mix = apvts.getRawParameterValue(params::ids::mix)->load();
     c.outputDb = apvts.getRawParameterValue(params::ids::output)->load();
     c.bypass = apvts.getRawParameterValue(params::ids::bypass)->load() >= 0.5f;
     c.lookaheadEnabled =
         apvts.getRawParameterValue(params::ids::lookaheadEnabled)->load() >= 0.5f;
+    // Crossover node target (Step 4A): fresh atomic reads like every other
+    // control, coerced to ascending + min-ratio here on the audio thread
+    // (no allocation: fixed local arrays, insertion sort in the helper).
+    // Zero enabled nodes => bypassed, bit-identical to the previous path.
+    // Step 4N17 dev-build cap: at most kMaxActiveXovers nodes sound (the
+    // lowest in frequency order); the DSP never sees a fifth band. The
+    // trailing hz entries still copy (fixed-size array) but are never
+    // read past numXovers — RT-safe: one constexpr min, no branches.
+    {
+        bool en[dsp::kMaxXovers]{};
+        float hz[dsp::kMaxXovers]{};
+        for (int n = 0; n < dsp::kMaxXovers; ++n) {
+            en[n] = apvts.getRawParameterValue(params::ids::xoverEnabled(n))->load() >= 0.5f;
+            hz[n] = apvts.getRawParameterValue(params::ids::xoverHz(n))->load();
+        }
+        const dsp::XoverTarget t = dsp::normalizeXoverNodes(en, hz);
+        c.numXovers = juce::jmin(t.count, params::kMaxActiveXovers);
+        c.xoverHz = t.hz;
+    }
 }
 
 int AudioProcessor::lookaheadLatencySamples(double sampleRate, bool enabled) const noexcept {
@@ -154,6 +189,14 @@ void AudioProcessor::processBlock(juce::AudioBuffer<float>& buffer,
     // Actual DSP processing amounts for the future meter (dB, 0 = none).
     shared.attackProcDb.store(m.attackProcDb, std::memory_order_release);
     shared.sustainProcDb.store(m.sustainProcDb, std::memory_order_release);
+    // Step 4D per-band meters (observation-only publish; same release/acquire
+    // convention, no locks, no allocation — fixed loop over six atomics).
+    for (int b = 0; b < dsp::kMaxBands; ++b) {
+        shared.bandGainDb[(std::size_t)b].store(
+            m.bandGainDb[(std::size_t)b], std::memory_order_release);
+        shared.bandPeak[(std::size_t)b].store(
+            m.bandPeak[(std::size_t)b], std::memory_order_release);
+    }
 }
 
 juce::AudioProcessorEditor* AudioProcessor::createEditor() {
@@ -168,14 +211,52 @@ void AudioProcessor::getStateInformation(juce::MemoryBlock& dest) {
 }
 
 void AudioProcessor::setStateInformation(const void* data, int sizeInBytes) {
-    std::unique_ptr<juce::XmlElement> xml(juce::AudioProcessor::getXmlFromBinary(data, sizeInBytes));
-    if (xml == nullptr)
+    // JUCE's decoder can parse a clipped XML payload. Require the complete
+    // length-prefixed payload and terminator before parsing it.
+    constexpr int headerBytes = 2 * sizeof(juce::uint32);
+    if (data == nullptr || sizeInBytes <= headerBytes)
         return;
-    // Version gate: refuse unknown/future schemas so we never mis-apply state.
+    const auto* bytes = static_cast<const char*>(data);
+    const auto xmlBytes = juce::ByteOrder::littleEndianInt(bytes + sizeof(juce::uint32));
+    if (xmlBytes >= static_cast<juce::uint32>(sizeInBytes - headerBytes)
+        || bytes[headerBytes + xmlBytes] != '\0')
+        return;
+    std::unique_ptr<juce::XmlElement> xml(juce::AudioProcessor::getXmlFromBinary(data, sizeInBytes));
+    if (xml == nullptr || xml->getTagName() != kStateRoot)
+        return;
     const int version = xml->getIntAttribute(params::kSchemaVersionLabel, 0);
-    if (version > params::kSchemaVersion || version < 1)
+    if (version < 1 || version > params::kSchemaVersion
+        || xml->getStringAttribute(params::kSchemaVersionLabel) != juce::String(version))
         return;
     apvts.replaceState(juce::ValueTree::fromXml(*xml));
+    // Step 4N17 dev-build cap: a saved state with more than kMaxActiveXovers
+    // enabled nodes is truncated deterministically on load — nodes beyond
+    // the third in ascending frequency order are disabled (no warning;
+    // accepted dev-build policy, the plugin never shipped). Band triplets
+    // are untouched (storage stays six-band).
+    {
+        bool en[dsp::kMaxXovers]{};
+        float hz[dsp::kMaxXovers]{};
+        for (int n = 0; n < dsp::kMaxXovers; ++n) {
+            if (auto* p = dynamic_cast<juce::AudioParameterBool*>(
+                    apvts.getParameter(params::ids::xoverEnabled(n))))
+                en[n] = p->get();
+            if (auto* q = dynamic_cast<juce::AudioParameterFloat*>(
+                    apvts.getParameter(params::ids::xoverHz(n))))
+                hz[n] = q->get();
+        }
+        const dsp::XoverTarget t = dsp::normalizeXoverNodes(en, hz);
+        // Descending: disabling a node never reorders the ones below it,
+        // so each resolution sees current state and nothing is skipped.
+        for (int o = t.count - 1; o >= params::kMaxActiveXovers; --o) {
+            const int victim = params::xoverSlotForOrderIndex(apvts, o);
+            if (victim < 0)
+                continue;
+            if (auto* p = dynamic_cast<juce::AudioParameterBool*>(
+                    apvts.getParameter(params::ids::xoverEnabled(victim))))
+                p->setValueNotifyingHost(0.0f);
+        }
+    }
 }
 
 } // namespace accent

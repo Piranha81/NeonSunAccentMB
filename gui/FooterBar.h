@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 #include <functional>
 
 #include <juce_audio_processors/juce_audio_processors.h>
@@ -21,7 +22,8 @@ public:
     void mouseExit(const juce::MouseEvent& e) override;
     void mouseMove(const juce::MouseEvent& e) override;
 private:
-    void timerCallback() override { repaint(); }
+    void timerCallback() override;
+    std::atomic<bool> bypassPending_{false};
     void parameterChanged(const juce::String& id, float) override;
     void updateBypassButtonFromParam();
     void updateChildOpacity();

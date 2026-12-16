@@ -3,6 +3,7 @@
 // buffer used for the spectrum analysis. Never touched under a lock.
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 
@@ -24,6 +25,19 @@ struct SharedState {
     // For the future meter glow only; box geometry uses the user parameter only.
     std::atomic<float> attackProcDb{0.0f};
     std::atomic<float> sustainProcDb{0.0f};
+
+    // Step 4D per-band meters (observation-only; DSP never reads these back).
+    // bandGainDb[b]: peak |smoothed applied gain| over the last block, in dB
+    // (0.0 = identity: inactive slot, neutral band, or zero-node full-band
+    // path). bandPeak[b]: peak |shaped band sample| over the last block,
+    // linear (0.0 = inactive). Muted/soloed-out bands still report (their
+    // processing keeps running; routing only gates the sum). Appended after
+    // all prior fields: existing offsets are untouched (byte-compatible for
+    // the current editor/analyzer, which never touch these).
+    std::array<std::atomic<float>, dsp::kMaxBands> bandGainDb{
+        0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+    std::array<std::atomic<float>, dsp::kMaxBands> bandPeak{
+        0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
 
     // Owned by the AudioProcessor; the GUI reads it for spectrum analysis.
     dsp::SPSCRingBuffer* spectrum = nullptr;

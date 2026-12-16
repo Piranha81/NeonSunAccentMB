@@ -1,15 +1,14 @@
-# Fetches Catch2 v3 (for tests only) and exposes Catch2::Catch2WithMain.
 include(FetchContent)
+if(POLICY CMP0135)
+    cmake_policy(SET CMP0135 NEW)
+endif()
 
-set(CATCH2_VERSION 3.7.1)
-FetchContent_Declare(
-    Catch2
-    GIT_REPOSITORY https://github.com/catchorg/Catch2.git
-    GIT_TAG        v${CATCH2_VERSION}
-    GIT_SHALLOW    TRUE
+FetchContent_Declare(Catch2
+    URL "https://github.com/catchorg/Catch2/archive/refs/tags/v3.7.1.tar.gz"
+    URL_HASH SHA256=c991b247a1a0d7bb9c39aa35faf0fe9e19764213f28ffba3109388e62ee0269c
+    TLS_VERIFY TRUE
+    TIMEOUT 120
 )
-
-set(CATCH_BUILD_TESTING OFF CACHE BOOL "" FORCE)
-set(CATCH_BUILD_EXAMPLES  OFF CACHE BOOL "" FORCE)
-
+set(CATCH_BUILD_TESTING OFF)
+set(CATCH_BUILD_EXAMPLES OFF)
 FetchContent_MakeAvailable(Catch2)
