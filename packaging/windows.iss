@@ -45,4 +45,5 @@ Name: "clap"; Description: "CLAP"; Types: full
 [Files]
 Source: "{#ArtifactRoot}\VST3\{#ProductName}.vst3\*"; DestDir: "{#CommonFiles}\VST3\{#ProductName}.vst3"; Components: vst3; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#ArtifactRoot}\CLAP\{#ProductName}.clap"; DestDir: "{#CommonFiles}\CLAP"; Components: clap; Flags: ignoreversion
-Source: "{#NoticeFile}"; DestDir: "{app}"; DestName: "{#PackagePrefix}-ThirdPartyNotices.txt"; Flags: ignoreversion
+Source: "{#ProjectLicense}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#NoticeFile}"; DestDir: "{app}"; Flags: ignoreversion

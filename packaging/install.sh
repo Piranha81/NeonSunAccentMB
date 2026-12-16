@@ -17,6 +17,7 @@ done
 
 payload=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 product='@PRODUCT_NAME@'
+prefix='@PACKAGE_PREFIX@'
 : "${HOME:?Set HOME to the intended user directory}"
 
 install_format() (
@@ -64,6 +65,14 @@ install_format() (
     printf 'Installed %s\n' "$target"
 )
 
+for document in LICENSE THIRD_PARTY_NOTICES.txt; do
+    [ -s "$payload/$document" ] || { echo "Missing $document" >&2; exit 1; }
+done
+
 install_format VST3 "$product.vst3" "${VST3_PATH_USER:-$HOME/.vst3}"
 install_format CLAP "$product.clap" "${CLAP_PATH_USER:-$HOME/.clap}"
 install_format LV2 "$product.lv2" "${LV2_PATH_USER:-$HOME/.lv2}"
+
+documents=$HOME/.local/share/NeonSun/$prefix
+mkdir -p -- "$documents"
+install -m 644 -- "$payload/LICENSE" "$payload/THIRD_PARTY_NOTICES.txt" "$documents"
