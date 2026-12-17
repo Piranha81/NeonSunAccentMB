@@ -54,4 +54,4 @@ The resizable editor shows the input spectrum, crossover nodes, per-band control
 
 ## License
 
-Proprietary — NeonSun.
+NeonSun-owned source is licensed under the [MIT License](LICENSE). The plug-in is free for personal and commercial use. Bundled components have separate [license notices](THIRD_PARTY_NOTICES.txt).

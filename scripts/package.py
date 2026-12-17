@@ -58,7 +58,8 @@ def copy_payload(source, destination, system):
         shutil.copy2(source, destination, follow_symlinks=False)
 
 
-def build_windows_setup(output, work, source_root, info, notice, iscc):
+def build_windows_setup(output, work, source_root, info, documents, iscc):
+    license_file, notice = documents
     compiler = iscc or os.getenv("ISCC_PATH") or shutil.which("ISCC.exe")
     if not compiler:
         base = Path(os.environ["ProgramFiles(x86)"])
@@ -66,7 +67,7 @@ def build_windows_setup(output, work, source_root, info, notice, iscc):
     if not compiler:
         raise ValueError("Set ISCC_PATH to the Inno Setup compiler")
     arguments = [
-        f"/DArtifactRoot={source_root}", f"/DNoticeFile={notice}",
+        f"/DArtifactRoot={source_root}", f"/DProjectLicense={license_file}", f"/DNoticeFile={notice}",
         f"/DPluginId={info['id']}", f"/DProductName={info['product']}",
         f"/DPackagePrefix={info['prefix']}", f"/DPluginVersion={info['version']}",
         str(ROOT / "packaging/windows.iss"),
@@ -84,15 +85,20 @@ def build_windows_setup(output, work, source_root, info, notice, iscc):
         installed = current / fmt / artifact(source_root, info, fmt).name
         if inventory(installed) != inventory(artifact(source_root, info, fmt)):
             raise ValueError(f"Installer payload changed: {installed}")
-        installed_notice = current / f"{info['prefix']}-ThirdPartyNotices.txt"
-        if sha256(installed_notice) != sha256(notice):
-            raise ValueError(f"Installer notice changed: {installed_notice}")
+        verify_documents(current, documents)
         other = next(key for key in MATRIX["Windows"] if key != fmt)
         if (current / other).exists():
             raise ValueError(f"Installer also wrote the unselected {other}")
 
 
-def build_macos_pkg(output, work, inputs, system, info, notice):
+def verify_documents(directory, documents):
+    for document in documents:
+        installed = directory / document.name
+        if not installed.is_file() or sha256(installed) != sha256(document):
+            raise ValueError(f"Missing or changed license document: {installed}")
+
+
+def build_macos_pkg(output, work, inputs, system, info, documents):
     components = []
     for fmt, source in inputs.items():
         root = work / fmt
@@ -114,7 +120,8 @@ def build_macos_pkg(output, work, inputs, system, info, notice):
         components.extend(("--package", str(package)))
     notice_root = work / "notices"
     notice_root.mkdir()
-    shutil.copy2(notice, notice_root / "ThirdPartyNotices.txt")
+    for document in documents:
+        shutil.copy2(document, notice_root / document.name)
     notices_package = work / "Notices.pkg"
     run("pkgbuild", "--root", str(notice_root),
         "--install-location", f"/Library/Application Support/NeonSun/{info['prefix']}",
@@ -125,6 +132,7 @@ def build_macos_pkg(output, work, inputs, system, info, notice):
         "--version", info["version"], str(output))
     expanded = work / "expanded"
     run("pkgutil", "--expand-full", str(output), str(expanded))
+    verify_documents(expanded / notices_package.name / "Payload", documents)
     for fmt, source in inputs.items():
         matches = list(expanded.rglob(source.name))
         if len(matches) != 1 or inventory(matches[0]) != inventory(source):
@@ -210,7 +218,10 @@ def package(args, info):
         raise ValueError("Validation record does not match these exact plug-in artifacts")
     if verified_entry({"platform": system, "format": "AU"}, record.get("auRuntime")) is None:
         raise ValueError("Invalid AU runtime result for this platform")
-    notice = args.build / "ThirdPartyNotices.txt"
+    documents = [ROOT / "LICENSE", ROOT / "THIRD_PARTY_NOTICES.txt"]
+    if any(not path.is_file() or not path.stat().st_size for path in documents):
+        raise ValueError("Missing or empty distribution license document")
+    document_names = [path.name for path in documents]
     output = args.output.resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
     if output.exists():
@@ -230,7 +241,6 @@ def package(args, info):
                 raise ValueError(f"{fmt} changed while copying the validated payload")
             staged[fmt] = destination
         inputs = staged
-        notice = Path(shutil.copy2(notice, payload_root / notice.name))
         for fmt, _, name in package_names(info["prefix"], system):
             destination = result / name
             stage = work / fmt
@@ -238,24 +248,27 @@ def package(args, info):
             if fmt != "all":
                 bundle = inputs[fmt]
                 copy_payload(bundle, stage / bundle.name, system)
-                shutil.copy2(notice, stage / notice.name)
-                names = [stage.name] if system == "macOS" else [bundle.name, notice.name]
+                for document in documents:
+                    shutil.copy2(document, stage / document.name)
+                names = [stage.name] if system == "macOS" else [bundle.name, *document_names]
                 archive(destination, work if system == "macOS" else stage, names, system)
             elif system == "Windows":
-                build_windows_setup(destination, stage, payload_root, info, notice, args.iscc)
+                build_windows_setup(destination, stage, payload_root, info, documents, args.iscc)
             elif system == "macOS":
-                build_macos_pkg(destination, stage, inputs, system, info, notice)
+                build_macos_pkg(destination, stage, inputs, system, info, documents)
             else:
                 for key, bundle in inputs.items():
                     (stage / key).mkdir()
                     copy_payload(bundle, stage / key / bundle.name, system)
-                shutil.copy2(notice, stage / notice.name)
+                for document in documents:
+                    shutil.copy2(document, stage / document.name)
                 install = stage / "install.sh"
                 template = (ROOT / "packaging/install.sh").read_text(encoding="utf-8")
-                install.write_text(template.replace("@PRODUCT_NAME@", info["product"]),
-                                   encoding="utf-8", newline="\n")
+                script = template.replace("@PRODUCT_NAME@", info["product"])
+                script = script.replace("@PACKAGE_PREFIX@", info["prefix"])
+                install.write_text(script, encoding="utf-8", newline="\n")
                 install.chmod(0o755)
-                archive(destination, stage, [*inputs, notice.name, install.name], system)
+                archive(destination, stage, [*inputs, *document_names, install.name], system)
                 test_home = work / "temporary home"
                 env = {**os.environ, "HOME": str(test_home)}
                 for key in ("VST3_PATH_USER", "CLAP_PATH_USER", "LV2_PATH_USER"):
@@ -265,7 +278,10 @@ def package(args, info):
                     installed = test_home / f".{key.lower()}" / bundle.name
                     if inventory(installed) != inventory(bundle):
                         raise ValueError(f"Installer payload changed: {installed}")
+                installed_documents = test_home / ".local/share/NeonSun" / info["prefix"]
+                verify_documents(installed_documents, documents)
                 run("sh", str(install), "--replace", env=env)
+                verify_documents(installed_documents, documents)
             if not destination.is_file() or not destination.stat().st_size:
                 raise ValueError(f"Missing output package: {destination.name}")
         manifest(info, result, validation_record=record)

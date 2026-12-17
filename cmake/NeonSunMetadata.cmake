@@ -17,29 +17,3 @@ file(GENERATE OUTPUT "${PROJECT_BINARY_DIR}/neonsun-$<CONFIG>.json" CONTENT
   \"standalone\": ${neonsun_standalone}
 }
 ")
-
-set(notices "${PROJECT_BINARY_DIR}/ThirdPartyNotices.txt")
-file(WRITE "${notices}" "${neonsun_product} ${PROJECT_VERSION}\n\n")
-set(licenses
-    "${juce_SOURCE_DIR}/LICENSE.md"
-    "${juce_SOURCE_DIR}/modules/juce_audio_processors_headless/format_types/VST3_SDK/LICENSE.txt"
-)
-if(EXISTS "${PROJECT_SOURCE_DIR}/LICENSE")
-    list(INSERT licenses 0 "${PROJECT_SOURCE_DIR}/LICENSE")
-endif()
-if(neonsun_platform STREQUAL "Linux")
-    foreach(component IN ITEMS lv2 lilv serd sord sratom)
-        list(APPEND licenses
-            "${juce_SOURCE_DIR}/modules/juce_audio_processors_headless/format_types/LV2_SDK/${component}/COPYING")
-    endforeach()
-endif()
-if(NEONSUN_BUILD_CLAP)
-    list(APPEND licenses
-        "${neonsun_clap_source}/LICENSE.md"
-        "${neonsun_clap_source}/clap-libs/clap/LICENSE"
-        "${neonsun_clap_source}/clap-libs/clap-helpers/LICENSE")
-endif()
-foreach(license IN LISTS licenses)
-    file(READ "${license}" license_text)
-    file(APPEND "${notices}" "${license_text}\n\n")
-endforeach()
