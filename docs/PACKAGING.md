@@ -32,8 +32,12 @@ python scripts/package.py --build build/ci manifest --output collected --require
 
 `distribution.json` uses schema version 1. Each package entry records its identity, version, architecture, SHA-256, byte count, validation result and `support` (`stable` or `experimental`). Each macOS entry also records the actual `auRuntime` result, including the `auval` exit code and whether AU pluginval ran. If the confirmed discovery failure prevented AU runtime validation, the AU ZIP and combined PKG have `validation: incomplete-au-runtime`. The VST3 and CLAP ZIPs still require their own successful validators. A package without a matching trusted result is `unverified` and cannot satisfy `--require-all`. `SHA256SUMS` uses standard sha256sum format. Re-run manifest generation after changing signed package bytes.
 
-## Future signing
+## Draft releases
 
-The current packages are for development. Apple tools and JUCE may apply local ad-hoc signatures for loading. Future distribution requires a separate authorized signing and publishing workflow. Build and validate first, sign plug-in payloads in place and verify them, regenerate the validation record for the signed bytes, package, sign the installers, notarize and staple where applicable, verify the final packages, and regenerate both checksum and manifest. Keep any credentials outside untrusted PR jobs. Recheck that the release tag matches `VERSION` before publishing. Audit JUCE licensing and the notices in the final package.
+A pushed `vMAJOR.MINOR.PATCH` tag must match `VERSION`. After the complete native matrix passes, the workflow checks all eleven packages and creates a new GitHub Draft Release with the manifest, checksums and release notes. An existing release for the tag requires manual review. Publication is manual.
 
-See [Apple’s packaging guidance](https://developer.apple.com/documentation/xcode/packaging-mac-software-for-distribution) and [Inno Setup documentation](https://jrsoftware.org/ishelp/).
+Use **Run workflow** for a dry run. It produces the same release set as a workflow artifact with a read-only repository token. Use **Re-run all jobs** if retrying release assembly, which uses artifacts from the same attempt.
+
+Windows and Linux packages are unsigned. The macOS manifest records actual slice signatures and AU validation. macOS remains experimental and unnotarized. Prefer individual ZIPs for testing.
+
+Future distribution signing should finalize the plug-in binaries before the validation inventory is captured. Verify the signed installers and any notarization tickets before collecting final hashes. Keep release credentials outside pull request and dry-run jobs. [Apple distribution guidance](https://developer.apple.com/documentation/xcode/packaging-mac-software-for-distribution) · [Microsoft SignTool guidance](https://learn.microsoft.com/en-us/windows/win32/seccrypto/using-signtool-to-sign-a-file).
