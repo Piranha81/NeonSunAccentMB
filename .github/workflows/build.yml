@@ -5,6 +5,8 @@ on:
     branches:
       - main
       - feature/multiband-transient
+    tags:
+      - 'v*'
   pull_request:
   workflow_dispatch:
 
@@ -13,7 +15,7 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 jobs:
   native:
@@ -48,6 +50,10 @@ jobs:
       - name: Install the pinned DSP regression dependency
         run: |
           python -m pip install --only-binary=:all: -r tests/requirements-dsp.txt
+
+      - name: Check release tag
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        run: python scripts/version.py check-tag "$GITHUB_REF_NAME"
 
       - name: Record version and tools
         id: version
@@ -163,3 +169,80 @@ jobs:
         env:
           NATIVE_RESULT: ${{ needs.native.result }}
         run: test "$NATIVE_RESULT" = success
+
+  prepare-release:
+    name: Assemble verified release assets
+    needs: release-gate
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref_type == 'tag')
+    runs-on: ubuntu-22.04
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+
+      - name: Collect and verify all native packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(python scripts/version.py show)
+          tag="v$version"
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            tag="$GITHUB_REF_NAME"
+          fi
+          python scripts/version.py check-tag "$tag"
+          for platform in Windows-x64 macOS-Universal Linux-x64; do
+            gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" \
+                --name "$platform-$version-$GITHUB_RUN_ATTEMPT" \
+              --dir "native-packages/$platform"
+          done
+          python scripts/prepare-release.py native-packages release-assets \
+            --prefix 'NeonSunAccentMB' --product 'Accent' --plugin-id 'com.neonsun.accent' \
+            --tag "$tag" --revision "$(git rev-parse HEAD)"
+
+      - name: Upload the checked release set
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: release-assets-${{ github.run_attempt }}
+          path: release-assets/
+          if-no-files-found: error
+          compression-level: 0
+
+  draft-release:
+    name: Create GitHub Draft Release
+    needs: prepare-release
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-22.04
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - name: Create a new draft for the verified tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" \
+            --name "release-assets-$GITHUB_RUN_ATTEMPT" --dir release-assets
+          (
+            cd release-assets
+            test "$(wc -l < SHA256SUMS)" -eq 11
+            sha256sum --strict --check SHA256SUMS
+          )
+          revision=$(jq -er --arg tag "$GITHUB_REF_NAME" '
+            select(.releaseTag == $tag) | .sourceRevision
+          ' release-assets/distribution.json)
+          tag_revision=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq .sha)
+          if [ "$revision" != "$tag_revision" ]; then
+            echo "The tag no longer points at the verified commit."
+            exit 1
+          fi
+          existing=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name')
+          if grep -Fxq -- "$GITHUB_REF_NAME" <<< "$existing"; then
+            echo "A release already exists for $GITHUB_REF_NAME. Review it in GitHub."
+            exit 1
+          fi
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
+            --title "Accent $GITHUB_REF_NAME" --notes-file release-assets/RELEASE_NOTES.md \
+            release-assets/*
